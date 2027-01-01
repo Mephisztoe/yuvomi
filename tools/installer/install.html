@@ -70,6 +70,10 @@
       /* Bahn eines ausgeschalteten Schalters (.toggle__track), wie in der App:
          3:1 gegen die Karte und die Zeile im Hover (WCAG 1.4.11, #1572). */
       --color-switch-off: #88847C;
+      /* Schalterknopf (tokens.css, #1794): hell in BEIDEN Themes, bewusst ohne
+         Dark-Zwilling - mit --color-surface war er im Dark Mode dunkel auf der
+         Bahn. */
+      --color-switch-knob: #FFFFFF;
       --color-text-primary: #1D1B17;
       --color-text-secondary: #63615B;
       --color-text-tertiary: #6B675F;
@@ -81,6 +85,10 @@
       --color-text-placeholder: #6B675F;
       --color-accent: #6C3AED;
       --color-accent-hover: #5B2FD4;
+      /* Flaechen-Rolle der Stimme (tokens.css, #1794): traegt im Dark Mode den
+         weissen Schalterknopf (#7C3AED, 5,70:1) statt des Text-Akzents
+         (#A78BFA, nur 2,72:1). */
+      --color-btn-primary: #6C3AED;
       /* Traegt die Primaerbutton-Mischung der App. Die Rampe INVERTIERT im Dark
          Mode (#FBFAF7 statt #0E0D0B) - dadurch wird der Knopf dort heller statt
          dunkler, und die dunkle Tinte darauf gewinnt Kontrast statt zu verlieren. */
@@ -191,7 +199,7 @@
         --color-border: #47423B; --color-text-primary: #F5F3ED; --color-text-secondary: #B4AEA5;
         --color-text-placeholder: #A9A39A; --color-text-tertiary: #A9A39A;
         --color-border-subtle: #3E3933;
-        --color-accent: #A78BFA; --color-accent-hover: #BCA6FC; --color-ink-on-vivid: #0A0A0C;
+        --color-accent: #A78BFA; --color-accent-hover: #BCA6FC; --color-btn-primary: #7C3AED; --color-ink-on-vivid: #0A0A0C;
         --neutral-950: #FBFAF7; --neutral-500: #948E85; --color-switch-off: #948E85;
         /* Die Feldkante folgt dunkel NICHT der Rampe (tokens.css setzt sie
            eigens auf #857F76); ueber --neutral-500 stand sie hier auf #948E85. */
@@ -630,7 +638,7 @@
        native Checkbox steht dort unter "Nicht mehr" - der Installer war die
        erste Begegnung mit Yuvomi und sprach als einzige Stelle noch den alten
        Dialekt (Critique 2026-09-29, 2. Runde, P1). Nachgebaut nach
-       toggleRowHtml({ control: 'switch' }) (settings/components.js) und der
+       toggleRowHtml({ control: 'switch' }) (components/toggle-row.ts) und der
        .toggle-Bahn (layout.css, glass.css), nicht importiert: der Installer ist
        eine Einzeldatei. Der Knoten bleibt eine input[type=checkbox] mit
        role="switch" - .checked und change lesen sich wie vorher, ein
@@ -662,15 +670,21 @@
       background-color: var(--color-switch-off);
       transition: background-color var(--duration-sm) var(--ease-out);
     }
-    /* Der Knopf traegt den Glanz der App (Specular oben, Schattenkante unten). */
+    /* Der Knopf traegt den Glanz der App (Specular oben, Schattenkante unten)
+       und bleibt in beiden Themes hell (--color-switch-knob, wie layout.css
+       seit #1794): mit --color-surface war er im Dark Mode dunkel auf der
+       Bahn. */
     .toggle__track::after {
       content: ''; position: absolute; top: 3px; inset-inline-start: 3px;
       width: 20px; height: 20px; border-radius: var(--radius-full);
-      background: var(--color-surface);
+      background: var(--color-switch-knob);
       box-shadow: var(--shadow-sm), var(--glass-inset-thumb);
       transition: transform var(--duration-sm) var(--ease-out);
     }
-    .toggle input:checked + .toggle__track { background-color: var(--color-accent); }
+    /* Flaechen-Rolle der Stimme (--color-btn-primary, wie layout.css seit
+       #1794): traegt den weissen Knopf hell mit 6,06:1 und dunkel (#7C3AED)
+       mit 5,70:1 - der Text-Akzent (#A78BFA) kaeme dort nur auf 2,72:1. */
+    .toggle input:checked + .toggle__track { background-color: var(--color-btn-primary); }
     /* Einschalten federt (--ease-glass wie in der App), Ausschalten gleitet
        ruhig zurueck - dieselbe Asymmetrie wie layout.css. */
     .toggle input:checked + .toggle__track::after {
@@ -2053,7 +2067,7 @@
           <label class="toggle-row"><span class="toggle-row__label" data-i18n="email.enable">Enable email sending</span><span class="toggle"><input type="checkbox" role="switch" id="email-enable"><span class="toggle__track" aria-hidden="true"></span></span></label>
           <div class="hint" data-i18n="email.hint">Uses your own SMTP server (mailbox provider, self-hosted, or a transactional service).</div>
           <!-- Die .env gewinnt ueber die Datenbank, und die App sperrt jedes Feld,
-               das die Umgebung setzt (admin-email.js). Wer SMTP in der App testen
+               das die Umgebung setzt (admin-email.ts). Wer SMTP in der App testen
                und nachstellen will, muss das VOR dieser Entscheidung wissen. -->
           <div class="hint" data-i18n="email.appHint">Whatever you enter here is read-only in the app. If you'd rather manage and test SMTP in the app under Settings → Household → Email (SMTP), skip this step.</div>
         </div>
@@ -2327,7 +2341,11 @@
         <!-- Ohne Label: ueber einer einzigen Zeile "Single Sign-On (OIDC)" stand
              das Label "Single Sign-On" - derselbe Name zweimal untereinander. -->
         <div class="inset-group">
-        <div class="toggle-card" data-setup="oidc-issuer oidc-client-id oidc-client-secret">
+        <!-- Home Assistant steht in derselben Karte wie OIDC, nicht in einer
+             eigenen: es ist dieselbe Frage (wer meldet sich an?) mit einer
+             zweiten Antwort, und die beiden Schalter am Ende der Karte gelten
+             fuer beide Wege. "|" trennt die Wege im data-setup. -->
+        <div class="toggle-card" data-setup="oidc-issuer oidc-client-id oidc-client-secret | ha-url">
           <button type="button" class="toggle-head" data-toggle="oidc-body" aria-expanded="false" aria-controls="oidc-body">
             <span data-i18n="advanced.oidc">Single sign-on (OIDC)</span>
             <span class="toggle-badge" data-state="optional">Optional</span>
@@ -2353,6 +2371,17 @@
             <div class="field">
               <label class="toggle-row"><span class="toggle-row__label" data-i18n="advanced.oidcTrustEmail">Trust email without a verified claim</span><span class="toggle"><input type="checkbox" role="switch" id="adv-oidc-trust-email"><span class="toggle__track" aria-hidden="true"></span></span></label>
               <div class="hint" data-i18n="advanced.oidcTrustEmailHint">Only enable this if your provider does not send email_verified and you trust it.</div>
+            </div>
+            <p class="hint" data-i18n="advanced.homeassistantHint">Home Assistant instead: enter its address and leave the four fields above empty. No registration in Home Assistant is needed; Yuvomi identifies itself with its own address from the first step.</p>
+            <div class="field">
+              <label for="ha-url" data-i18n="advanced.homeassistantUrlLabel">Home Assistant address</label>
+              <input type="url" id="ha-url" placeholder="https://ha.example.com" autocapitalize="off" spellcheck="false" dir="ltr" enterkeyhint="next" aria-describedby="ha-url-hint">
+              <div class="hint" id="ha-url-hint" data-i18n="advanced.homeassistantUrlHint">The address your browser opens Home Assistant under.</div>
+            </div>
+            <div class="field">
+              <label for="ha-internal-url" data-i18n="advanced.homeassistantInternalUrlLabel">Internal address (optional)</label>
+              <input type="url" id="ha-internal-url" placeholder="http://homeassistant:8123" autocapitalize="off" spellcheck="false" dir="ltr" enterkeyhint="next" aria-describedby="ha-internal-url-hint">
+              <div class="hint" id="ha-internal-url-hint" data-i18n="advanced.homeassistantInternalUrlHint">Only if Yuvomi reaches Home Assistant under a different address, for example on the same Docker network. Leave it empty if Home Assistant handles HTTPS itself.</div>
             </div>
             <div class="field">
               <label class="toggle-row"><span class="toggle-row__label" data-i18n="advanced.oidcAllowSignup">Let SSO sign-ins create new accounts</span><span class="toggle"><input type="checkbox" role="switch" id="adv-oidc-allow-signup" checked><span class="toggle__track" aria-hidden="true"></span></span></label>
@@ -2798,6 +2827,7 @@
   <div class="lang-switch">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>
     <select id="lang-switch" aria-label="Language" data-i18n-aria="common.language">
+      <option value="ca">Català</option>
       <option value="de">Deutsch</option>
       <option value="en">English</option>
       <option value="es">Español</option>
@@ -2838,7 +2868,7 @@ import {
   BASELINE_FIELDS, REDIRECT_SOURCES, clearedKeys,
 } from '/rerun-prefill.js';
 import {
-  isValidCron, isAbsoluteContainerPath, isPlaceholderSecret, pairGap, enabledWithoutUrl,
+  isValidCron, isAbsoluteContainerPath, isPlaceholderSecret, pairGap, enabledWithoutUrl, isHttpUrl,
 } from '/field-checks.js';
 
 const $ = id => document.getElementById(id);
@@ -3086,6 +3116,7 @@ const S = {
   SESSION_SECURE: '', TRUST_PROXY: '',
   OIDC_ISSUER: '', OIDC_CLIENT_ID: '', OIDC_CLIENT_SECRET: '', OIDC_REDIRECT_URI: '',
   OIDC_TRUST_EMAIL_WITHOUT_VERIFIED_CLAIM: '', OIDC_ALLOW_SIGNUP: '', AUTH_ALLOW_PASSWORD_LOGIN: '',
+  HOMEASSISTANT_URL: '', HOMEASSISTANT_INTERNAL_URL: '',
   BACKUP_ENABLED: '', BACKUP_SCHEDULE: '', BACKUP_KEEP: '',
   WEBDAV_BACKUP_ENABLED: '', WEBDAV_BACKUP_URL: '', WEBDAV_BACKUP_USERNAME: '',
   WEBDAV_BACKUP_PASSWORD: '', WEBDAV_BACKUP_PATH: '', WEBDAV_BACKUP_KEEP: '',
@@ -3380,6 +3411,7 @@ function buildEnv() {
     OIDC_TRUST_EMAIL_WITHOUT_VERIFIED_CLAIM: S.OIDC_TRUST_EMAIL_WITHOUT_VERIFIED_CLAIM,
     OIDC_ALLOW_SIGNUP: S.OIDC_ALLOW_SIGNUP,
     AUTH_ALLOW_PASSWORD_LOGIN: S.AUTH_ALLOW_PASSWORD_LOGIN,
+    HOMEASSISTANT_URL: S.HOMEASSISTANT_URL, HOMEASSISTANT_INTERNAL_URL: S.HOMEASSISTANT_INTERNAL_URL,
     BACKUP_ENABLED: S.BACKUP_ENABLED, BACKUP_SCHEDULE: S.BACKUP_SCHEDULE, BACKUP_KEEP: S.BACKUP_KEEP,
     WEBDAV_BACKUP_ENABLED: S.WEBDAV_BACKUP_ENABLED, WEBDAV_BACKUP_URL: S.WEBDAV_BACKUP_URL,
     WEBDAV_BACKUP_USERNAME: S.WEBDAV_BACKUP_USERNAME, WEBDAV_BACKUP_PASSWORD: S.WEBDAV_BACKUP_PASSWORD,
@@ -3645,7 +3677,7 @@ let stepTransition = null;
 
 /**
  * Das Bild wechseln - mit Richtung. Muster wie swapPage der App
- * (public/utils/view-transition.js): die Namen stehen nur waehrend des
+ * (public/utils/view-transition.ts): die Namen stehen nur waehrend des
  * Wechsels (html.step-vt), ein Tipp bricht ab, eine verworfene Transition ist
  * kein Fehler. Ohne View Transition laeuft `update` sofort, und die CSS-
  * Animation am neuen Schritt traegt die Richtung (data-step-dir).
@@ -3750,7 +3782,7 @@ function stepSetUp(name) {
       || (!!S.DATA_DIR && S.DATA_DIR !== './data') || !!S.MAX_UPLOAD_MB
       || S.WEBDAV_BACKUP_ENABLED === 'true' || S.DOCUMENT_STORAGE_LOCAL_ENABLED === 'true'
       || S.DOCUMENT_STORAGE_WEBDAV_ENABLED === 'true' || !!S.GOOGLE_DRIVE_REDIRECT_URI;
-    case 'advanced': return !!S.OIDC_ISSUER || S.MODULES_ALLOW_WEB_INSTALL === 'true'
+    case 'advanced': return !!S.OIDC_ISSUER || !!S.HOMEASSISTANT_URL || S.MODULES_ALLOW_WEB_INSTALL === 'true'
       || !!S.FIXER_API_KEY || !!S.VAPID_SUBJECT || !!S.SYNC_INTERVAL_MINUTES
       || [S.ICS_SUBSCRIPTION_ALLOW_PRIVATE_NETWORK, S.RECIPE_PROVIDER_ALLOW_PRIVATE_NETWORK,
         S.WASTE_SOURCE_ALLOW_PRIVATE_NETWORK, S.DOCUMENT_STORAGE_WEBDAV_ALLOW_PRIVATE_NETWORK].includes('true');
@@ -3805,11 +3837,12 @@ function renderStepNav() {
  */
 function refreshBadges() {
   document.querySelectorAll('.toggle-card[data-setup]').forEach(card => {
-    const ready = card.dataset.setup.split(/\s+/).every(id => {
+    // "a b | c": eingerichtet, wenn a und b ODER c stehen (SSO: OIDC oder Home Assistant).
+    const ready = card.dataset.setup.split('|').some(way => way.trim().split(/\s+/).every(id => {
       const el = $(id);
       if (!el) return false;
       return el.type === 'checkbox' ? el.checked : el.value.trim() !== '';
-    });
+    }));
     const badge = card.querySelector('.toggle-badge');
     if (!badge) return;
     badge.dataset.state = ready ? 'set' : 'optional';
@@ -3945,7 +3978,7 @@ function onEnterStep(name) {
     // an DIESEM Schritt haengen und nicht an dem einen Weg dorthin.
     const appUrl = S.BASE_URL || deriveBaseUrl();
     $('done-link').href = appUrl;
-    // Nur echte Blaetter aus public/settings/registry.js, keine Alt-Pfade:
+    // Nur echte Blaetter aus public/settings/registry.ts, keine Alt-Pfade:
     // /settings/modules/options leitet seit #1489 ins Budget-Blatt weiter, der
     // Link "Module waehlen" landete damit bei den Budget-Optionen. Der Guard in
     // test-installer-static.js prueft jedes Ziel gegen die Registry.
@@ -4813,23 +4846,40 @@ $('adv-next').addEventListener('click', () => {
     fail('adv-err', t('advanced.errOidc'), firstEmpty);
     return;
   }
+  // Home Assistant: beide Adressen http(s) mit Host. Eine unveraendert
+  // uebernommene Adresse laeuft schon und wird nicht nachgeprueft.
+  const haUrl = $('ha-url').value.trim();
+  const haInternalUrl = $('ha-internal-url').value.trim();
+  for (const [id, value] of [['ha-url', haUrl], ['ha-internal-url', haInternalUrl]]) {
+    if (value && !untouched(id) && !isHttpUrl(value)) {
+      fail('adv-err', t('advanced.errHomeassistantUrl'), id);
+      return;
+    }
+  }
+  S.HOMEASSISTANT_URL = haUrl;
+  S.HOMEASSISTANT_INTERNAL_URL = haInternalUrl;
   if (coreFilled === 3) {
     Object.assign(S, oidcCore);
     S.OIDC_REDIRECT_URI = $('oidc-redirect').value.trim() || `${origin}/api/v1/auth/oidc/callback`;
     // Nur schreiben, wenn ausdrücklich gesetzt: der Schalter senkt die Sicherheit
     // und der Server-Default (verlangt email_verified) ist der richtige.
     S.OIDC_TRUST_EMAIL_WITHOUT_VERIFIED_CLAIM = $('adv-oidc-trust-email').checked ? 'true' : '';
-    // Andersherum als beim Schalter darueber: hier ist der ABGEWAEHLTE Zustand
-    // der, der in die .env muss. Der Server-Default legt Konten an, das Haekchen
-    // ist also nur die Bestaetigung des Defaults und braucht keine Zeile.
-    S.OIDC_ALLOW_SIGNUP = $('adv-oidc-allow-signup').checked ? '' : 'false';
-    // Dasselbe Muster: der Server laesst die Passwort-Anmeldung zu, das Haekchen
-    // bestaetigt nur den Default. Und der abgewaehlte Zustand ist ohne OIDC
-    // wirkungslos - deshalb steht er ausschliesslich in diesem Zweig.
-    S.AUTH_ALLOW_PASSWORD_LOGIN = $('adv-auth-password-login').checked ? '' : 'false';
   } else {
     S.OIDC_ISSUER = ''; S.OIDC_CLIENT_ID = ''; S.OIDC_CLIENT_SECRET = ''; S.OIDC_REDIRECT_URI = '';
     S.OIDC_TRUST_EMAIL_WITHOUT_VERIFIED_CLAIM = '';
+  }
+  // Die beiden Schalter gelten fuer OIDC und Home Assistant gleich
+  // (isOidcEnabled im Server kennt beide Wege).
+  if (coreFilled === 3 || haUrl) {
+    // Andersherum als beim E-Mail-Schalter darueber: hier ist der ABGEWAEHLTE
+    // Zustand der, der in die .env muss. Der Server-Default legt Konten an, das
+    // Haekchen ist also nur die Bestaetigung des Defaults und braucht keine Zeile.
+    S.OIDC_ALLOW_SIGNUP = $('adv-oidc-allow-signup').checked ? '' : 'false';
+    // Dasselbe Muster: der Server laesst die Passwort-Anmeldung zu, das Haekchen
+    // bestaetigt nur den Default. Und der abgewaehlte Zustand ist ohne SSO
+    // wirkungslos - deshalb steht er ausschliesslich in diesem Zweig.
+    S.AUTH_ALLOW_PASSWORD_LOGIN = $('adv-auth-password-login').checked ? '' : 'false';
+  } else {
     S.OIDC_ALLOW_SIGNUP = '';
     S.AUTH_ALLOW_PASSWORD_LOGIN = '';
   }
@@ -4922,7 +4972,8 @@ function renderReview() {
     S.DOCUMENT_STORAGE_WEBDAV_ALLOW_PRIVATE_NETWORK === 'true' && t('review.privateNetworkWebdav'),
   ].filter(Boolean);
   fillReviewGroup([
-    ['rv-oidc', S.OIDC_ISSUER ? setUp : ''],
+    // Home Assistant zeigt seine Adresse, wie die WebDAV-Zeilen ihre URL.
+    ['rv-oidc', S.OIDC_ISSUER ? setUp : S.HOMEASSISTANT_URL],
     ['rv-private-network', privateNet.length ? privateNet.join(', ') : t('review.off')],
     // Wie die Heimnetz-Zeile immer da, auch mit "Aus": ein Schalter, der
     // Skript aus dem Browser auf den Server laesst, gehoert auf die Pruefseite.

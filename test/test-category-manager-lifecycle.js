@@ -4,6 +4,8 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { pageSource, pageSourceFiles } from './page-files.js';
+import { litDocument, markupOf } from './lit-markup.js';
 
 globalThis.HTMLElement = class HTMLElement extends EventTarget {};
 globalThis.CustomEvent = class CustomEvent extends Event {
@@ -23,7 +25,11 @@ globalThis.customElements = {
 };
 
 const { api } = await import('/api.js');
-await import('../public/components/category-manager.js');
+await import('../public/components/category-manager/index.ts');
+const { deleteCategory, renameCategory } = await import('../public/components/category-manager/mutations.ts');
+const { groupSection, rowActionsHtml, rowMark, unifiedAddForm } = await import('../public/components/category-manager/markup.ts');
+const { persistOrder, persistSubOrder, warnDragUnavailable } = await import('../public/components/category-manager/reorder.ts');
+const { chooseAddIcon, chooseIcon } = await import('../public/components/category-manager/icons.ts');
 
 function managerWithCategory(options = {}) {
   const manager = new CategoryManager();
@@ -40,7 +46,7 @@ test('the caller deleteConfirmKey reaches the confirmation dialog', async () => 
   globalThis.__confirmOverModal = (...args) => { [question] = args; return false; };
   try {
     const manager = managerWithCategory({ deleteConfirmKey: 'shopping.deleteShopConfirm' });
-    await manager._delete('7');
+    await deleteCategory(manager, '7');
     assert.match(question, /^shopping\.deleteShopConfirm/);
     assert.equal(manager._cats.length, 1);
   } finally {
@@ -89,7 +95,7 @@ test('configured row icon resolver controls the rendered category glyph', () => 
     rowIconResolver: (category) => category.scope === 'personal' ? 'user-round' : 'house',
   });
 
-  const markup = manager._markHtml({ id: 7, name: 'Old', scope: 'personal', icon: 'fallback' });
+  const markup = markupOf(rowMark(manager, { id: 7, name: 'Old', scope: 'personal', icon: 'fallback' }));
 
   assert.match(markup, /data-lucide="user-round"/);
   assert.doesNotMatch(markup, /data-lucide="fallback"/);
@@ -105,15 +111,15 @@ test('configured scope label key labels the unified scope selector', () => {
     addScopeLabelKey: 'custom.scope.label',
   });
 
-  assert.match(manager._unifiedAddFormHtml(), /aria-label="custom\.scope\.label"/);
+  assert.match(markupOf(unifiedAddForm(manager)), /aria-label="custom\.scope\.label"/);
 });
 
 test('configured add-name limit reaches the unified category input', () => {
   const legacy = managerWithCategory({ unifiedAdd: true });
   const notes = managerWithCategory({ unifiedAdd: true, addMaxLength: 80 });
 
-  assert.match(legacy._unifiedAddFormHtml(), /maxlength="60"/);
-  assert.match(notes._unifiedAddFormHtml(), /maxlength="80"/);
+  assert.match(markupOf(unifiedAddForm(legacy)), /maxlength="60"/);
+  assert.match(markupOf(unifiedAddForm(notes)), /maxlength="80"/);
 });
 
 test('configured group field renders categories returned with a scope', () => {
@@ -129,7 +135,7 @@ test('configured group field renders categories returned with a scope', () => {
     { id: 8, name: 'Family', scope: 'household' },
   ];
 
-  const markup = manager._groupSectionHtml(manager._groups[1]);
+  const markup = markupOf(groupSection(manager, manager._groups[1]));
 
   assert.match(markup, />Family</);
   assert.doesNotMatch(markup, />Mine</);
@@ -184,7 +190,7 @@ test('a 409 reopens rename with the rejected value', async () => {
   };
   try {
     const manager = managerWithCategory();
-    await manager._rename('7');
+    await renameCategory(manager, '7');
 
     assert.deepEqual(defaults, ['Old', 'Rejected']);
     assert.equal(attempts, 1);
@@ -207,7 +213,7 @@ test('a non-409 rename error stops without reopening', async () => {
   };
   try {
     const manager = managerWithCategory();
-    await manager._rename('7');
+    await renameCategory(manager, '7');
 
     assert.deepEqual(defaults, ['Old']);
     assert.equal(manager._cats[0].name, 'Old');
@@ -235,7 +241,7 @@ test('a successful retry persists the accepted rename', async () => {
     const manager = managerWithCategory();
     let changes = 0;
     manager.addEventListener('category-manager-changed', () => { changes += 1; });
-    await manager._rename('7');
+    await renameCategory(manager, '7');
 
     assert.deepEqual(defaults, ['Old', 'Taken']);
     assert.equal(attempts, 2);
@@ -267,7 +273,7 @@ test('a stale 409 reports the error without reopening rename in a newer modal co
   };
   try {
     const manager = managerWithCategory();
-    await manager._rename('7');
+    await renameCategory(manager, '7');
 
     assert.deepEqual(defaults, ['Old']);
     assert.equal(attempts, 1);
@@ -292,7 +298,7 @@ test('cancelling rename sends no request and keeps the category', async () => {
   };
   try {
     const manager = managerWithCategory();
-    await manager._rename('7');
+    await renameCategory(manager, '7');
 
     assert.equal(attempts, 0);
     assert.equal(manager._cats[0].name, 'Old');
@@ -318,7 +324,7 @@ test('das verzoegerte DELETE meldet sich beim Zuhoerer, der sich nicht abgemelde
   // test-browser-loader.mjs loest confirmOverModal() bereits zu true auf. Auf die
   // Anfrage selbst warten, statt anzunehmen, dass dynamischer Import und Bestaetigung
   // nach einer Runde der Ereignisschleife beide durch sind.
-  const deletion = manager._delete('7');
+  const deletion = deleteCategory(manager, '7');
   await deleteStarted;
 
   // Der Loeschdialog hat das Modal an dieser Stelle laengst geschlossen. Der
@@ -337,14 +343,14 @@ test('ein fehlgeschlagenes DELETE behaelt die Kategorie und meldet keine Aenderu
   const manager = managerWithCategory();
   manager.addEventListener('category-manager-changed', () => { eventCount += 1; });
 
-  await manager._delete('7');
+  await deleteCategory(manager, '7');
 
   assert.equal(eventCount, 0);
   assert.equal(manager._cats.length, 1);
 });
 
 test('ohne Argument traegt das Ereignis ein leeres detail, kein undefined', () => {
-  // `refresh(e.detail)` in notes.js liest `change.action` - kaeme hier `undefined`
+  // `refresh(e.detail)` in notes/dialogs/category-manager.ts liest `change.action` - kaeme hier `undefined`
   // heraus, wuerde jede Mutation ausser dem Loeschen am Zugriff scheitern.
   let seen = 'nicht gefeuert';
   const manager = managerWithCategory();
@@ -409,8 +415,8 @@ test('localizedLabels: Schreibwege tragen die Sprache nicht', async () => {
   api.delete = async (path) => { paths.push(path); return { data: null }; };
   try {
     const manager = managerWithCategory({ basePath: '/budget/categories', localizedLabels: true });
-    await manager._rename('7');
-    await manager._delete('7');
+    await renameCategory(manager, '7');
+    await deleteCategory(manager, '7');
     assert.deepEqual(paths, ['/budget/categories/7', '/budget/categories/7']);
   } finally {
     api.put = previousPut;
@@ -460,14 +466,42 @@ test('ohne errorFallbackKey sagt der Verwalter den allgemeinen Satz, nie den des
   }
 });
 
-test('der Einkauf verlangt den allgemeinen Satz an beiden Verwaltern', async () => {
-  const { readFileSync } = await import('node:fs');
-  const { withoutCommentsKeepingLines } = await import('./source-text.js');
-  const page = withoutCommentsKeepingLines(readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8'));
-  const calls = [...page.matchAll(/manager\.configure\(\{[\s\S]*?\n\s*\}\);/g)].map((m) => m[0]);
-  assert.equal(calls.length, 2, 'Laeden und Kategorien');
-  for (const call of calls) assert.match(call, /errorFallbackKey:\s*'common\.errorGeneric'/);
+test('laesst sich SortableJS nicht laden, warnt der Verwalter einmal und schweigt danach', () => {
+  const manager = managerWithCategory();
+  const warn = console.warn;
+  let warned = 0;
+  console.warn = () => { warned += 1; };
+  try {
+    warnDragUnavailable(manager, new Error('offline'));
+    warnDragUnavailable(manager, new Error('offline'));
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(warned, 1);
 });
+
+test('die eigenen Gruende des Verwalters sagen seinen Satz, mit der Zahl der Eintraege', () => {
+  const manager = managerWithCategory();
+  for (const [reason, sentence] of [
+    ['category_in_use', 'category.errorInUse{"count":3}'], ['category_last', 'category.errorLast'], ['category_exists', 'category.errorExists'],
+    ['subcategory_in_use', 'category.errorSubInUse{"count":3}'], ['subcategory_last', 'category.errorSubLast'], ['subcategory_exists', 'category.errorSubExists'],
+  ]) assert.equal(manager._errMsg({ status: 409, data: { reason, count: 3 } }), sentence, reason);
+});
+
+// Der Server zaehlt nur, was die Person sieht (test:household-visibility): bei 0
+// steht der Satz ohne Zahl da, und nichts deutet auf verborgene Eintraege.
+test('eine Kategorie in Benutzung ohne sichtbaren Eintrag sagt den Satz ohne Zahl', () => {
+  const manager = managerWithCategory();
+  assert.equal(manager._errMsg({ status: 409, data: { reason: 'category_in_use', count: 0 } }), 'category.errorStillInUse');
+});
+
+test('ein Inventar-Ort mit Gegenstaenden anderer sagt seinen eigenen Satz', () => {
+  const manager = managerWithCategory({ errorFallbackKey: 'common.errorGeneric' });
+  assert.equal(manager._errMsg(Object.assign(new Error('x'), { status: 403, data: { reason: 'inventory_holds_items_of_others' } })), 'inventory.errorHoldsItemsOfOthers');
+});
+
+// Der Einkauf verlangt den allgemeinen Satz an beiden Verwaltern: test:shopping-page
+// misst errorFallbackKey an dem, was die Seite den beiden Verwaltern uebergibt.
 
 // #1909: sagt der Server, dass es die Zeile nicht mehr gibt (jemand anderes hat
 // sie geloescht, waehrend der Dialog offen war), holt der Manager seine Liste
@@ -489,7 +523,7 @@ async function deleteAnswering(err, { connected = true, options = {} } = {}) {
   const previousDelete = api.delete;
   api.delete = async () => { throw err; };
   try {
-    await manager._delete('7');
+    await deleteCategory(manager, '7');
   } finally {
     delete globalThis.__confirmOverModal;
     api.delete = previousDelete;
@@ -614,26 +648,26 @@ test('without alreadyDeletedReason a failed delete stays a failure', async () =>
 });
 
 test('every page names the alreadyDeletedReason of its manager, once per manager', async () => {
-  const { readFileSync, readdirSync } = await import('node:fs');
+  const { readFileSync } = await import('node:fs');
   const { withoutCommentsKeepingLines } = await import('./source-text.js');
   const dir = new URL('../public/pages/', import.meta.url);
   const found = [];
-  for (const file of readdirSync(dir).filter((f) => f.endsWith('.js'))) {
+  for (const file of pageSourceFiles()) {
     const page = withoutCommentsKeepingLines(readFileSync(new URL(file, dir), 'utf8'));
     for (const m of page.matchAll(/alreadyDeletedReason:\s*'([^']+)'/g)) found.push(`${file}: ${m[1]}`);
   }
   assert.deepEqual(found.sort(), [
     // #1909: die Orte und Kategorien des Inventars nennen ihr "gibt es nicht mehr",
     // seit der letzten Scheibe auch Budget, Aufgaben, Kontakte, Notizen und Vorrat.
-    'budget.js: budget_category_not_found',
-    'contacts.js: contacts_category_not_found',
-    'inventory.js: inventory_category_not_found',
-    'inventory.js: inventory_location_not_found',
-    'notes.js: notes_category_not_found',
-    'pantry.js: pantry_location_not_found',
-    'shopping.js: shopping_category_not_found',
-    'shopping.js: shopping_store_not_found',
-    'tasks.js: tasks_category_not_found',
+    'budget/dialogs/category-manager.ts: budget_category_not_found',
+    'contacts/dialogs/category-manager.ts: contacts_category_not_found',
+    'inventory/dialogs/managers.ts: inventory_category_not_found',
+    'inventory/dialogs/managers.ts: inventory_location_not_found',
+    'notes/dialogs/category-manager.ts: notes_category_not_found',
+    'pantry/dialogs/locations.ts: pantry_location_not_found',
+    'shopping/dialogs/managers.ts: shopping_category_not_found',
+    'shopping/dialogs/managers.ts: shopping_store_not_found',
+    'tasks/dialogs/tags.ts: tasks_category_not_found',
   ]);
 });
 
@@ -668,8 +702,8 @@ async function successToasts(options) {
       preventDefault() {},
       target: { closest: (selector) => (selector === '.cat-add-form' ? form : null) },
     });
-    await manager._rename('7');
-    await manager._delete('7');
+    await renameCategory(manager, '7');
+    await deleteCategory(manager, '7');
   } finally {
     Object.assign(api, previous);
     delete globalThis.__promptModal;
@@ -683,7 +717,7 @@ async function successToasts(options) {
  *  stehen sie als Eintraege im Mehr-Menue der Zeile (Text des Eintrags). */
 function rowActionLabels(options, rowOptions = {}) {
   const manager = managerWithCategory(options);
-  const html = manager._rowActionsHtml('Rewe', { isFirst: false, isLast: false, ...rowOptions });
+  const html = rowActionsHtml(manager, 'Rewe', { isFirst: false, isLast: false, ...rowOptions });
   return [...html.matchAll(/class="popover-menu__item[^"]*"[\s\S]*?<span>([a-zA-Z.]+)\{/g)].map((m) => m[1]);
 }
 
@@ -693,7 +727,7 @@ function rowActionLabels(options, rowOptions = {}) {
 // bleibt das Umbenennen-Ziel, Auf/Ab stehen fuer Tastatur und Schalter im Menue.
 test('R19: eine Kategoriezeile traegt einen Mehr-Knopf statt vier Icons', () => {
   const manager = managerWithCategory({});
-  const html = manager._rowActionsHtml('Rewe', { isFirst: true, isLast: false });
+  const html = rowActionsHtml(manager, 'Rewe', { isFirst: true, isLast: false });
   assert.equal((html.match(/class="row-action /g) ?? []).length, 1, 'genau ein sichtbarer Zeilenknopf');
   assert.match(html, /class="row-action row-action--more[^"]*"[^>]*aria-label="common\.moreActionsNamed\{/);
   assert.match(html, /data-action="up"[^>]*disabled|disabled[^>]*data-action="up"/, 'an der Kante ist der Schritt gesperrt');
@@ -745,14 +779,13 @@ test('wording options: an empty or missing value never blanks a text', async () 
 async function sentOrder(options) {
   const manager = managerWithCategory(options);
   manager._fetch = async () => {};
-  manager._announceMove = () => {};
   manager._notifyChanged = () => {};
   const previousPatch = api.patch;
   /** @type {any} */
   let sent = null;
   api.patch = async (/** @type {string} */ _path, /** @type {any} */ body) => { sent = body; return { data: [] }; };
   try {
-    await manager._persistOrder('', ['5', '3', '12'], '3');
+    await persistOrder(manager, '', ['5', '3', '12'], '3');
   } finally {
     api.patch = previousPatch;
   }
@@ -775,7 +808,6 @@ async function sentSubOrder(options) {
   const manager = managerWithCategory(options);
   manager._fetch = async () => {};
   manager._renderSublist = () => {};
-  manager._announceMove = () => {};
   manager._notifyChanged = () => {};
   const previousPatch = api.patch;
   /** @type {any} */
@@ -784,7 +816,7 @@ async function sentSubOrder(options) {
   let sentPath = '';
   api.patch = async (/** @type {string} */ path, /** @type {any} */ body) => { sentPath = path; sent = body; return { data: [] }; };
   try {
-    await manager._persistSubOrder('7', ['5', '3', '12'], '3');
+    await persistSubOrder(manager, '7', ['5', '3', '12'], '3');
   } finally {
     api.patch = previousPatch;
   }
@@ -804,15 +836,273 @@ test('without numericKeys the order of the sub rows stays the key text', async (
 // The shopping categories joined in #2810 (group 8): their keys are row ids too,
 // and the route reads the order as numbers.
 test('numericKeys: only the managers keyed by row ids switch it on (pantry and inventory locations, shopping categories)', async () => {
-  const { readFileSync, readdirSync } = await import('node:fs');
+  const { readFileSync } = await import('node:fs');
   const { withoutCommentsKeepingLines } = await import('./source-text.js');
   const dir = new URL('../public/pages/', import.meta.url);
   const found = [];
-  for (const file of readdirSync(dir).filter((f) => f.endsWith('.js'))) {
+  for (const file of pageSourceFiles()) {
     const page = withoutCommentsKeepingLines(readFileSync(new URL(file, dir), 'utf8'));
     for (const m of page.matchAll(/basePath:\s*'([^']+)'[\s\S]*?\}\);/g)) {
       if (/numericKeys:\s*true/.test(m[0])) found.push(`${file}: ${m[1]}`);
     }
   }
-  assert.deepEqual(found.sort(), ['inventory.js: /inventory/locations', 'pantry.js: /pantry/locations', 'shopping.js: /shopping/categories']);
+  assert.deepEqual(found.sort(), ['inventory/dialogs/managers.ts: /inventory/locations', 'pantry/dialogs/locations.ts: /pantry/locations', 'shopping/dialogs/managers.ts: /shopping/categories']);
+});
+
+// ── Icons of one's own categories (#1991) ───────────────────────────────────
+
+/**
+ * A manager with icon picking on, and a picker that answers with `choice`.
+ * @param {string | null} [choice]
+ * @param {Record<string, unknown>} [options]
+ * @returns {any}
+ */
+function iconManager(choice, options = {}) {
+  const manager = /** @type {any} */ (managerWithCategory({ basePath: '/pantry/locations', iconFallback: 'package', ...options }));
+  manager._cats = [{ id: 7, name: 'Old', icon: 'leaf' }];
+  manager.asked = [];
+  manager._pickIcon = async (/** @type {string} */ current) => { manager.asked.push(current); return choice; };
+  manager.changes = 0;
+  manager.addEventListener('category-manager-changed', () => { manager.changes++; });
+  return manager;
+}
+
+/**
+ * @param {(path: string, body: any) => unknown} put
+ * @param {(calls: any[]) => Promise<void>} run
+ */
+async function withPut(put, run) {
+  const previous = api.put;
+  /** @type {any[]} */
+  const calls = [];
+  api.put = async (/** @type {string} */ path, /** @type {any} */ body) => { calls.push({ path, body }); return put(path, body); };
+  try { await run(calls); } finally { api.put = previous; }
+}
+
+const saved = (/** @type {string} */ _path, /** @type {any} */ body) => ({ data: { id: 7, name: 'Old', ...body } });
+
+test('choosing a row icon sends the icon alone and tells the page', async () => {
+  await withPut(saved, async (calls) => {
+    const manager = iconManager('bike');
+    await chooseIcon(manager, '7');
+    assert.deepEqual(manager.asked, ['leaf']);
+    assert.deepEqual(calls, [{ path: '/pantry/locations/7', body: { icon: 'bike' } }]);
+    assert.equal(manager._cats[0].icon, 'bike');
+    assert.equal(manager.changes, 1);
+  });
+});
+
+test('closing the picker or choosing the same icon sends nothing', async () => {
+  await withPut(saved, async (calls) => {
+    await chooseIcon(iconManager(undefined), '7');
+    await chooseIcon(iconManager('leaf'), '7');
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('"no icon" stores the module default', async () => {
+  await withPut(saved, async (calls) => {
+    await chooseIcon(iconManager(null), '7');
+    assert.deepEqual(calls[0].body, { icon: 'package' });
+  });
+});
+
+test('a failed icon save keeps the old icon and can be tried again', async () => {
+  let fail = true;
+  await withPut((path, body) => {
+    if (fail) throw Object.assign(new Error('offline'), { status: 0 });
+    return saved(path, body);
+  }, async (calls) => {
+    const manager = iconManager('bike');
+    await chooseIcon(manager, '7');
+    assert.equal(manager._cats[0].icon, 'leaf');
+    assert.equal(manager.changes, 0);
+    fail = false;
+    await chooseIcon(manager, '7');
+    assert.equal(calls.length, 2);
+    assert.equal(manager._cats[0].icon, 'bike');
+  });
+});
+
+test('a second tap during a slow save asks nothing and sends nothing', async () => {
+  /** @type {() => void} */
+  let release = () => {};
+  await withPut((path, body) => new Promise((resolve) => { release = () => resolve(saved(path, body)); }), async (calls) => {
+    const manager = iconManager('bike');
+    const first = chooseIcon(manager, '7');
+    await new Promise((resolve) => setImmediate(() => resolve(undefined)));
+    await chooseIcon(manager, '7');
+    release();
+    await first;
+    assert.equal(manager.asked.length, 1);
+    assert.equal(calls.length, 1);
+  });
+});
+
+/** A drawn icon button: its slot, its attributes, and how often it got the focus. */
+function drawnButton() {
+  const slot = litDocument.createElement('span');
+  /** @type {Map<string, string>} */
+  const attributes = new Map();
+  const button = {
+    slot, attributes, focused: 0,
+    focus() { button.focused++; },
+    closest: () => null,
+    setAttribute: (/** @type {string} */ name, /** @type {string} */ value) => { attributes.set(name, value); },
+    removeAttribute: (/** @type {string} */ name) => { attributes.delete(name); },
+    querySelector: () => slot,
+    glyph: () => /data-lucide="([^"]+)"/.exec(slot.innerHTML)?.[1],
+  };
+  return button;
+}
+
+test('the row button gets the focus back, says busy while the save runs, and draws the new icon', async () => {
+  /** @type {() => void} */
+  let release = () => {};
+  await withPut((path, body) => new Promise((resolve) => { release = () => resolve(saved(path, body)); }), async () => {
+    const button = drawnButton();
+    const row = {
+      querySelector: (/** @type {string} */ s) => (s === '[data-action="icon"]' ? button : null),
+      querySelectorAll: (/** @type {string} */ s) => (s === '[data-icon-slot]' ? [button.slot] : [button]),
+    };
+    const manager = iconManager('bike');
+    manager.querySelector = (/** @type {string} */ s) => (s === '.cat-row[data-key="7"]' ? row : null);
+    const choosing = chooseIcon(manager, '7');
+    await new Promise((resolve) => setImmediate(() => resolve(undefined)));
+    assert.equal(button.focused, 1);
+    assert.deepEqual([...button.attributes], [['aria-busy', 'true'], ['aria-disabled', 'true']]);
+    assert.equal(button.glyph(), undefined, 'nothing new before the server said yes');
+    release();
+    await choosing;
+    assert.deepEqual([...button.attributes], []);
+    assert.equal(button.glyph(), 'bike');
+
+    manager._pickIcon = async () => undefined;
+    await chooseIcon(manager, '7');
+    assert.equal(button.focused, 2, 'also after closing the picker without a choice');
+  });
+});
+
+test('the icon button of the add form gets the focus back and draws the choice', async () => {
+  const button = drawnButton();
+  const manager = iconManager('bike');
+  manager.querySelector = (/** @type {string} */ s) => (s === '.cat-add-form[data-group=""] [data-action="add-icon"]' ? button : null);
+  await chooseAddIcon(manager, '');
+  assert.deepEqual([button.focused, button.glyph()], [1, 'bike']);
+});
+
+test('a manager closed while the picker was open saves nothing', async () => {
+  await withPut(saved, async (calls) => {
+    const manager = iconManager('bike');
+    Object.defineProperty(manager, 'isConnected', { value: false });
+    await chooseIcon(manager, '7');
+    assert.deepEqual(calls, []);
+  });
+});
+
+test('a rename by somebody else while the picker was open survives and is drawn', async () => {
+  await withPut((_path, body) => ({ data: { id: 7, name: 'Renamed elsewhere', ...body } }), async () => {
+    const manager = iconManager('bike');
+    /** @type {string[]} */
+    const drawn = [];
+    manager._renderGroup = (/** @type {string} */ key) => drawn.push(key);
+    await chooseIcon(manager, '7');
+    assert.equal(manager._cats[0].name, 'Renamed elsewhere');
+    assert.equal(drawn.length, 1);
+  });
+});
+
+test('the add form sends the chosen icon once, and none without a choice', async () => {
+  const previous = api.post;
+  /** @type {any[]} */
+  const bodies = [];
+  api.post = async (/** @type {string} */ _path, /** @type {any} */ body) => { bodies.push(body); return { data: { id: 8 + bodies.length, ...body } }; };
+  try {
+    const manager = iconManager('bike');
+    const input = { value: 'Garage' };
+    const form = { dataset: { group: '' }, querySelector: (/** @type {string} */ selector) => (selector === 'input' ? input : null) };
+    const submit = () => manager._onSubmit({ preventDefault() {}, target: { closest: (/** @type {string} */ s) => (s === '.cat-add-form' ? form : null) } });
+    await chooseAddIcon(manager, '');
+    assert.match(markupOf(groupSection(manager, manager._groups[0])), /data-lucide="bike"/);
+    await submit();
+    await submit();
+    assert.deepEqual(bodies, [{ name: 'Garage', icon: 'bike' }, { name: 'Garage' }]);
+  } finally {
+    api.post = previous;
+  }
+});
+
+test('the row icon is a named button; an unknown stored name draws the default', () => {
+  const previous = globalThis.window.lucide;
+  globalThis.window.lucide = { icons: { Leaf: [], Package: [] } };
+  try {
+    const manager = iconManager();
+    const markup = markupOf(rowMark(manager, { id: 7, name: 'Old', icon: 'leaf' }));
+    assert.match(markup, /<button[^>]*data-action="icon"/);
+    assert.match(markup, /aria-label="category\.iconNamed[^"]*Old/);
+    assert.match(markup, /data-lucide="leaf"/);
+    for (const icon of ['no-such-icon', '"><img onerror=1>', null]) {
+      const unknown = markupOf(rowMark(manager, { id: 7, name: 'Old', icon }));
+      assert.match(unknown, /data-lucide="package"/);
+      assert.doesNotMatch(unknown, /no-such|onerror/);
+    }
+  } finally {
+    globalThis.window.lucide = previous;
+  }
+});
+
+test('a manager with a palette keeps the mark for colour and offers the icon in its strip', () => {
+  const manager = iconManager(undefined, { iconFallback: 'tag', colors: ['var(--color-success)'] });
+  const markup = markupOf(groupSection(manager, manager._groups[0]));
+  assert.match(markup, /data-action="color"[^>]*aria-label="category\.iconAndColorNamed/);
+  assert.match(markup, /cat-row__colors[\s\S]*data-action="icon"/);
+});
+
+test('a manager without iconFallback draws no icon button', () => {
+  const manager = managerWithCategory();
+  const markup = markupOf(groupSection(manager, manager._groups[0]));
+  assert.doesNotMatch(markup, /data-action="(add-)?icon"/);
+});
+
+test('exactly the four managers with an icon column turn the choice on', () => {
+  const calls = (/** @type {string} */ page) => pageSource(page).match(/iconFallback: '[a-z-]+'/g) ?? [];
+  assert.deepEqual(calls('shopping'), ["iconFallback: 'tag'"]);
+  assert.deepEqual(calls('contacts'), ["iconFallback: 'tag'"]);
+  assert.deepEqual(calls('inventory'), ["iconFallback: 'package'"]);
+  assert.deepEqual(calls('pantry'), ["iconFallback: 'package'"]);
+  for (const page of ['budget', 'notes', 'tasks']) assert.deepEqual(calls(page), [], page);
+});
+
+test('read-only views draw the chosen icon and survive an unknown one', async () => {
+  const { categoryIcon } = await import('../public/pages/contacts/common.ts');
+  const { state: contacts } = await import('../public/pages/contacts/state.ts');
+  const { placeChips } = await import('../public/pages/pantry/views/filters.ts');
+  const { itemReadMarkup } = await import('../public/pages/pantry/dialogs/item.ts');
+  const { state: pantry } = await import('../public/pages/pantry/state.ts');
+  const { filterChipHtml } = await import('../public/utils/filter-sheet.ts');
+  const previous = globalThis.window.lucide;
+  globalThis.window.lucide = { icons: { Bike: [], Tag: [], MapPin: [] } };
+  try {
+    contacts.categories = [{ key: 'a', name: 'A', icon: 'bike' }, { key: 'b', name: 'B', icon: 'gone-icon' }];
+    assert.match(markupOf(categoryIcon('a')), /data-lucide="bike"/);
+    assert.match(markupOf(categoryIcon('b')), /data-lucide="tag"/);
+
+    pantry.locations = [{ id: 1, name: 'Shed', icon: 'bike' }, { id: 2, name: 'Attic', icon: 'gone-icon' }];
+    assert.deepEqual(placeChips(/** @type {any} */ ([{ location_id: 1 }, { location_id: 2 }])).map((chip) => chip.icon), ['bike', 'map-pin']);
+
+    const read = markupOf(itemReadMarkup(/** @type {any} */ ({ id: 1, name: 'x', quantity: 1, unit: 'pcs', location_id: 1, location_name: 'Shed', location_icon: 'bike' })));
+    assert.match(read, /data-lucide="bike"/);
+    assert.doesNotMatch(read, /data-lucide="map-pin"/);
+
+    const { renderItemDetail } = await import('../public/pages/inventory/views/detail-rows.ts');
+    const categoryRowIcon = (/** @type {string} */ icon) => /** @type {any[]} */ (renderItemDetail(/** @type {any} */ ({ id: 1, name: 'x', category: 'other', category_name: 'Other', condition: 'good', status: 'owned', category_icon: icon }), null, null, false))
+      .find((row) => row.label === 'inventory.categoryLabel').icon;
+    assert.equal(categoryRowIcon('bike'), 'bike');
+    assert.equal(categoryRowIcon('gone-icon'), 'package');
+
+    assert.match(filterChipHtml({ filter: 'c', value: 'a', label: 'A', active: false, icon: 'bike' }), /data-lucide="bike"/);
+    assert.doesNotMatch(filterChipHtml({ filter: 'c', value: '', label: 'All', active: false }), /data-lucide/);
+  } finally {
+    globalThis.window.lucide = previous;
+  }
 });

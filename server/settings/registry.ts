@@ -59,6 +59,7 @@ import {
   MAX_TASK_POINTS,
   MIN_CALENDAR_DURATION,
   MODULE_ORDER_RE,
+  isModuleColorKey,
   SCHEDULE_TEMPLATE_KEYS,
   SUBDIVISION_RE,
   TOGGLEABLE_MODULES,
@@ -78,8 +79,11 @@ import {
   parseDefaultReminders,
   parseDisabledModules,
   parseHiddenModules,
+  parseHolidayExtraRegions,
   parseMealTypeNames,
+  validateHolidayExtraRegions,
   parseMobileNavOrder,
+  parseModuleColors,
   parseModuleOrder,
   parsePhoneWidgetConfig,
   parseScheduleHiddenTemplates,
@@ -88,10 +92,13 @@ import {
 } from './values.ts';
 // Shared isomorphic util (#620, allowlist in test/test-layer-boundary.js): the
 // same id format the event modal and the settings use.
-import { parseSyncTargetValue } from '../../public/utils/sync-target.js';
+import { parseSyncTargetValue } from '../../public/shared/sync-target.ts';
 // The selectable currencies - one list for server and browser (#841, allowlist
 // in test/test-layer-boundary.js).
-import { CURRENCY_CODES } from '../../public/utils/currency-codes.js';
+import { CURRENCY_CODES } from '../../public/shared/currency-codes.ts';
+import { CONTACT_NAME_ORDERS, DEFAULT_CONTACT_NAME_ORDER } from '../../public/shared/contact-name.ts';
+import { normalizeBudgetMonthStart, MAX_BUDGET_MONTH_START } from '../../public/shared/budget-period.ts';
+import { withTx, type TxDatabase } from '../db/tx.ts';
 
 // --------------------------------------------------------------------------
 // The interface types
@@ -128,10 +135,8 @@ export type Refusal =
   | { kind: 'invalid'; message: string }
   | { kind: 'unauthenticated' };
 
-/** A connection that can nest a transaction (better-sqlite3). */
-export type SettingsDatabase = Database & {
-  transaction<T>(fn: () => T): () => T;
-};
+/** A connection that can nest a transaction (withTx, both drivers). */
+export type SettingsDatabase = Database & TxDatabase;
 
 export type Effects = Readonly<{
   /** The household zone was written: re-key the series' occurrences (#2034, F5). */
@@ -410,8 +415,26 @@ const ENTRIES: readonly Entry[] = [
   householdChoice('time_format', 'member', VALID_TIME_FORMATS, DEFAULT_TIME_FORMAT, 'time format'),
   // Week start - household-wide, every member may change it (like date/time format).
   householdChoice('week_start', 'member', VALID_WEEK_STARTS, DEFAULT_WEEK_START, 'week start'),
+  // How contacts are named where they are shown (#3791) - like the date format, any member.
+  householdChoice('contact_name_order', 'member', CONTACT_NAME_ORDERS, DEFAULT_CONTACT_NAME_ORDER, 'contact name order'),
   // Budget mode - a household-wide decision of principle, admin only (#476/#505).
   householdChoice('budget_mode', 'admin', VALID_BUDGET_MODES, DEFAULT_BUDGET_MODE, 'budget mode'),
+  // The day the budget month starts on (#2063). It only decides how bookings are
+  // grouped (public/shared/budget-period.ts): nothing stored changes with it.
+  {
+    field: 'budget_month_start',
+    storage: ['budget_month_start'],
+    scope: 'household',
+    write: 'admin',
+    read: (ctx) => normalizeBudgetMonthStart(ctx.get('budget_month_start')),
+    apply(input, ctx) {
+      if (typeof input !== 'number' || normalizeBudgetMonthStart(input) !== input) {
+        return invalid(`budget_month_start must be a whole number from 1 to ${MAX_BUDGET_MONTH_START}.`);
+      }
+      ctx.set('budget_month_start', String(input));
+      return null;
+    },
+  },
   // Which region preset the user chose. Needed because several regions share the
   // same currency/date/time triple, and the dropdown would jump to the wrong
   // region after saving otherwise (#486).
@@ -455,12 +478,12 @@ const ENTRIES: readonly Entry[] = [
       // zone (#1993): its start is the HOUSEHOLD's wall clock. Its exceptions and
       // single occurrences name the original start (#2034, format A) and are
       // re-keyed in the same transaction (F5).
-      ctx.db.transaction(() => {
+      withTx(ctx.db, () => {
         const zoneBefore = householdTimeZone(ctx.db);
         if (input === null || input === '') ctx.delete('household_timezone');
         else ctx.set('household_timezone', input);
         ctx.effects.householdZoneChanged(ctx.db, zoneBefore, householdTimeZone(ctx.db));
-      })();
+      });
       // Who writes the zone has decided - also with "automatic". Without the flag
       // a deliberate reset would look like "never set", and the hint would come
       // back for every admin.
@@ -675,10 +698,10 @@ const ENTRIES: readonly Entry[] = [
       const unique = [...new Set(input.filter((m) => typeof m === 'string' && TOGGLEABLE_MODULES.includes(m)))];
       const healthChanged = parseDisabledModules(ctx.get('disabled_modules')).includes('health')
         !== unique.includes('health');
-      ctx.db.transaction(() => {
+      withTx(ctx.db, () => {
         ctx.set('disabled_modules', JSON.stringify(unique));
         if (healthChanged) ctx.effects.healthModuleToggled(ctx.db);
-      })();
+      });
       return null;
     },
   },
@@ -712,6 +735,58 @@ const ENTRIES: readonly Entry[] = [
       return null;
     },
   },
+  // Per-module accent colour overrides, personal (#1115): any member picks
+  // their own, no admin check. PATCH semantics on the stored map - a key set
+  // to null removes that module's override, {} is a no-op; keys outside the
+  // module id pattern are silently dropped rather than refused, same as
+  // module_order. Each theme is optional: one without a colour follows the token.
+  {
+    field: 'module_colors',
+    storage: ['module_colors' + USER],
+    scope: 'personal',
+    write: 'member',
+    read: (ctx) => parseModuleColors(ctx.own('module_colors')),
+    apply(input, ctx) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return invalid('module_colors must be an object.');
+      }
+      const existing = parseModuleColors(ctx.own('module_colors'));
+      const merged = { ...existing };
+      for (const [key, val] of Object.entries(input as Record<string, unknown>)) {
+        if (!isModuleColorKey(key)) continue;
+        if (val === null || val === undefined || val === '') {
+          delete merged[key];
+          continue;
+        }
+        if (typeof val !== 'object' || Array.isArray(val) || val === null) {
+          return invalid(`module_colors: "${key}" must be {light, dark} or null.`);
+        }
+        // Je Theme optional (Uebernahme #2406): ein fehlender oder null-Ton folgt
+        // dem Token, statt dass die Seite den Standard als Literal einfriert.
+        const color = val as { light?: unknown, dark?: unknown };
+        const entry: { light?: string, dark?: string } = {};
+        for (const side of ['light', 'dark'] as const) {
+          const v = color[side];
+          if (v === undefined || v === null) continue;
+          if (typeof v !== 'string' || !HEX_COLOR_RE.test(v)) {
+            return invalid(`module_colors: "${key}.${side}" must be a hex color (#RRGGBB) or null.`);
+          }
+          entry[side] = v;
+        }
+        if (!entry.light && !entry.dark) {
+          return invalid(`module_colors: "${key}" needs light, dark or both; null removes it.`);
+        }
+        merged[key] = entry;
+      }
+      if (Object.keys(merged).length > 30) {
+        return invalid('module_colors: at most 30 entries.');
+      }
+      ctx.setOwn('module_colors', JSON.stringify(merged));
+      return null;
+    },
+  },
+  // Larger text for this member only (#2886), applied by the client at the root.
+  personalFlag('large_text', 'large_text', 'large_text must be a boolean'),
   {
     field: 'mobile_nav_order',
     storage: ['mobile_nav_order' + USER],
@@ -898,6 +973,8 @@ const ENTRIES: readonly Entry[] = [
   },
   householdFlag('rewards_require_approval', 'admin', 'rewards_require_approval must be a boolean', (v) => v !== '0'),
   householdFlag('tasks_subtasks_expanded', 'admin', 'tasks_subtasks_expanded must be a boolean', (v) => v === '1'),
+  // Shows who created each task in the list and card (#2451), admin-only.
+  householdFlag('tasks_show_creator', 'admin', 'tasks_show_creator must be a boolean', (v) => v === '1'),
   // Default points for new tasks (#578). 0 switches the default off.
   {
     field: 'tasks_default_points',
@@ -1182,6 +1259,27 @@ const ENTRIES: readonly Entry[] = [
       return null;
     },
   },
+  // Additional holiday regions beside the primary one (#3786). Same admin gate
+  // as the primary holiday settings; null or [] clears them.
+  {
+    field: 'holiday_extra_regions',
+    storage: ['holiday_extra_regions'],
+    scope: 'household',
+    write: 'admin',
+    gate: 'holidays',
+    read: (ctx) => parseHolidayExtraRegions(ctx.get('holiday_extra_regions')),
+    apply(input, ctx) {
+      if (input === null) {
+        ctx.delete('holiday_extra_regions');
+        return null;
+      }
+      const checked = validateHolidayExtraRegions(input);
+      if ('error' in checked) return invalid(checked.error);
+      if (checked.regions.length === 0) ctx.delete('holiday_extra_regions');
+      else ctx.set('holiday_extra_regions', JSON.stringify(checked.regions));
+      return null;
+    },
+  },
   {
     // Written by services/holidays.js after a sync, read here only.
     field: 'holiday_last_sync',
@@ -1199,17 +1297,18 @@ const ANSWER_ORDER = [
   'language', 'language_effective', 'language_auto', 'app_name',
   'dashboard_widgets', 'dashboard_today_glance', 'dashboard_widgets_default', 'dashboard_today_glance_default',
   'dashboard_follows_default', 'dashboard_widgets_phone', 'dashboard_follows_phone_default',
-  'disabled_modules', 'hidden_modules', 'module_order', 'mobile_nav_order',
-  'housekeeping_payment_tasks', 'budget_mode', 'calendar_default_duration',
+  'disabled_modules', 'hidden_modules', 'module_order', 'module_colors', 'large_text', 'mobile_nav_order',
+  'housekeeping_payment_tasks', 'budget_mode', 'budget_month_start', 'calendar_default_duration',
   'calendar_default_reminders', 'calendar_default_assign_me', 'calendar_default_target',
   'health_cycle_enabled', 'health_cycle_enabled_user', 'health_cycle_effective',
   'health_prevention_notify_caregivers', 'rewards_require_approval', 'tasks_subtasks_expanded',
-  'tasks_default_points', 'countdown_grace_days', 'tasks_late_decay_enabled',
+  'tasks_show_creator', 'tasks_default_points', 'countdown_grace_days', 'tasks_late_decay_enabled',
   'tasks_default_target', 'tasks_default_visibility', 'tasks_default_locked', 'schedule_hidden_templates',
   'weather_provider', 'weather_lat', 'weather_lon', 'weather_city', 'weather_units', 'weather_auto_locate',
   'weather_user',
   'holiday_country', 'holiday_subdivision', 'holiday_group', 'holiday_show_public', 'holiday_show_school',
-  'holiday_public_color', 'holiday_school_color', 'holiday_last_sync',
+  'holiday_public_color', 'holiday_school_color', 'holiday_extra_regions', 'holiday_last_sync',
+  'contact_name_order',
 ];
 
 const BY_FIELD = new Map(ENTRIES.map((entry) => [entry.field, entry]));
@@ -1283,4 +1382,22 @@ export function writeSettings(db: SettingsDatabase, actor: Actor, patch: unknown
 /** Per field: storage keys, scope, write right (and the shared gate, the early check). */
 export function settingsCatalog(): readonly CatalogEntry[] {
   return CATALOG;
+}
+
+/**
+ * Removes a member's personal overview arrangement (desktop, header band, phone)
+ * so they follow the household default again, including later changes to it,
+ * and resets menu order, mobile shortcuts, and hidden modules to standard.
+ * `module_order:user:<id>` is written as `'[]'` instead of deleted so reading it
+ * does not fall back to a legacy pre-16.08 household `module_order` row.
+ */
+export function resetMemberLayout(db: SettingsDatabase, userId: number): void {
+  withTx(db, () => {
+    deleteValue(db, userKey('dashboard_widgets', userId));
+    deleteValue(db, userKey('dashboard_today_glance', userId));
+    deleteValue(db, userKey('dashboard_widgets_phone', userId));
+    storeValue(db, userKey('module_order', userId), '[]');
+    deleteValue(db, userKey('mobile_nav_order', userId));
+    deleteValue(db, userKey('hidden_modules', userId));
+  });
 }

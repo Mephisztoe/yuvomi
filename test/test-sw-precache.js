@@ -35,7 +35,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
 import { parseSync } from 'rolldown/utils';
@@ -43,6 +43,7 @@ import { withoutHtmlComments } from './source-text.js';
 import { DIST, distManifest, readDist } from './dist-build.js';
 import { FACADES, OFFLINE_EXCLUDED, copyEntryFor } from '../scripts/build/static-files.ts';
 import { copiedFiles } from '../scripts/build/vite-plugins.ts';
+import { readFileSync } from './read-source.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 
@@ -82,6 +83,9 @@ function loadSwLists(src) {
 const SW = readDist('sw.js');
 const { APP_SHELL, APP_LOCALES, PRECACHED_LOCALES, API_CACHE_WHITELIST, ALL_CACHES } = loadSwLists(SW);
 const precached = new Set([...APP_SHELL, ...PRECACHED_LOCALES]);
+/** The files behind the precached addresses, without their `?v=`. */
+const fileOf = (/** @type {string} */ url) => url.split('?')[0];
+const precachedFiles = new Set([...precached].map(fileOf));
 const manifest = distManifest();
 const excludedSources = new Set(OFFLINE_EXCLUDED);
 
@@ -119,12 +123,12 @@ function chunkSpecifiers(file) {
 const IMPORT_EXCEPTIONS = [
   {
     dep: '/vendor/pdfjs/pdf.min.mjs',
-    from: 'pages/documents.js',
+    from: 'pages/documents/index.ts',
     reason: 'Die PDF-Vorschau braucht die Datei des Dokuments, und die kommt offline nicht: '
       + '/documents steht nicht auf der Offline-Liste der API (API_CACHE_WHITELIST in sw.js). '
       + 'Precacht haette pdf.js nichts zu zeigen, und allein reichte es ohnehin nicht - Worker '
       + '(1.4 MB) und standard_fonts/ gehoerten dazu. Dieselbe Lage fuer die Vorschaubilder '
-      + '(utils/document-thumbs.js, im selben Chunk gebuendelt): sie rendern die erste Seite aus '
+      + '(utils/document-thumbs.ts, im selben Chunk gebuendelt): sie rendern die erste Seite aus '
       + 'derselben /preview-Datei, die in keinem Cache des Geraets liegen soll. Der Worker legt '
       + 'pdf.js auch beim Oeffnen nicht ab: /vendor/pdfjs/ geht an ihm vorbei (#2634).',
     stillValid: () => !API_CACHE_WHITELIST.some((p) => p === '/documents' || p.startsWith('/documents/')),
@@ -141,7 +145,7 @@ test('dist/sw.js traegt die Liste des Builds, keine von Hand', () => {
 });
 
 test('jeder precachte Pfad liegt in dist/ (addAll ist All-or-Nothing)', () => {
-  const missing = [...precached].filter((p) => p !== '/' && !existsSync(DIST + p.replace(/^\//, '')));
+  const missing = [...precached].filter((p) => p !== '/' && !existsSync(DIST + fileOf(p).replace(/^\//, '')));
   assert.deepEqual(missing, [], `Precache verweist auf Dateien, die der Build nicht schreibt: ${missing.join(', ')}`);
 });
 
@@ -178,13 +182,15 @@ test('der Graph ab den Eintraegen ist vollstaendig precacht (#616)', () => {
   const expired = IMPORT_EXCEPTIONS.filter((ex) => !ex.stillValid());
   assert.deepEqual(expired.map((ex) => ex.dep), [], 'Der Anlass dieser Ausnahme ist weg - die Datei gehoert in den Precache');
   // Jede ausgenommene Seite wird ueberhaupt noch erreicht, sonst ist die Ausnahme tot.
-  const pages = OFFLINE_EXCLUDED.filter((rel) => rel.endsWith('.js'));
+  // Seiten als .js oder .ts (Ordnerseiten und, nach R4, die Zugangsseiten); ein reiner
+  // .js-Filter liess die .ts-Seiten still aus.
+  const pages = OFFLINE_EXCLUDED.filter((rel) => /\.(?:js|ts)$/.test(rel));
   assert.deepEqual(pages.filter((rel) => !skipped.has(rel)), [], 'OFFLINE_EXCLUDED nennt Seiten, die der Graph nicht mehr erreicht');
 });
 
 test('was OFFLINE_EXCLUDED nennt, ist nicht precacht - wie vor dem Build', () => {
   const byChunk = new Map(Object.values(manifest).filter((c) => c.src).map((c) => [c.src, `/${c.file}`]));
-  const leaked = OFFLINE_EXCLUDED.map((rel) => byChunk.get(rel) ?? `/${rel}`).filter((url) => precached.has(url));
+  const leaked = OFFLINE_EXCLUDED.map((rel) => byChunk.get(rel) ?? `/${rel}`).filter((url) => precachedFiles.has(url));
   assert.deepEqual(leaked, [], 'diese Opt-in-Seiten/Blaetter sind doch precacht');
 });
 
@@ -192,7 +198,7 @@ test('die Kopierliste wirkt: precache true ist drin, false nicht', () => {
   const copied = copiedFiles(PUBLIC_DIR);
   const wrong = copied.filter((rel) => {
     const want = Boolean(copyEntryFor(rel)?.precache) && !excludedSources.has(rel);
-    return want !== precached.has(`/${rel}`);
+    return want !== precachedFiles.has(`/${rel}`);
   });
   assert.deepEqual(wrong, [], 'diese kopierten Dateien stehen anders im Precache, als die Kopierliste sagt');
 });
@@ -205,7 +211,7 @@ test('jedes eager geladene Stylesheet aus index.html ist precacht', () => {
     .map((tag) => tag.match(/\bhref=["']([^"']+)["']/i)?.[1])
     .filter(Boolean);
   assert.ok(eager.length >= 10, `Nur ${eager.length} eager geladene Stylesheets gefunden - das Muster greift nicht mehr`);
-  const missing = eager.filter((href) => !precached.has(/** @type {string} */ (href)));
+  const missing = eager.filter((href) => !precachedFiles.has(/** @type {string} */ (href)));
   assert.deepEqual(missing, [], `Diese Stylesheets laedt index.html eager, der Worker precacht sie nicht:\n  ${missing.join('\n  ')}`);
 });
 
@@ -232,14 +238,14 @@ test('jede Locale-Datei ist dem Worker bekannt', () => {
     .filter((file) => file.endsWith('.json'))
     .map((file) => `/locales/${file}`)
     .sort();
-  assert.deepEqual([...APP_LOCALES].sort(), files, 'self.__LOCALES__ in dist/sw.js deckt sich nicht mit public/locales/*.json');
+  assert.deepEqual(APP_LOCALES.map(fileOf).sort(), files, 'self.__LOCALES__ in dist/sw.js deckt sich nicht mit public/locales/*.json');
 });
 
 test('vorab gecacht wird nur die Rueckfallsprache von i18n.js', () => {
-  const i18n = readFileSync(PUBLIC_DIR + 'i18n.js', 'utf8');
+  const i18n = readFileSync(PUBLIC_DIR + 'i18n.ts', 'utf8');
   const fallback = i18n.match(/const DEFAULT_LOCALE = '([\w-]+)';/)?.[1];
   assert.ok(fallback, 'DEFAULT_LOCALE in public/i18n.js nicht gefunden');
-  assert.deepEqual(PRECACHED_LOCALES, [`/locales/${fallback}.json`]);
+  assert.deepEqual(PRECACHED_LOCALES.map(fileOf), [`/locales/${fallback}.json`]);
   assert.ok(PRECACHED_LOCALES.every((path) => APP_LOCALES.includes(path)));
   assert.match(readFileSync(PUBLIC_DIR + 'sw.js', 'utf8'), /const freshLocales = PRECACHED_LOCALES\.map\(/, 'install cacht PRECACHED_LOCALES, nicht APP_LOCALES');
 });
@@ -248,7 +254,7 @@ test('jedes Settings-Blatt der Registry ist precacht', () => {
   // Ein Blatt wird per dynamischem `loader: () => import(...)` geladen und
   // steht in keinem statischen Importbaum; gemessen am 2026-08-15 fehlten
   // sechs von 28. Kanonische Quelle ist die Registry, nicht das Verzeichnis.
-  const registry = readFileSync(PUBLIC_DIR + 'settings/registry.js', 'utf8');
+  const registry = readFileSync(PUBLIC_DIR + 'settings/registry.ts', 'utf8');
   const leaves = [...registry.matchAll(/loader:\s*\(\)\s*=>\s*import\(\s*(['"`])([^'"`]+)\1\s*\)/g)].map((m) => m[2]);
   assert.ok(leaves.length >= 20, `Nur ${leaves.length} Blätter in der Registry gefunden - das Muster greift nicht mehr`);
   const missing = leaves.filter((path) => {
@@ -256,6 +262,13 @@ test('jedes Settings-Blatt der Registry ist precacht', () => {
     return !chunk || !precached.has(`/${chunk.file}`);
   });
   assert.deepEqual(missing, [], `Diese Settings-Blätter sind offline nicht erreichbar:\n  ${missing.join('\n  ')}`);
+});
+
+test('the precache names the exact addresses the built index.html asks for', () => {
+  const html = withoutHtmlComments(readDist('index.html'));
+  const named = [...html.matchAll(/<(?:link|script)\b[^>]*\b(?:href|src)="(\/[^"]+\?v=[^"]+)"/g)].map((m) => m[1]);
+  assert.ok(named.length >= 20, `only ${named.length} versioned addresses in index.html`);
+  assert.deepEqual(named.filter((url) => !precached.has(url)), []);
 });
 
 /**

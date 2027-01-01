@@ -23,9 +23,6 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import healthRouter from '../server/routes/health.js';
 
@@ -41,6 +38,7 @@ import visibilityDefaultsRouter from '../server/routes/health/visibility-default
 import fastingRouter from '../server/routes/health/fasting.js';
 import preventionRouter from '../server/routes/health/prevention.js';
 import nutritionRouter from '../server/routes/health/nutrition.js';
+import summaryRouter from '../server/routes/health/summary.ts';
 
 /** Sammelt rekursiv alle {METHOD path}-Paare eines Express-Routers (inkl. gemounteter Sub-Router). */
 function collectRoutes(router) {
@@ -79,6 +77,7 @@ const EXPECTED = [
   'PATCH /schedules/:id',
   'DELETE /schedules/:id',
   'GET /medications/:id/logs',
+  'GET /logs',
   'POST /medications/:id/logs',
   // Korrigieren und Zuruecknehmen (#701): take/skip waren zwei Einbahnstrassen,
   // und die falsche Uhrzeit stand auch im Export.
@@ -160,10 +159,13 @@ const EXPECTED = [
   'PUT /nutrition/targets',
   'GET /nutrition/entries',
   'POST /nutrition/entries',
+  'POST /nutrition/entries/from-recipe',
   'PATCH /nutrition/entries/:id',
   'DELETE /nutrition/entries/:id',
   'GET /nutrition/summary',
   'GET /export/nutrition',
+  // One answer for all areas (#2360)
+  'GET /summary',
 ];
 
 test('Orchestrator ergibt exakt die erwartete Routentabelle', () => {
@@ -181,7 +183,7 @@ test('die Cluster-Router zusammen ergeben genau die Orchestrator-Routen (keine v
   const perModule = [
     vitalsRouter, medicationsRouter, labsRouter, activitiesRouter, exportRouter, cycleRouter,
     cycleFeedRouter, caregiversRouter, visibilityDefaultsRouter, fastingRouter, preventionRouter,
-    nutritionRouter,
+    nutritionRouter, summaryRouter,
   ].flatMap(collectRoutes);
   // keine Route kommt in mehr als einem Cluster-Router vor
   const seen = new Set();
@@ -196,37 +198,5 @@ test('Default-Export ist ein montierbarer Router', () => {
   assert.equal(typeof healthRouter, 'function', 'default export ist kein Router');
 });
 
-// --------------------------------------------------------
-// Scope-Guard (#884)
-// --------------------------------------------------------
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ROUTE_DIR = path.join(HERE, '..', 'server', 'routes', 'health');
-
-// The clause is built in server/authorize/care.ts (phase 2 B4), outside this
-// directory, so no route file is exempt - helpers.js included.
-
-// Ein Alias vor `user_id` heisst: die Spalte gehoert einer gejointen
-// Eltern-Tabelle. Unqualifiziertes `user_id = ?` ist davon nicht betroffen -
-// das ist die eigene Spalte, etwa im bewusst rein persoenlichen cycle.js.
-const RAW_PARENT_SCOPE = /\b[a-z][a-z0-9_]*\.user_id\s*=\s*\?/;
-
-test('kein handgeschriebenes <alias>.user_id = ? in den Health-Routen (#884)', () => {
-  const offenders = [];
-  // .ts too: a route file written in TypeScript (phase 2 onward) is a route file.
-  for (const file of fs.readdirSync(ROUTE_DIR).filter((f) => /\.(js|ts)$/.test(f))) {
-    const lines = fs.readFileSync(path.join(ROUTE_DIR, file), 'utf8').split('\n');
-    lines.forEach((line, i) => {
-      if (RAW_PARENT_SCOPE.test(line)) offenders.push(`${file}:${i + 1}: ${line.trim()}`);
-    });
-  }
-  assert.deepEqual(offenders, [],
-    'Scoping ueber einen Eltern-Alias gehoert in writableChild()/writableClause(), sonst faellt die Betreuung (#584) still weg');
-});
-
-// Gegenprobe zur Regel selbst: ohne sie waere der Guard gruen, weil das Muster
-// nie zutrifft - nicht, weil die Routen sauber sind.
-test('der Scope-Guard erkennt das Muster, das er verbietet', () => {
-  assert.ok(RAW_PARENT_SCOPE.test('WHERE s.id = ? AND m.user_id = ?'), 'Verstoss wird nicht erkannt');
-  assert.ok(!RAW_PARENT_SCOPE.test("SELECT * FROM cycle_settings WHERE user_id = ?"), 'eigene Spalte faelschlich beanstandet');
-});
+// Scope (#884): kein handgeschriebenes `<alias>.user_id = ?` in den Health-Routen haelt
+// die Lint-Regel HEALTH-SCOPE (F16).

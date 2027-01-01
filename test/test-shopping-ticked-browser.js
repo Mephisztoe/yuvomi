@@ -5,7 +5,8 @@
  *        sieht kein Loader ohne DOM: WANN sie umzieht (eine gemeinsame Pause,
  *        nichts bewegt sich unter dem Finger), wohin (nach Kategorieposition
  *        und Rang), was mit Zaehlern und leeren Gruppen passiert, und wo der
- *        Fokus danach steht.
+ *        Fokus danach steht. Dazu die Summenzeile am Ende derselben Liste
+ *        (#3277): wie sie in vier Sprachen und sechs Breiten umbricht.
  * Ausfuehren: npm run test:shopping-ticked-browser (haengt an test:document-guards)
  *
  * OHNE SERVER UND OHNE PORT. Die Seite laeuft als das, was sie ist: das echte
@@ -23,14 +24,22 @@
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { dirname, extname, join, resolve } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer';
 import { launchBrowser } from '../scripts/lib/chrome-executable.js';
+import { publicFileResponse, LIT_IMPORT_MAP } from './serve-public.js';
+import { packageFiles } from '../scripts/build/vite-plugins.ts';
+import { readFileSync } from './read-source.js';
+
+// The page-side `import(path)` calls are browser URLs, but test:db-isolation
+// cannot tell them from a Node import that might reach server/db.js.
+process.env.DB_PATH = process.env.DB_PATH || ':memory:';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PUB = join(ROOT, 'public');
+const PACKAGE_FILES = packageFiles(ROOT);
 const MIME = {
   '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
   '.json': 'application/json', '.html': 'text/html', '.svg': 'image/svg+xml',
@@ -43,6 +52,7 @@ if (!sheets.includes('/styles/shopping.css')) sheets.push('/styles/shopping.css'
  * hier gerufenen Funktionen fragen. */
 const HTML = `<!doctype html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${LIT_IMPORT_MAP}
 ${sheets.map((href) => `<link rel="stylesheet" href="${href}">`).join('\n')}
 <script src="/lucide.min.js"></script>
 </head><body><main id="c" class="app-content"><div class="shopping-page page-measure--narrow">
@@ -51,10 +61,14 @@ ${sheets.map((href) => `<link rel="stylesheet" href="${href}">`).join('\n')}
 <div class="sr-only" role="status" aria-live="polite" id="items-reorder-announce"></div>
 </div></div></main></body></html>`;
 
+const TOAST_STUB = `export * from '/utils/toast-show.ts?echt';
+export const showToast = (...args) => window.yuvomi?.showToast?.(...args);`;
+
 /** Die Pause in den meisten Faellen: kurz genug fuer die Suite, lang genug zum Messen. */
 const PAUSE = 500;
 
 let browser;
+/** @type {any} */
 let page;
 const api = { log: [], patch: 'ok' };
 const pageErrors = [];
@@ -72,6 +86,12 @@ before(async () => {
   page.on('request', async (req) => {
     const url = new URL(req.url());
     if (url.pathname === '/probe.html') return req.respond({ status: 200, contentType: 'text/html', body: HTML });
+    // showToast ist ein Modul (utils/toast-show.ts), die Sonde liest
+    // Rueckmeldungen aber an ihrem window.yuvomi.showToast-Stub: derselbe Weg
+    // wie im Loader (test-browser-loader.mjs), der Rest des Moduls bleibt echt.
+    if (url.pathname === '/utils/toast-show.ts' && !url.search) {
+      return req.respond({ status: 200, contentType: 'text/javascript', body: TOAST_STUB });
+    }
     if (url.pathname.startsWith('/api/')) {
       api.log.push({ method: req.method(), path: url.pathname, body: req.postData() ? JSON.parse(req.postData()) : null });
       if (req.method() === 'PATCH' && api.patch === 'refuse-late') {
@@ -82,15 +102,20 @@ before(async () => {
       }
       return req.respond({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: null }) });
     }
-    const file = join(PUB, url.pathname);
+    // Die Seite zeichnet mit lit-html (Einkauf PR 2): die Import-Map im Kopf
+    // zeigt den nackten Namen auf /node_modules/lit-html/, und von dort kommt
+    // das Browser-Build des Pakets, nicht aus public/.
+    // Das Icon-Buendel kopiert der Build aus seinem Paket.
+    const file = url.pathname.startsWith('/node_modules/lit-html/') ? join(ROOT, url.pathname)
+      : PACKAGE_FILES.get(url.pathname.slice(1)) ?? join(PUB, url.pathname);
     if (!existsSync(file) || statSync(file).isDirectory()) return req.respond({ status: 404, body: '' });
-    return req.respond({ status: 200, contentType: MIME[extname(file)] ?? 'application/octet-stream', body: readFileSync(file) });
+    return req.respond({ status: 200, ...publicFileResponse(file, MIME) });
   });
   page.on('pageerror', (err) => pageErrors.push(String(err)));
   await page.goto('http://probe.local/probe.html', { waitUntil: 'load' });
   // Die echten Texte (de): die Griffe nennen ihre Position im Klartext, und
   // nur so ist sie messbar.
-  await page.evaluate(async () => { const { initI18n } = await import('/i18n.js'); await initI18n(); });
+  await page.evaluate(async () => { const i18n = '/i18n.js'; const { initI18n } = await import(i18n); await initI18n(); });
 });
 
 after(async () => {
@@ -108,7 +133,16 @@ async function setup(items, { tickedOpen = false, pause = PAUSE, reducedMotion =
   api.patch = 'ok';
   await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: reducedMotion ? 'reduce' : 'no-preference' }]);
   await page.evaluate(async (list, open, pauseMs) => {
-    const { __test: s } = await import('/pages/shopping.js');
+    // Die Shell als Import (Phase 4, B2): im Browser registriert der Router
+    // vor der ersten Seite, hier die Sonde - sonst wirft jeder Aufruf mit
+    // Absicht. Alle Module an, so wie vorher `window.yuvomi?.` still nichts sagte.
+    // Die Pfade gelten nur im Browser der Sonde: als Variable, damit tsc sie
+    // nicht im Repo sucht (sonst TS2307).
+    const shellModules = '/shell/modules.ts';
+    const shoppingPage = '/pages/shopping/index.ts';
+    const { registerModules } = await import(shellModules);
+    registerModules({ isModuleDisabled: () => false });
+    const { __test: s } = await import(shoppingPage);
     window.s = s;
     window.yuvomi = { ...window.yuvomi, showToast: (text, kind) => { (window.toasts ??= []).push([text, kind]); } };
     window.toasts = [];
@@ -513,6 +547,98 @@ test('Suchtreffer auf einen abgehakten Artikel: der Abschnitt geht auf, und die 
   assert.ok(ziel.top >= ziel.von && ziel.bottom <= ziel.bis,
     `die Zeile (${Math.round(ziel.top)}-${Math.round(ziel.bottom)}) steht ganz im sichtbaren Ausschnitt (${Math.round(ziel.von)}-${Math.round(ziel.bis)})`);
   await page.evaluate(() => localStorage.clear());
+});
+
+// --------------------------------------------------------------------------
+// Die Summenzeile im Umbruch (#3277)
+// --------------------------------------------------------------------------
+
+/** Die Summenzeile, wie sie GEZEICHNET ist: je Textzeile das erste und letzte Zeichen, je Paar sein Kasten. */
+const summaryLayout = () => page.evaluate(() => {
+  const root = /** @type {HTMLElement} */ (document.querySelector('#shopping-price-summary'));
+  /** @type {{char: string, x: number, mid: number, height: number}[]} */
+  const glyphs = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = /** @type {Text|null} */ (walker.nextNode()); node; node = /** @type {Text|null} */ (walker.nextNode())) {
+    if (node.parentElement?.closest('.sr-only')) continue;
+    for (let i = 0; i < node.length; i++) {
+      if (!node.data[i].trim()) continue;
+      const range = document.createRange();
+      range.setStart(node, i);
+      range.setEnd(node, i + 1);
+      const r = range.getBoundingClientRect();
+      if (r.width) glyphs.push({ char: node.data[i], x: r.left, mid: r.top + r.height / 2, height: r.height });
+    }
+  }
+  /** @type {(typeof glyphs)[]} */
+  const lines = [];
+  for (const g of glyphs.sort((a, b) => a.mid - b.mid)) {
+    const line = lines.at(-1);
+    if (line && g.mid - line[0].mid < g.height / 2) line.push(g);
+    else lines.push([g]);
+  }
+  const box = (/** @type {Element} */ el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; };
+  return {
+    shown: !root.hidden && root.getBoundingClientRect().height > 0,
+    dir: document.documentElement.dir,
+    edges: lines.map((line) => line.sort((a, b) => a.x - b.x)).flatMap((line) => [line[0].char, line[line.length - 1].char]),
+    root: box(root),
+    pairs: [...root.querySelectorAll('.shopping-price-summary__item')].map((el) => ({
+      ...box(el),
+      inner: parseFloat(getComputedStyle(el).columnGap),
+    })),
+  };
+});
+
+const SEPARATOR = /^[\u00b7\u2022\u2027\u2219\u22c5\u30fb|/\u2013\u2014-]$/;
+
+test('Summenzeile im Umbruch: kein Trennzeichen am Zeilenrand, die drei Paare bleiben getrennt (#3277)', async () => {
+  const lists = {
+    klein: [item(1, 'Apfel', 'Obst', { price_cents: 250 }), item(2, 'Birne', 'Obst', { estimated_price_cents: 199, is_checked: 1 })],
+    gross: [item(1, 'Apfel', 'Obst', { price_cents: 123456789 }), item(2, 'Birne', 'Obst', { estimated_price_cents: 98765432, is_checked: 1 })],
+  };
+  /** @type {string[]} */
+  const failures = [];
+  let wrapped = 0;
+  try {
+    for (const locale of ['de', 'el', 'fil', 'ar']) {
+      await page.evaluate(async (/** @type {string} */ l) => { const i18n = '/i18n.js'; const { setLocale } = await import(i18n); await setLocale(l); }, locale);
+      for (const [amounts, list] of Object.entries(lists)) {
+        for (const fontSize of ['100%', '200%']) {
+          for (const width of [320, 360, 375, 390, 768, 1280]) {
+            await page.setViewport({ width, height: 844 });
+            await page.evaluate((/** @type {string} */ size) => { document.documentElement.style.fontSize = size; }, fontSize);
+            await setup(list);
+            const seen = await summaryLayout();
+            const at = `${locale} ${amounts} ${fontSize} ${width}px`;
+            assert.equal(seen.shown, true, `${at}: die Zeile steht da`);
+            assert.equal(seen.dir, locale === 'ar' ? 'rtl' : 'ltr', at);
+            assert.equal(seen.pairs.length, 3, at);
+            if (seen.edges.length > 2) wrapped++;
+            for (const edge of seen.edges) if (SEPARATOR.test(edge)) failures.push(`${at}: "${edge}" am Zeilenrand`);
+            seen.pairs.forEach((/** @type {Record<string, number>} */ pair, /** @type {number} */ i) => {
+              if (pair.left < seen.root.left - 0.5 || pair.right > seen.root.right + 0.5) failures.push(`${at}: Paar ${i + 1} ragt hinaus`);
+              const next = seen.pairs[i + 1];
+              if (!next || next.top >= pair.bottom) return;
+              // Nebeneinander: der Abstand ZWISCHEN den Paaren traegt die Trennung allein.
+              const between = Math.max(next.left - pair.right, pair.left - next.right);
+              if (between < 3 * pair.inner) failures.push(`${at}: Paare ${i + 1} und ${i + 2} nur ${between}px auseinander (im Paar ${pair.inner}px)`);
+            });
+          }
+        }
+      }
+    }
+  } finally {
+    await page.evaluate(async () => {
+      document.documentElement.style.fontSize = '';
+      const i18n = '/i18n.js';
+      const { setLocale } = await import(i18n);
+      await setLocale('de');
+    });
+    await page.setViewport({ width: 390, height: 844 });
+  }
+  assert.ok(wrapped > 0, 'die Sonde hat einen Umbruch gesehen');
+  assert.deepEqual(failures, []);
 });
 
 test('Keine Seite hat geworfen', () => {

@@ -5,8 +5,10 @@
  * Ausführen: node --loader ./test/test-browser-loader.mjs --test test/test-health-meds.js
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { litDocument, markupOf, mountedMarkup, nodesMarkup } from './lit-markup.js';
 import test from 'node:test';
+import { FakeElement, parseHtml, select } from './fake-dom.js';
+import { sheet, px, PHONE, DESKTOP } from './css-cascade.js';
 
 const {
   WEEKDAY_COUNT,
@@ -25,9 +27,9 @@ const {
   createDoseAttempts,
   doseOutcomeUnknown,
   randomIdempotencyKey,
-} = await import('../public/utils/health-meds.js');
+} = await import('../public/utils/health-meds.ts');
 
-const { __test: healthHelpers } = await import('../public/pages/health.js');
+const { __test: healthHelpers } = await import('../public/pages/health/index.ts');
 
 // --------------------------------------------------------
 // Wochentags-Masken
@@ -337,23 +339,35 @@ test('scheduledLogs: eine Bedarfsdosis zaehlt nicht als eingehaltener Plan', () 
 // Betreuungsrechte im Einnahmeprotokoll (#999)
 // --------------------------------------------------------
 
-test('Einnahmeprotokoll: Korrektur folgt dem gemeinsamen Betreuungsrecht', () => {
-  const source = readFileSync(new URL('../public/pages/health.js', import.meta.url), 'utf8');
-  const start = source.indexOf('function medLogHistoryMarkup()');
-  const end = source.indexOf('/** Ein Log-Eintrag', start);
-  assert.ok(start >= 0 && end > start, 'medLogHistoryMarkup muss auffindbar sein');
-
-  const historyMarkup = source.slice(start, end);
-  assert.match(historyMarkup, /const own = canEditFor\(meds\.personId, meds\.meId\)/,
-    'auch eine ausdruecklich betreute Person braucht den Korrekturknopf');
-  assert.doesNotMatch(historyMarkup, /meds\.personId === meds\.meId/,
-    'eine reine Eigentuemerpruefung schneidet Betreuende vom erlaubten API-Weg ab');
+test('Einnahmeprotokoll: Korrektur folgt dem gemeinsamen Betreuungsrecht', async () => {
+  // Der Korrekturknopf steht, wo der Server die Korrektur annimmt: bei den
+  // eigenen Daten UND bei einer ausdruecklich betreuten Person (#999) - nicht
+  // nur beim Eigentuemer, und nicht bei einem unbeteiligten Mitglied.
+  const { installMiniDom } = await import('./mini-dom.js');
+  const abraeumen = installMiniDom();
+  const knoepfe = (personId, betreut) => {
+    healthHelpers.setCareForForTest(betreut);
+    healthHelpers.setViewStateForTest('meds', {
+      meId: 1, personId, list: [{ id: 3, name: 'Ibuprofen' }],
+      logsByMed: { 3: [{ id: 4, status: 'taken', taken_at: '2026-01-05T08:00' }, { id: 5, status: 'skipped', scheduled_at: '2026-01-04T08:00' }] },
+    });
+    const baum = parseHtml(markupOf(healthHelpers.medLogHistoryMarkup()));
+    assert.equal(select(baum, '.health-medlog__row').length, 2, 'beide Eintraege stehen im Protokoll');
+    return select(baum, 'button[data-medlog-edit]').map((b) => b.getAttribute('data-medlog-edit'));
+  };
+  try {
+    assert.deepEqual(knoepfe(1, []), ['4', '5'], 'die eigenen Einnahmen sind korrigierbar');
+    assert.deepEqual(knoepfe(2, [2]), ['4', '5'], 'auch eine ausdruecklich betreute Person braucht den Korrekturknopf');
+    assert.deepEqual(knoepfe(3, [2]), [], 'ein unbeteiligtes Mitglied: das Protokoll nur lesen');
+  } finally {
+    healthHelpers.setCareForForTest([]);
+    healthHelpers.setViewStateForTest('meds', { meId: null, personId: null, list: [], logsByMed: {} });
+    abraeumen();
+  }
 });
 
 test('canEditFor: eigene Daten, betreute Person und unbeteiligtes Mitglied (#1031, Option 2)', () => {
-  // Der Test oben beweist nur, dass die Aufrufstelle canEditFor() benutzt statt
-  // einer reinen Eigentuemerpruefung - er beweist nicht, dass canEditFor() selbst
-  // die drei Berechtigungsfaelle richtig unterscheidet. Das prueft dieser Test.
+  // Der Test oben misst das Protokoll; dieser die drei Faelle von canEditFor() selbst.
   const selfId = 1;
   const caredForId = 2;
   const unrelatedId = 3;
@@ -380,19 +394,19 @@ test('R24 E10: Einnehmen ist der Abhak-Ring vor der Zeile, mit Namen, in beiden 
   // G5-Gesundheit-P2-1). Einnehmen ist ein Abhaken mit feststehendem Ergebnis,
   // dafuer gibt es EIN Zeichen (R23 D7): `.check-ring`. Ueberspringen bleibt
   // Eintrag im Mehr-Knopf (R21, D10); der Name nennt das Medikament.
-  const dosis = (medicationId) => ({ medicationId, scheduleId: 2, scheduledAt: '2026-06-15T08:00', time: '08:00', dose_qty: 1 });
-  const med = (id, name) => ({ id, name, active: 1, prn: 0 });
-  const knoepfe = (html) => ({
+  const dosis = /** @param {number} medicationId */ (medicationId) => /** @type {Parameters<typeof healthHelpers.dueRowMarkup>[0]} */ ({ medicationId, scheduleId: 2, scheduledAt: '2026-06-15T08:00', time: '08:00', dose_qty: 1 });
+  const med = /** @param {number} id @param {string} name */ (id, name) => /** @type {Parameters<typeof healthHelpers.dueRowMarkup>[1]} */ ({ id, name, active: 1, prn: 0 });
+  const knoepfe = /** @param {string} html */ (html) => ({
     take: html.match(/<button[^>]*data-(?:ov-)?dose-take[^>]*>[\s\S]*?<\/button>/)?.[0],
     skip: html.match(/<button[^>]*data-(?:ov-)?dose-skip[^>]*>[\s\S]*?<\/button>/)?.[0],
     more: html.match(/<button[^>]*row-action--more[^>]*>/)?.[0],
   });
-  const label = (tag) => tag.match(/aria-label="([^"]*)"/)?.[1] ?? '';
+  const label = /** @param {string} tag */ (tag) => tag.match(/aria-label="([^"]*)"/)?.[1] ?? '';
   healthHelpers.setViewStateForTest('meds', { meId: 1, personId: 1 });
   try {
     const renderers = [
-      ['Medikamente', (d, m, l = null) => healthHelpers.dueRowMarkup(d, m, l)],
-      ['Uebersicht', (d, m, l = null) => healthHelpers.overviewDueRowMarkup(d, m, l, true)],
+      ['Medikamente', (d, m, l = null) => markupOf(healthHelpers.dueRowMarkup(d, m, l))],
+      ['Uebersicht', (d, m, l = null) => markupOf(healthHelpers.overviewDueRowMarkup(d, m, l, true))],
     ];
     for (const [wo, render] of renderers) {
       const html = render(dosis(1), med(1, 'Vitamin D3'));
@@ -407,7 +421,7 @@ test('R24 E10: Einnehmen ist der Abhak-Ring vor der Zeile, mit Namen, in beiden 
       assert.match(a.skip, /data-med-id="1"[\s\S]*data-scheduled-at="2026-06-15T08:00"/, `${wo}: der Eintrag traegt die Daten der Dosis`);
       assert.match(a.take, /data-med-id="1"[\s\S]*data-scheduled-at="2026-06-15T08:00"/, `${wo}: der Ring traegt die Daten der Dosis`);
       assert.notEqual(label(a.take), label(a.more), `${wo}: zwei Knoepfe, zwei Namen`);
-      assert.notEqual(label(a.take), label(b.take), `${wo}: zwei Medikamente, zwei Namen`);
+      assert.notEqual(label(a.take), label(/** @type {string} */ (b.take)), `${wo}: zwei Medikamente, zwei Namen`);
       // Eingenommen: der volle Ring als Zeichen, kein Knopf, kein Wort am Ende.
       const taken = render(dosis(1), med(1, 'Vitamin D3'), { id: 5, status: 'taken' });
       assert.match(taken, /<span class="health-dose__check check-ring check-ring--static check-ring--done" role="img"/, `${wo}: eingenommen = voller Ring`);
@@ -416,13 +430,52 @@ test('R24 E10: Einnehmen ist der Abhak-Ring vor der Zeile, mit Namen, in beiden 
   } finally {
     healthHelpers.setViewStateForTest('meds', { meId: null, personId: null });
   }
-  // Der Ring ist eine Zeilenregel der Gesundheit: Trefferflaeche --target-base.
-  const css = readFileSync(new URL('../public/styles/health.css', import.meta.url), 'utf8');
-  const { eachRule: eachRuleOf } = await import("./css-rules.js");
-  const rule = [...eachRuleOf(css)].find((r) => r.selector.trim() === '.health-dose__check');
-  assert.ok(rule, 'Regel .health-dose__check');
-  assert.match(rule.body, /width:\s*var\(--target-base\)/);
-  assert.match(rule.body, /height:\s*var\(--target-base\)/);
+  // Der Ring ist eine Zeilenregel der Gesundheit: Trefferflaeche --target-base, in beiden Renderern.
+  healthHelpers.setViewStateForTest('meds', { meId: 1, personId: 1 });
+  try {
+    const css = sheet('health.css');
+    for (const [wo, html] of [
+      ['Medikamente', markupOf(healthHelpers.dueRowMarkup(dosis(1), med(1, 'Vitamin D3'), null))],
+      ['Uebersicht', markupOf(healthHelpers.overviewDueRowMarkup(dosis(1), med(1, 'Vitamin D3'), null, true))],
+    ]) {
+      const ring = select(parseHtml(html), '.health-dose__check')[0];
+      for (const env of [PHONE, DESKTOP]) {
+        const ziel = px(css.resolve('var(--target-base)', ring, { env }));
+        assert.ok(ziel >= 24, `--target-base ist eine Trefferflaeche: ${ziel}`);
+        assert.equal(px(css.value(ring, 'width', { env })), ziel, `${wo}: Ring so breit wie --target-base`);
+        assert.equal(px(css.value(ring, 'height', { env })), ziel, `${wo}: Ring so hoch wie --target-base`);
+      }
+    }
+  } finally {
+    healthHelpers.setViewStateForTest('meds', { meId: null, personId: null });
+  }
+});
+
+const tzModule = await import('/shared/timezone.ts');
+
+test('#1503: eine verpasste Dosis steht als ueberfaellig da, in beiden Listen; kommende und gebuchte nicht', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-15T18:00:00Z') });
+  const at = /** @param {string} time */ (time) => /** @type {Parameters<typeof healthHelpers.dueRowMarkup>[0]} */ ({ date: '2026-06-15', medicationId: 1, scheduleId: 2, scheduledAt: `2026-06-15T${time}`, time, dose_qty: 1 });
+  const med = /** @type {Parameters<typeof healthHelpers.dueRowMarkup>[1]} */ ({ id: 1, name: 'Eisen', active: 1, prn: 0 });
+  /** @param {string | null} status */
+  const log = (status) => /** @type {any} */ (status ? { id: 5, status } : null);
+  healthHelpers.setViewStateForTest('meds', { meId: 1, personId: 1 });
+  tzModule.setDisplayTimeZone('Europe/Berlin');
+  try {
+    for (const [wo, render] of /** @type {[string, (time: string, status?: string | null) => string][]} */ ([
+      ['Medikamente', (time, status = null) => markupOf(healthHelpers.dueRowMarkup(at(time), med, log(status)))],
+      ['Uebersicht', (time, status = null) => markupOf(healthHelpers.overviewDueRowMarkup(at(time), med, log(status), true))],
+    ])) {
+      // 18:00 UTC ist 20:00 im Haushalt: 19:30 ist dort vorbei, auf der UTC-Uhr noch nicht.
+      assert.match(render('19:30'), /health-dose__time--overdue">19:30\s*<span class="health-dose__overdue">health\.meds\.overdue</, `${wo}: Uhrzeit und Wort`);
+      assert.match(render('19:30', 'pending'), /health\.meds\.overdue/, `${wo}: ein offener Eintrag ist nicht gebucht`);
+      assert.doesNotMatch(render('20:30'), /overdue/, `${wo}: kommende Dosis`);
+      for (const done of ['taken', 'skipped']) assert.doesNotMatch(render('19:30', done), /overdue/, `${wo}: ${done}`);
+    }
+  } finally {
+    tzModule.setDisplayTimeZone(null);
+    healthHelpers.setViewStateForTest('meds', { meId: null, personId: null });
+  }
 });
 
 // --------------------------------------------------------
@@ -435,13 +488,11 @@ test('R24 E10: Einnehmen ist der Abhak-Ring vor der Zeile, mit Namen, in beiden 
 // `formatTime` gibt sein Argument als Text zurueck; gelesen wird es ueber
 // `zonedTimeKey`, dieselbe Umrechnung wie im echten `formatTime`.
 
-const tzModule = await import('/utils/timezone.js');
-
 function medLogTimes(logs) {
   healthHelpers.setViewStateForTest('meds', {
     list: [{ id: 1, name: 'Ibuprofen', active: 1 }], logsByMed: { 1: logs }, personId: 5, meId: 5,
   });
-  const html = healthHelpers.medLogHistoryMarkup();
+  const html = markupOf(healthHelpers.medLogHistoryMarkup());
   return [...html.matchAll(/health-medlog__time">([^<]*)</g)].map(([, label]) => {
     const [day, time] = label.split(' · ');
     return [tzModule.zonedDateKey(day), tzModule.zonedTimeKey(time)];
@@ -482,6 +533,28 @@ test('#1539: Einnahmeprotokoll mit Geraet in der Haushaltszone - Wanduhrzeit unv
   ]);
 }));
 
+test('#3705: toLocalStamp/parseLogInstant lesen die Haushaltszone, nicht die des Geraets', () => withZones('America/New_York', 'Europe/Berlin', () => {
+  // 2026-08-16T12:00:00Z ist in New York 08:00, in Berlin 14:00.
+  const at = new Date('2026-08-16T12:00:00Z');
+  assert.equal(toLocalStamp(at), '2026-08-16T14:00', 'die Haushaltszone, nicht die Geraetezone');
+  // Hin und zurueck bleibt derselbe Moment, egal welche Zone das Geraet hat.
+  const back = parseLogInstant(toLocalStamp(at));
+  assert.ok(back);
+  assert.equal(back.getTime(), at.getTime());
+}));
+
+test('#3705: in the repeated hour of the autumn change a dose counts from its first occurrence', async () => {
+  for (const device of ['Europe/Berlin', 'America/New_York']) {
+    await withZones(device, 'Europe/Berlin', () => {
+      const read = (/** @type {string} */ value) => parseLogInstant(value)?.toISOString();
+      assert.equal(read('2026-10-25T02:30'), '2026-10-25T00:30:00.000Z', `${device}: the first 02:30`);
+      assert.equal(read('2026-10-25 02:30:15'), '2026-10-25T00:30:15.000Z', `${device}: with a space and seconds`);
+      assert.equal(read('2026-10-25T03:00'), '2026-10-25T02:00:00.000Z', `${device}: the hour after is not moved`);
+      assert.equal(read('2026-03-29T02:30'), '2026-03-29T01:30:00.000Z', `${device}: a time the spring change skips moves on`);
+    });
+  }
+});
+
 // --------------------------------------------------------
 // Einnahmetreue: EIN Zeitraum auf beiden Flaechen (Critique 2026-10-05, R16)
 // --------------------------------------------------------
@@ -504,8 +577,8 @@ test('R16: Uebersicht und Medikamenten-Seite zeigen dieselbe Einnahmetreue ueber
   healthHelpers.setViewStateForTest('meds', { list: [{ id: 1, name: 'Ramipril', active: 1 }], personId: 5, meId: 5, ...shared });
   healthHelpers.setViewStateForTest('overview', { meds: [{ id: 1, name: 'Ramipril', active: 1 }], ...shared });
   try {
-    const page = healthHelpers.adherenceMarkup();
-    const overview = healthHelpers.overviewAdherenceMarkup();
+    const page = markupOf(healthHelpers.adherenceMarkup());
+    const overview = markupOf(healthHelpers.overviewAdherenceMarkup());
     const pagePct = page.match(/metric-card__value">(\d+)%/)?.[1];
     const overviewPct = overview.match(/health-overview__stat-value">(\d+)%/)?.[1];
     assert.equal(pagePct, '86', 'sechs von sieben');
@@ -539,13 +612,13 @@ test('R16: der CSV-Export steht im Kopf, nicht mehr als Karte in der Uebersicht'
   const abraeumen = installMiniDom();
   healthHelpers.setViewStateForTest('overview', { meds: [], vitals: [], members: [], personId: 5, meId: 5, exportRange: { from: '2026-07-08', to: '2026-10-05' } });
   try {
-    const grid = healthHelpers.overviewGridMarkup();
+    const grid = markupOf(healthHelpers.overviewGridMarkup());
     assert.doesNotMatch(grid, /health-overview__export|health\.export\.title/, 'keine Export-Karte im Raster');
     const tools = healthHelpers.healthToolsHtml();
     assert.match(tools, /data-action="health-export"/);
     assert.match(tools, /aria-label="health\.export\.title"/, 'der Knopf nennt, was er tut');
     // Der Dialog traegt, was die Karte trug: Zeitraum und je Bereich ein Download.
-    const dialog = healthHelpers.overviewExportMarkup();
+    const dialog = markupOf(healthHelpers.overviewExportMarkup());
     assert.match(dialog, /id="ov-export-from"[\s\S]*id="ov-export-to"/);
     assert.match(dialog, /href="\/api\/v1\/health\/export\/vitals\?user_id=5&amp;from=2026-07-08&amp;to=2026-10-05"/);
   } finally {
@@ -562,7 +635,7 @@ test('R16: mobil bleiben zwei Vitalkennzahlen, der Titel fuehrt zu allen', async
     vitals: [at('bp', 120, 1), at('weight', 70, 2), at('glucose', 95, 3), at('spo2', 98, 4), at('temp', 36.6, 5)],
   });
   try {
-    const html = healthHelpers.overviewVitalsMarkup();
+    const html = markupOf(healthHelpers.overviewVitalsMarkup());
     const cards = [...html.matchAll(/<button type="button" class="([^"]*)" data-vital-nav="([^"]+)"/g)].map((m) => ({ cls: m[1], type: m[2] }));
     const core = cards.filter((c) => !/health-overview__vital--extra/.test(c.cls));
     assert.equal(core.length, 2, 'zwei Kernwerte: eine Reihe im zweispaltigen Raster');
@@ -570,7 +643,7 @@ test('R16: mobil bleiben zwei Vitalkennzahlen, der Titel fuehrt zu allen', async
     assert.deepEqual(core.map((c) => c.type).sort(), ['spo2', 'temp']);
     assert.ok(cards.length > 2, 'die uebrigen stehen weiter im Baum - breit sind sie sichtbar');
 
-    const grid = healthHelpers.overviewGridMarkup();
+    const grid = markupOf(healthHelpers.overviewGridMarkup());
     assert.match(grid, /<h3 class="health-overview__card-title u-section-title"><button type="button" class="section-title-link" data-action="ov-go-vitals">/,
       'der Titel der Karte ist der Weg zu allen Werten');
   } finally {
@@ -582,36 +655,55 @@ test('R16: mobil bleiben zwei Vitalkennzahlen, der Titel fuehrt zu allen', async
     const { installMiniDom } = await import('./mini-dom.js');
     const raeumen = installMiniDom();
     try {
-      const phone = healthHelpers.overviewGridMarkup({ phone: true });
+      const phone = markupOf(healthHelpers.overviewGridMarkup({ phone: true }));
       const at = (needle) => { const i = phone.indexOf(needle); assert.ok(i > 0, `${needle} fehlt`); return i; };
       // R24 (G5 P2-7): am Telefon heisst die Karte „Zuletzt gemessen" - sie zeigt zwei Werte.
       assert.ok(at('health.overview.vitals.recentTitle') < at('health-overview__more-toggle'), 'die Vitalwerte stehen vor der Zeile');
       assert.ok(at('health-overview__more-toggle') < at('health.overview.adherence.title</h3>'), 'die Einnahmetreue liegt dahinter');
-      assert.match(phone, /health-overview__more-toggle"\s+aria-expanded="false" aria-controls="health-overview-more"/);
+      // Die Reihenfolge der Attribute ist frei (lit-html setzt gebundene nach den festen).
+      assert.match(phone, /health-overview__more-toggle"[^>]*\baria-expanded="false"/);
+      assert.match(phone, /health-overview__more-toggle"[^>]*\baria-controls="health-overview-more"/);
       assert.match(phone, /id="health-overview-more" hidden>/, 'eingeklappt beim ersten Blick');
       assert.match(phone, /health-vitals__more-names">health\.overview\.adherence\.title, health\.overview\.reminders\.title</,
         'die Zeile nennt, was hinter ihr liegt');
-      const wide = healthHelpers.overviewGridMarkup({ phone: false });
+      const wide = markupOf(healthHelpers.overviewGridMarkup({ phone: false }));
       assert.doesNotMatch(wide, /health-overview__more/, 'breit gibt es keine Zeile - dort stehen alle Karten');
       assert.ok(wide.indexOf('health.overview.adherence.title') < wide.indexOf('health.overview.vitals.title'), 'und in der bisherigen Reihenfolge');
     } finally { raeumen(); }
   }
-  const { eachRule } = await import('./css-rules.js');
-  const css = readFileSync(new URL('../public/styles/health.css', import.meta.url), 'utf8');
-  const hide = [...eachRule(css)].find((r) => /\.health-overview__vital--extra\b/.test(r.selector) && /display:\s*none/.test(r.body));
-  assert.ok(hide, 'die Extras werden per CSS verborgen');
-  assert.ok(hide.at.some((a) => /max-width:\s*639px/.test(a)), `nur unter der Telefon-Grenze, gefunden: ${JSON.stringify(hide.at)}`);
+  // Die Extras verbirgt die Kaskade unter der Telefon-Grenze; die Kernwerte bleiben.
+  const raeumen = installMiniDom();
+  healthHelpers.setViewStateForTest('overview', {
+    vitals: [at('bp', 120, 1), at('weight', 70, 2), at('glucose', 95, 3), at('spo2', 98, 4), at('temp', 36.6, 5)],
+  });
+  try {
+    const css = sheet('health.css');
+    const karten = select(parseHtml(markupOf(healthHelpers.overviewVitalsMarkup())), '[data-vital-nav]');
+    const extras = karten.filter((k) => k.classList.contains('health-overview__vital--extra'));
+    const kern = karten.filter((k) => !extras.includes(k));
+    assert.ok(extras.length && kern.length, 'beide Sorten gezeichnet');
+    for (const k of extras) {
+      assert.equal(css.value(k, 'display', { env: PHONE }), 'none', 'mobil verborgen');
+      assert.notEqual(css.value(k, 'display', { env: DESKTOP }), 'none', 'breit sichtbar');
+      assert.notEqual(css.value(k, 'display', { env: { ...PHONE, viewport: 640 } }), 'none', 'ab 640px sichtbar');
+    }
+    for (const k of kern) assert.notEqual(css.value(k, 'display', { env: PHONE }), 'none', 'die zwei Kernwerte bleiben mobil');
+  } finally {
+    healthHelpers.setViewStateForTest('overview', { vitals: [] });
+    raeumen();
+  }
 });
 
 // R20 (Re-Critique 2026-10-17 a5 P2-8): ein neues Medikament bekam seinen
 // Einnahmeplan erst nach dem Speichern ("Speichere das Medikament, dann ..."),
 // und die drei Bestandsfelder standen immer offen (Dialog mobil 1082px).
 test('R20: ein neues Medikament nimmt seinen Einnahmeplan im selben Dialog mit, der Bestand steht hinter "Weitere Einstellungen"', async () => {
-  const keep = { open: globalThis.__openModal, adv: globalThis.__advancedSection, api: globalThis.__apiStub, win: globalThis.window };
+  const keep = { open: globalThis.__openModal, api: globalThis.__apiStub, win: globalThis.window };
   const opened = [];
-  const sections = [];
   globalThis.__openModal = (opts) => { opened.push(opts); };
-  globalThis.__advancedSection = (inner, options) => { sections.push(options); return `<details>${inner}</details>`; };
+  // Der Aufklapper ist seit 2c die Vorlage advancedSectionTemplate (ui-parts.ts): sein
+  // Zustand steht im gezeichneten Rumpf, nicht mehr in einem Stub von modal.js.
+  const aufklapper = (/** @type {string} */ rumpf) => rumpf.match(/<details\b[^>]*>/)?.[0] ?? '';
   const posts = [];
   globalThis.__apiStub = {
     post: async (path, body) => { posts.push({ path, body }); return { data: path === '/health/medications' ? { id: 41 } : { id: posts.length } }; },
@@ -623,9 +715,12 @@ test('R20: ein neues Medikament nimmt seinen Einnahmeplan im selben Dialog mit, 
   const field = (value = '') => ({ value, checked: false, style: {}, dataset: {}, disabled: false, addEventListener(type, fn) { listeners[type] = fn; } });
   let editorHtml = '';
   const addButton = { disabled: false, addEventListener(type, fn) { listeners.schedAdd = fn; } };
+  // Der Editor zeichnet per draw() (lit-html): die Attrappe nimmt den Baum und liest sein Markup.
   const host = {
-    replaceChildren() { editorHtml = ''; },
-    insertAdjacentHTML(_, html) { editorHtml += html; },
+    ownerDocument: litDocument,
+    dataset: {},
+    addEventListener() {},
+    replaceChildren(/** @type {any[]} */ ...nodes) { editorHtml = nodesMarkup(nodes); },
     querySelector(sel) {
       if (sel === '#sched-time') return { value: '08:00' };
       if (sel === '#sched-dose') return { value: '1' };
@@ -651,9 +746,11 @@ test('R20: ein neues Medikament nimmt seinen Einnahmeplan im selben Dialog mit, 
   try {
     healthHelpers.openMedModal(null);
     const opts = opened.at(-1);
-    assert.equal(sections.at(-1)?.open, false, 'ein neues Medikament ohne Bestand: der Aufklapper ist zu');
-    assert.match(opts.content, /<details>[\s\S]*id="med-stock"[\s\S]*id="med-note"[\s\S]*<\/details>/, 'Bestand und Notiz stehen im Aufklapper');
-    assert.ok(opts.content.indexOf('id="med-sched-editor"') < opts.content.indexOf('<details>'), 'der Einnahmeplan steht davor');
+    const rumpf = mountedMarkup(opts);
+    assert.match(aufklapper(rumpf), /class="form-advanced"/, 'Reichweite: der geteilte Aufklapper');
+    assert.doesNotMatch(aufklapper(rumpf), /\bopen\b/, 'ein neues Medikament ohne Bestand: der Aufklapper ist zu');
+    assert.match(rumpf, /<details\b[^>]*>[\s\S]*id="med-stock"[\s\S]*id="med-note"[\s\S]*<\/details>/, 'Bestand und Notiz stehen im Aufklapper');
+    assert.ok(rumpf.indexOf('id="med-sched-editor"') < rumpf.indexOf('<details'), 'der Einnahmeplan steht davor');
     opts.onSave(panel);
     assert.doesNotMatch(editorHtml, /newHint/, 'kein "erst speichern" mehr');
     assert.match(editorHtml, /data-action="sched-add"/, 'das Hinzufuegen steht schon vor dem Speichern bereit');
@@ -666,9 +763,9 @@ test('R20: ein neues Medikament nimmt seinen Einnahmeplan im selben Dialog mit, 
     assert.deepEqual(posts[0].body.schedules, [{ time_of_day: '08:00', days_mask: posts[0].body.schedules[0].days_mask, dose_qty: 1 }]);
 
     healthHelpers.openMedModal({ id: 7, name: 'Vitamin D', stock_qty: 30 });
-    assert.equal(sections.at(-1)?.open, true, 'mit Bestand steht der Aufklapper offen');
+    assert.match(aufklapper(mountedMarkup(opened.at(-1))), /\bopen\b/, 'mit Bestand steht der Aufklapper offen');
   } finally {
-    for (const [k, v] of [['__openModal', keep.open], ['__advancedSection', keep.adv], ['__apiStub', keep.api], ['window', keep.win]]) {
+    for (const [k, v] of [['__openModal', keep.open], ['__apiStub', keep.api], ['window', keep.win]]) {
       if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
     }
   }
@@ -680,10 +777,9 @@ test('R20: ein neues Medikament nimmt seinen Einnahmeplan im selben Dialog mit, 
 // Plan zurueck, und die Liste lud nicht nach. Jetzt geht alles in EINEM
 // Request, den der Server als Transaktion schreibt: scheitert er, steht nichts.
 test('#2054: ein neues Medikament und sein Plan gehen in einem Request, ein Fehlschlag hinterlaesst nichts', async () => {
-  const keep = { open: globalThis.__openModal, adv: globalThis.__advancedSection, api: globalThis.__apiStub, win: globalThis.window, err: console.error };
+  const keep = { open: globalThis.__openModal, api: globalThis.__apiStub, win: globalThis.window, err: console.error };
   const opened = [];
   globalThis.__openModal = (opts) => { opened.push(opts); };
-  globalThis.__advancedSection = (inner) => inner;
   const calls = [];
   let failNext = true;
   globalThis.__apiStub = {
@@ -704,9 +800,15 @@ test('#2054: ein neues Medikament und sein Plan gehen in einem Request, ein Fehl
   const addButton = { disabled: false, addEventListener(type, fn) { listeners.schedAdd = fn; } };
   let time = '08:00';
   let draftRows = 0;
+  let scheduleMarkup = '';
   const host = {
-    replaceChildren() {},
-    insertAdjacentHTML(_pos, html) { draftRows = (String(html).match(/data-sched-del="draft-/g) || []).length; },
+    ownerDocument: litDocument,
+    dataset: {},
+    addEventListener() {},
+    replaceChildren(/** @type {any[]} */ ...nodes) {
+      scheduleMarkup = nodesMarkup(nodes);
+      draftRows = (scheduleMarkup.match(/data-sched-del="draft-/g) || []).length;
+    },
     querySelector(sel) {
       if (sel === '#sched-time') return { value: time };
       if (sel === '#sched-dose') return { value: '1' };
@@ -751,6 +853,11 @@ test('#2054: ein neues Medikament und sein Plan gehen in einem Request, ein Fehl
     // lokal, am Server steht davon nichts.
     calls.length = 0;
     assert.equal(deleteButtons.length, 2, 'Reichweite: beide Entwurfszeilen haben einen Loeschknopf');
+    // #1800: Loeschen steht je Zeile im Mehr-Knopf, mit dem Zeitfenster im Namen.
+    assert.doesNotMatch(scheduleMarkup, /row-action--danger/, 'kein dauerhaft sichtbarer Papierkorb');
+    assert.equal((scheduleMarkup.match(/row-action--more/g) || []).length, 2, 'ein Mehr-Knopf je Zeitfenster');
+    assert.match(scheduleMarkup, /aria-label="common\.moreActionsNamed\{&quot;name&quot;:&quot;08:00, health\.meds\.schedule\.daily&quot;\}"/);
+    assert.match(scheduleMarkup, /popover-menu__item--danger"\s+data-action="sched-del" data-sched-del="draft-0"/);
     await deleteButtons[0].click();
     assert.deepEqual(calls, [], 'kein Request beim Loeschen einer Entwurfszeile');
 
@@ -762,7 +869,7 @@ test('#2054: ein neues Medikament und sein Plan gehen in einem Request, ein Fehl
     assert.equal(calls[0].body.name, 'Ibuprofen');
   } finally {
     console.error = keep.err;
-    for (const [k, v] of [['__openModal', keep.open], ['__advancedSection', keep.adv], ['__apiStub', keep.api], ['window', keep.win]]) {
+    for (const [k, v] of [['__openModal', keep.open], ['__apiStub', keep.api], ['window', keep.win]]) {
       if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
     }
   }
@@ -850,4 +957,364 @@ test('randomIdempotencyKey: 32 Hex-Zeichen, ohne randomUUID (plain HTTP im Heimn
   const a = randomIdempotencyKey();
   assert.match(a, /^[0-9a-f]{32}$/);
   assert.notEqual(a, randomIdempotencyKey());
+});
+
+// --------------------------------------------------------
+// Einnahmeprotokoll zurueckblaettern (#2879)
+// --------------------------------------------------------
+
+test('#2879: aufgeklappt laedt das Protokoll Seite fuer Seite und nennt verpasste Dosen', async () => {
+  const { loadOlder, carryHistory, rereadHistory } = await import('../public/pages/health/views/meds-history.ts');
+  const refreshHistory = () => { carryHistory(); return rereadHistory(() => {}); };
+  const { emptyHistory, findMedLog, meds } = await import('../public/pages/health/views/meds-model.ts');
+  const row = (/** @type {number} */ id, /** @type {string} */ day, extra = {}) => ({
+    id, medication_id: 3, schedule_id: 1, scheduled_at: `${day}T08:00`, status: 'pending', taken_at: null, missed: true, ...extra,
+  });
+  /** @type {Record<string, string>[]} */
+  const asked = [];
+  const pages = {
+    first: { data: [row(9, '2026-01-09', { missed: false }), row(8, '2026-01-08')], next_cursor: '2026-01-08T08:00_8' },
+    older: { data: [row(2, '2025-11-02')], next_cursor: null },
+  };
+  const stubs = /** @type {any} */ (globalThis);
+  stubs.__apiStub = {
+    get: async (/** @type {string} */ path) => {
+      const query = new URL(path, 'http://x').searchParams;
+      asked.push(Object.fromEntries(query));
+      return query.get('before') ? pages.older : pages.first;
+    },
+  };
+  healthHelpers.setViewStateForTest('meds', {
+    meId: 1, personId: 1, list: [{ id: 3, name: 'Ibuprofen', active: 1 }], logsByMed: { 3: [] }, history: emptyHistory(1),
+  });
+  const tree = () => parseHtml(markupOf(healthHelpers.medLogHistoryMarkup()));
+  try {
+    // Auch ohne Eintrag im geladenen Fenster steht der Aufklapper da: aeltere sind sonst unerreichbar.
+    assert.equal(select(tree(), 'details.health-medlog').length, 1);
+
+    meds.history.open = true;
+    await loadOlder(() => {});
+    assert.equal(select(tree(), '[data-medlog-older]').length, 1);
+    assert.equal(select(tree(), '.health-medlog__row.is-missed').length, 1, 'die Zeile von heute ist nicht verpasst');
+    assert.match(markupOf(healthHelpers.medLogHistoryMarkup()), /health\.meds\.status\.missed/);
+
+    await loadOlder(() => {});
+    assert.equal(asked[1].before, '2026-01-08T08:00_8');
+    assert.equal(asked[1].user_id, '1');
+    assert.deepEqual(select(tree(), 'button[data-medlog-edit]').map((b) => b.getAttribute('data-medlog-edit')), ['9', '8', '2']);
+    assert.equal(select(tree(), '[data-medlog-older]').length, 0, 'am Ende kein Knopf mehr');
+    assert.equal(findMedLog(2)?.medName, 'Ibuprofen', 'auch ein alter Eintrag laesst sich korrigieren');
+
+    // Nach einer Korrektur bleibt die Tiefe stehen.
+    await refreshHistory();
+    assert.equal(meds.history.rows.length, 3);
+    // Scheitert das Nachlesen, faellt der alte Stand weg (Rechte koennen entzogen sein).
+    stubs.__apiStub.get = async () => { throw new Error('offline'); };
+    await refreshHistory();
+    assert.deepEqual([meds.history.rows.length, meds.history.loaded, meds.history.error], [0, false, true]);
+
+    // Eine andere Person faengt vorn an.
+    healthHelpers.setViewStateForTest('meds', { personId: 2 });
+    await refreshHistory();
+    assert.deepEqual([meds.history.personId, meds.history.rows.length, meds.history.error], [2, 0, false]);
+  } finally {
+    delete stubs.__apiStub;
+    healthHelpers.setViewStateForTest('meds', { meId: null, personId: null, list: [], logsByMed: {}, history: emptyHistory(null) });
+  }
+});
+
+test('#2879: ein zweites Nachladen waehrend des ersten und ein verschobener Eintrag lassen das Protokoll ganz', async () => {
+  const { loadOlder, carryHistory, rereadHistory } = await import('../public/pages/health/views/meds-history.ts');
+  const refreshHistory = () => { carryHistory(); return rereadHistory(() => {}); };
+  const { emptyHistory, meds } = await import('../public/pages/health/views/meds-model.ts');
+  const rows = Array.from({ length: 50 }, (_, i) => ({ id: 50 - i, medication_id: 3 }));
+  const stubs = /** @type {any} */ (globalThis);
+  stubs.__apiStub = {
+    get: async (/** @type {string} */ path) => {
+      const query = new URL(path, 'http://x').searchParams;
+      const from = Number(query.get('before') ?? 0);
+      const to = from + Number(query.get('limit'));
+      return { data: rows.slice(from, to), next_cursor: to < rows.length ? String(to) : null };
+    },
+  };
+  healthHelpers.setViewStateForTest('meds', { meId: 1, personId: 1, list: [], logsByMed: {}, history: emptyHistory(1) });
+  try {
+    meds.history.open = true;
+    await loadOlder(() => {});
+    await loadOlder(() => {});
+    assert.equal(meds.history.rows.length, 40);
+
+    // Zwei Dosen kurz hintereinander: beide Nachlader ueberlappen.
+    await Promise.all([refreshHistory(), refreshHistory()]);
+    assert.deepEqual([meds.history.rows.length, meds.history.loaded], [40, true], 'so weit zurueck wie vorher');
+
+    // Ein anderswo nach hinten korrigierter Eintrag kommt auf der naechsten Seite noch einmal.
+    stubs.__apiStub.get = async () => ({ data: [{ id: 50, medication_id: 3 }, { id: 2, medication_id: 3 }], next_cursor: null });
+    await loadOlder(() => {});
+    assert.equal(meds.history.rows.filter((l) => l.id === 50).length, 1, 'jeder Eintrag steht nur einmal da');
+    assert.equal(meds.history.rows.length, 41);
+  } finally {
+    delete stubs.__apiStub;
+    healthHelpers.setViewStateForTest('meds', { meId: null, personId: null, list: [], logsByMed: {}, history: emptyHistory(null) });
+  }
+});
+
+/**
+ * The medication area with 45 log entries on the server, drawn by the real page.
+ * @param {'write' | 'read'} access
+ * @param {(x: { page: any, asked: () => string[], hold: { on: boolean, open: (() => void)[] }, details: () => any, toggle: (open: boolean) => Promise<void>, older: () => Promise<void>, rows: any[] }) => Promise<void>} fn
+ */
+async function withLogPage(access, fn) {
+  const { withHealth, settle } = await import('./health-harness.js');
+  const rows = Array.from({ length: 45 }, (_, i) => ({
+    id: 100 - i, medication_id: 3, schedule_id: 1, status: 'pending', taken_at: null, missed: true,
+    scheduled_at: `2025-${String(12 - Math.floor(i / 28)).padStart(2, '0')}-${String(28 - (i % 28)).padStart(2, '0')}T08:00`,
+  }));
+  const hold = { on: false, open: /** @type {(() => void)[]} */ ([]) };
+  const { installGlobals } = await import('./overview-harness/stage.js');
+  // popover-menu.ts asks every toggle event whether its target is an HTMLElement.
+  const restore = installGlobals({ HTMLElement: FakeElement });
+  await withHealth({
+    route: '/health/meds', access,
+    answers: {
+      '/health/medications': { data: [{ id: 3, user_id: 1, name: 'Ibuprofen', active: 1, schedules: [], logs: [] }] },
+      '/health/logs': async (/** @type {string} */ path) => {
+        if (hold.on) await new Promise((resolve) => { hold.open.push(() => resolve(undefined)); });
+        const query = new URL(path, 'http://x').searchParams;
+        const from = Number(query.get('before') ?? 0);
+        const to = from + Number(query.get('limit'));
+        return { data: rows.slice(from, to), next_cursor: to < rows.length ? String(to) : null };
+      },
+    },
+  }, async (page) => {
+    await settle(40);
+    const details = () => /** @type {any} */ (page.container.querySelector('details.health-medlog'));
+    await fn({
+      page, hold, details, rows,
+      asked: () => page.asked.filter((/** @type {string} */ p) => p.startsWith('/health/logs')),
+      toggle: async (open) => { const d = details(); d.open = open; d.dispatchEvent({ type: 'toggle' }); await settle(40); },
+      older: async () => { const b = details().querySelector('[data-medlog-older]'); b.focus(); b.click(); await settle(40); },
+    });
+  }).finally(restore);
+}
+
+test('#2879: a closed intake log asks nothing, neither on entry nor after a dose', async () => {
+  const { reloadMeds } = await import('../public/pages/health/views/meds.ts');
+  await withLogPage('write', async ({ asked, toggle, older, details }) => {
+    assert.equal(asked().length, 0, 'the entry is one request for all medications');
+    await toggle(true);
+    await older();
+    assert.equal(details().querySelectorAll('.health-medlog__row').length, 40);
+    await toggle(false);
+    const before = asked().length;
+    await reloadMeds();
+    assert.equal(asked().length, before, 'closed: read again when it is opened, not after every dose');
+    await toggle(true);
+    assert.equal(asked().length, before + 1);
+    assert.equal(details().querySelectorAll('.health-medlog__row').length, 20);
+  });
+  await withLogPage('write', async ({ asked, details }) => {
+    assert.equal(asked().length, 0, 'coming back to the page starts with a closed log');
+    assert.ok(!details().open);
+  });
+});
+
+test('#2879: an open intake log is re-read behind the page, not before it', async () => {
+  const { settle } = await import('./health-harness.js');
+  const { reloadMeds } = await import('../public/pages/health/views/meds.ts');
+  await withLogPage('write', async ({ toggle, older, details, hold, rows }) => {
+    await toggle(true);
+    await older();
+    rows[0].status = 'taken';
+    rows[0].missed = false;
+    hold.on = true;
+    let drawn = false;
+    const reload = reloadMeds().then(() => { drawn = true; });
+    await settle(40);
+    assert.equal(drawn, true, 'the dose is on the page before the log has answered');
+    assert.equal(details().querySelectorAll('.health-medlog__row').length, 40, 'the entries stay in place meanwhile');
+    hold.on = false;
+    details().querySelectorAll('[data-medlog-edit]')[5].focus();
+    hold.open.splice(0).forEach((open) => open());
+    await reload;
+    await settle(40);
+    assert.equal(details().querySelectorAll('.health-medlog__row').length, 40);
+    assert.equal(details().querySelectorAll('.is-missed').length, 39, 'the new state of the first entry');
+    assert.equal(details().ownerDocument.activeElement?.getAttribute('data-medlog-edit'), '95', 'the focus stays on its entry');
+  });
+});
+
+test('#2879: the focus on "Show older entries" stays there while the log catches up', async () => {
+  const { settle } = await import('./health-harness.js');
+  const { reloadMeds } = await import('../public/pages/health/views/meds.ts');
+  await withLogPage('write', async ({ page, toggle, details, hold, asked }) => {
+    await toggle(true);
+    hold.on = true;
+    await reloadMeds();
+    const before = asked().length;
+    // The browser fires `toggle` for the fresh open disclosure as well.
+    details().dispatchEvent({ type: 'toggle' });
+    details().querySelector('[data-medlog-older]').focus();
+    hold.on = false;
+    hold.open.splice(0).forEach((open) => open());
+    await settle(40);
+    assert.equal(asked().length, before, 'no second request');
+    const active = page.doc.activeElement;
+    assert.ok(active?.hasAttribute('data-medlog-older'), 'not up to the heading');
+    assert.equal(active.getAttribute('aria-disabled'), null);
+  });
+});
+
+test('#2879: the focus on the heading stays there while the log catches up, open or closed meanwhile', async () => {
+  const { settle } = await import('./health-harness.js');
+  const { reloadMeds } = await import('../public/pages/health/views/meds.ts');
+  for (const close of [false, true]) {
+    await withLogPage('write', async ({ page, toggle, details, hold }) => {
+      await toggle(true);
+      hold.on = true;
+      await reloadMeds();
+      details().querySelector('summary').focus();
+      if (close) await toggle(false);
+      hold.on = false;
+      hold.open.splice(0).forEach((open) => open());
+      await settle(40);
+      assert.ok(page.doc.activeElement === details().querySelector('summary'), close ? 'closed' : 'open');
+    });
+  }
+});
+
+test('#2879: paging keeps the focus at the end of the list, then on the first new entry', async () => {
+  const { settle } = await import('./health-harness.js');
+  for (const access of /** @type {const} */ (['write', 'read'])) {
+    await withLogPage(access, async ({ page, toggle, details, hold }) => {
+      await toggle(true);
+      hold.on = true;
+      const button = details().querySelector('[data-medlog-older]');
+      button.focus();
+      button.click();
+      await settle(40);
+      const waiting = page.doc.activeElement;
+      assert.ok(waiting?.hasAttribute('data-medlog-older'), `${access}: not up to the heading and back down`);
+      assert.equal(waiting.getAttribute('aria-disabled'), 'true');
+      hold.on = false;
+      hold.open.splice(0).forEach((open) => open());
+      await settle(40);
+      const first = details().querySelectorAll('.health-medlog__row')[20];
+      assert.ok(first === page.doc.activeElement || first.contains(page.doc.activeElement), `${access}: the first new entry`);
+    });
+  }
+});
+
+// #3698: ein gespeichertes Zeitfenster verschwand mit einem Klick. Der Entwurf
+// eines noch nicht gespeicherten Medikaments bleibt lokal (siehe #2054).
+test('#3698: deleting a saved dose time offers undo and waits to delete on the server', async () => {
+  const morning = { id: 11, medication_id: 7, time_of_day: '08:00', days_mask: null, dose_qty: 1, start_date: null, end_date: null, active: /** @type {1} */ (1) };
+  const evening = { id: 12, medication_id: 7, time_of_day: '20:00', days_mask: null, dose_qty: 1, start_date: null, end_date: null, active: /** @type {1} */ (1) };
+  const med = { id: 7, name: 'Vitamin D', active: 1 };
+  healthHelpers.setViewStateForTest('meds', { schedulesByMed: { 7: [morning, evening] } });
+  healthHelpers.setViewStateForTest('overview', { schedulesByMed: { 7: [morning, evening] } });
+
+  /** @type {string[]} */
+  const calls = [];
+  const g = /** @type {any} */ (globalThis);
+  const keep = { open: g.__openModal, api: g.__apiStub, undo: g.__undoStub, window: g.window };
+  /** @type {any[]} */
+  const opened = [];
+  /** @type {{ commit: (ctx?: { keepalive?: boolean }) => unknown, restore: (err?: unknown) => void } | null} */
+  let undo = null;
+  g.__openModal = (/** @type {any} */ opts) => { opened.push(opts); };
+  g.__apiStub = {
+    get: async () => ({ data: [{ ...med, schedules: [morning, evening], logs: [] }] }),
+    delete: async (/** @type {string} */ path) => { calls.push(path); return { data: {} }; },
+  };
+  g.__undoStub = (/** @type {typeof undo} */ opts) => { undo = opts; };
+  g.window = g.window ?? {};
+
+  let markup = '';
+  /** @type {{ click: () => void }[]} */
+  let deleteButtons = [];
+  const host = {
+    ownerDocument: litDocument,
+    dataset: {},
+    addEventListener() {},
+    replaceChildren(/** @type {any[]} */ ...nodes) {
+      markup = nodesMarkup(nodes);
+      deleteButtons = [...markup.matchAll(/data-sched-del="(\d+)"/g)].map((m) => {
+        const btn = {
+          disabled: false,
+          dataset: { schedDel: m[1] },
+          /** @type {() => void} */
+          click: () => {},
+          addEventListener(/** @type {string} */ type, /** @type {() => void} */ fn) { if (type === 'click') btn.click = fn; },
+        };
+        return btn;
+      });
+    },
+    querySelector(/** @type {string} */ sel) {
+      if (sel === '#sched-time') return { value: '08:00' };
+      if (sel === '#sched-dose') return { value: '' };
+      return null;
+    },
+    querySelectorAll(/** @type {string} */ sel) { return sel === '[data-sched-del]' ? deleteButtons : []; },
+  };
+  const panel = /** @type {any} */ ({
+    querySelector(/** @type {string} */ sel) {
+      if (sel === '#med-sched-editor') return host;
+      if (sel === '#med-form') return { addEventListener() {} };
+      if (sel === '[type="submit"]') return { disabled: false };
+      return { value: '', checked: false, style: {}, dataset: {}, disabled: false, addEventListener() {} };
+    },
+    querySelectorAll: () => [],
+  });
+
+  try {
+    healthHelpers.openMedModal(/** @type {any} */ (med));
+    opened.at(-1).onSave(panel);
+    assert.equal(deleteButtons.length, 2, 'both saved dose times have a delete button');
+    deleteButtons[0].click();
+    assert.deepEqual(calls, [], 'the server delete waits for the undo window');
+    assert.ok(undo, 'an undo is offered');
+    const { meds } = await import('../public/pages/health/views/meds-model.ts');
+    const { reloadMeds } = await import('../public/pages/health/views/meds.ts');
+    assert.deepEqual(meds.schedulesByMed[7].map((s) => s.id), [12], 'the dose time leaves the open form at once');
+
+    // A reload during the window must not bring the dose time back from the server.
+    // Close the intake log first: an open one re-reads after the reload and would outlive the stub.
+    meds.history.open = false;
+    meds.history.loaded = false;
+    meds.history.depth = undefined;
+    await reloadMeds();
+    assert.deepEqual(meds.schedulesByMed[7].map((s) => s.id), [12], 'a reload keeps the pending dose time hidden');
+
+    /** @type {any} */ (undo).restore();
+    assert.deepEqual(meds.schedulesByMed[7].map((s) => s.id), [11, 12], 'undo puts the dose time back');
+
+    undo = null;
+    opened.at(-1).onSave(panel);
+    deleteButtons[0].click();
+    assert.ok(undo, 'deleting again offers undo');
+    // Closed form: the editor host is gone, undo still restores the schedule.
+    panel.querySelector = (/** @type {string} */ sel) => (sel === '#med-sched-editor' ? null : { addEventListener() {} });
+    /** @type {any} */ (undo).restore();
+    assert.deepEqual(meds.schedulesByMed[7].map((s) => s.id), [11, 12], 'undo works after the form is closed');
+
+    undo = null;
+    panel.querySelector = (/** @type {string} */ sel) => {
+      if (sel === '#med-sched-editor') return host;
+      if (sel === '#med-form') return { addEventListener() {} };
+      if (sel === '[type="submit"]') return { disabled: false };
+      return { value: '', checked: false, style: {}, dataset: {}, disabled: false, addEventListener() {} };
+    };
+    opened.at(-1).onSave(panel);
+    deleteButtons[0].click();
+    assert.ok(undo, 'the third delete offers undo');
+    await /** @type {any} */ (undo).commit({ keepalive: false });
+    assert.deepEqual(calls, ['/health/schedules/11'], 'the dose time is deleted only after the undo window');
+  } finally {
+    healthHelpers.setViewStateForTest('meds', { schedulesByMed: {} });
+    healthHelpers.setViewStateForTest('overview', { schedulesByMed: {} });
+    for (const [k, v] of [['__openModal', keep.open], ['__apiStub', keep.api], ['__undoStub', keep.undo], ['window', keep.window]]) {
+      if (v === undefined) delete g[k]; else g[k] = v;
+    }
+  }
 });

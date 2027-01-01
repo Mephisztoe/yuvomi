@@ -17,6 +17,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBudgetApp } from './budget-app.js';
 import { readFileSync } from 'node:fs';
+import { budgetMeta } from './budget-meta.js';
 
 const dbmod = await import('../server/db.js');
 const db = dbmod.get();
@@ -62,6 +63,15 @@ function useEntry(categoryKey, subcategoryKey = '') {
 // --------------------------------------------------------------------------
 // Lese-Endpunkte
 // --------------------------------------------------------------------------
+test('GET /meta: die Kategorien der Seiten-Harnesse sind genau die Antwort des Servers', async () => {
+  // test/budget-meta.js baut META fuer test/budget-harness.js mit derselben
+  // Abfrage, ohne server/db.js zu laden; dieser Abgleich haelt die Kopie an
+  // der Route (#3369 Review). Er steht vor den schreibenden Faellen dieser Suite.
+  const r = await call('GET', '/meta');
+  assert.equal(r.status, 200);
+  assert.deepEqual(budgetMeta(), r.body.data);
+});
+
 test('GET /meta: liefert Kategorie-Buckets', async () => {
   const r = await call('GET', '/meta');
   assert.equal(r.status, 200);
@@ -424,6 +434,45 @@ test('eine Kategorie oder Unterkategorie, die es nicht mehr gibt, nennt ihren Gr
     assert.equal(r.status, 404, method);
     assert.equal(r.body?.reason, 'budget_subcategory_not_found', method);
   }
+});
+
+test('a category named like a built-in property does not break the metadata', async () => {
+  // A stored category from before: the key is the bare word.
+  db.prepare("INSERT INTO budget_categories (key, name, type, sort_order) VALUES ('constructor', 'Constructor', 'expense', 90)").run();
+  const sub = await call('POST', '/categories/constructor/subcategories', { name: 'Crane' });
+  assert.equal(sub.status, 201, JSON.stringify(sub.body));
+  let meta = await call('GET', '/meta');
+  assert.equal(meta.status, 200, JSON.stringify(meta.body));
+  assert.deepEqual(meta.body.data.subcategories.constructor.map((/** @type {any} */ s) => s.name), ['Crane']);
+
+  db.prepare("DELETE FROM budget_subcategories WHERE category_key = 'constructor'").run();
+  // Without subcategories the client looks the key up in a plain object: it must find a list.
+  meta = await call('GET', '/meta');
+  assert.equal(meta.status, 200);
+  assert.ok(Object.hasOwn(meta.body.data.subcategories, 'constructor'));
+  assert.deepEqual(meta.body.data.subcategories.constructor, []);
+
+  // `__proto__` is no own key of a plain object, however often it is assigned.
+  db.prepare("INSERT INTO budget_categories (key, name, type, sort_order) VALUES ('__proto__', 'Proto', 'expense', 91)").run();
+  db.prepare("INSERT INTO budget_subcategories (category_key, key, name, sort_order) VALUES ('__proto__', 'crane', 'Crane', 1)").run();
+  meta = await call('GET', '/meta');
+  assert.equal(meta.status, 200, JSON.stringify(meta.body));
+  assert.deepEqual(Object.getOwnPropertyDescriptor(meta.body.data.subcategories, '__proto__')?.value?.map((/** @type {any} */ s) => s.name), ['Crane']);
+  db.prepare("DELETE FROM budget_subcategories WHERE category_key = '__proto__'").run();
+  db.prepare("DELETE FROM budget_categories WHERE key = '__proto__'").run();
+
+  // A new one gets a key that no plain object carries already.
+  db.prepare("DELETE FROM budget_categories WHERE key = 'constructor'").run();
+  const fresh = await newCategory('Constructor');
+  assert.equal(fresh.name, 'Constructor');
+  assert.equal(fresh.key in {}, false, fresh.key);
+  await call('DELETE', `/categories/${fresh.key}`);
+
+  // The two other places that make a key from a name: contacts and tasks, inventory.
+  const shared = await import('../server/utils/category-slug.js');
+  const inventory = await import('../server/routes/inventory/helpers.js');
+  assert.equal(shared.uniqueKey(db, 'task_categories', 'Constructor'), 'constructor_2');
+  assert.equal(inventory.uniqueKey('inventory_categories', 'Constructor'), 'constructor_2');
 });
 
 test.after(() => server.close());

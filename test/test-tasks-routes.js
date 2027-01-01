@@ -22,6 +22,11 @@ process.env.SESSION_SECRET = 'tasks-routes-test-secret';
 const { MIGRATIONS, get, _setTestDatabase } = await import('../server/db.js');
 const { createTasksApp } = await import('./tasks-app.js');
 const { pushService } = await import('../server/services/push.js');
+const { default: remindersRouter } = await import('../server/routes/reminders.js');
+const { processDueNotifications } = await import('../server/services/notifications.js');
+const { createNotificationChannelStore } = await import('../server/services/notification-channels.js');
+const { upsertTask } = await import('../server/services/caldav-reminders-sync.js');
+const { parseVTODO } = await import('../server/services/ics-parser.js');
 const { pendingCreations, processPendingCreations, todoUidFor } =
   await import('../server/services/caldav-todo-outbound.js');
 
@@ -66,11 +71,16 @@ const WORKER = seedUser('worker', 'member');
 db.prepare('INSERT INTO housekeeping_workers (user_id, daily_rate) VALUES (?, 0)').run(WORKER);
 
 // Aktueller Akteur (Middleware liest ihn zur Request-Zeit).
+/** @type {{ id: any, role: string, authMethod?: string }} */
 let actor = { id: ALICE, role: 'admin' };
 const app = await createTasksApp({
+  // Die Erinnerungen fuer die Messung von „Rueckgaengig" (#2705), hinter dem
+  // Anmelde-Ersatz, vor dem Fehlerbehandler.
+  after: [['/api/v1/reminders', remindersRouter]],
   auth: (req, _res, next) => {
     req.authUserId = actor.id;
     req.authRole = actor.role;
+    if (actor.authMethod) req.authMethod = actor.authMethod;
     req.session = { userId: actor.id, role: actor.role };
     next();
   },
@@ -78,6 +88,7 @@ const app = await createTasksApp({
 const server = http.createServer(app);
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}/api/v1/tasks`;
+const remindersBase = base.replace(/\/tasks$/, '/reminders');
 
 test.after(() => { server.close(); db.close(); });
 
@@ -93,6 +104,7 @@ async function call(method, path, { as, body } = {}) {
 }
 
 // Eine gültige Kategorie fixieren (aus den migrierten Defaults).
+/** @type {string} */
 let CATEGORY;
 test('setup: Default-Kategorien vorhanden', async () => {
   const r = await call('GET', '/categories', { as: { id: ALICE, role: 'admin' } });
@@ -281,7 +293,7 @@ test('GET /: include_future blendet zukünftige Startdaten ein/aus', async () =>
 // vom Prozesstag abweicht; von +14 und -11 ist das immer mindestens eine.
 test('GET /: Startdatum-Riegel rechnet "heute" in der Haushaltszone', async (t) => {
   const { todayKey } = await import('../server/utils/timezone.js');
-  const { toLocalDateKey } = await import('../public/utils/date.js');
+  const { toLocalDateKey } = await import('../public/shared/date.ts');
   const zone = ['Pacific/Kiritimati', 'Pacific/Pago_Pago'].find((z) => {
     db.prepare("INSERT INTO sync_config (key, value) VALUES ('household_timezone', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(z);
     return todayKey(db) !== toLocalDateKey();
@@ -359,6 +371,17 @@ test('PUT /:id: ohne assigned_to bleibt die Primaerperson, Liste fuehrt mit ihr 
   assert.deepEqual(row.assigned_users.map((u) => u.id), [BOB, ALICE], 'Liste: Primaerperson zuerst');
 });
 
+// The order after the primary person is the order of entry (#2569); the write skips
+// rows that are already there (#3981), and a new order is not "already there".
+test('PUT /:id: a new order of the same people is kept', async () => {
+  const admin = { id: ALICE, role: 'admin' };
+  const third = seedUser('order-third', 'member');
+  const created = await call('POST', '/', { as: admin, body: { title: 'Order', assigned_to: [ALICE, BOB, third] } });
+  assert.equal(created.status, 201);
+  const r = await call('PUT', `/${created.body.data.id}`, { as: admin, body: { title: 'Order', assigned_to: [ALICE, third, BOB] } });
+  assert.deepEqual(r.body.data.assigned_users.map((/** @type {{ id: number }} */ u) => u.id), [ALICE, third, BOB]);
+});
+
 test('PUT /:id: unbekannte ID → 404, ungültiger Status → 400', async () => {
   const missing = await call('PUT', '/999999', { as: { id: ALICE, role: 'admin' }, body: { title: 'X' } });
   assert.equal(missing.status, 404);
@@ -371,8 +394,8 @@ test('Schema: trg_tasks_updated_at existiert in der Migration-Kette (nicht nur i
   // Migration 1 legt den Trigger an; die Tabelle-Rebuilds (v4/v25/v114)
   // droppten ihn mit, weil `DROP TABLE` die daran hängenden Trigger mitnimmt,
   // und Migration 283 stellt ihn wieder her. Die Prüfung läuft gegen die echte
-  // Migration-Kette - der Testspiegel (db-schema-test.js) hatte den Trigger
-  // weiter, was den Verlust deshalb unentdeckt ließ.
+  // Migration-Kette - der fruehere handgepflegte Testspiegel hatte den
+  // Trigger weiter, was den Verlust deshalb unentdeckt ließ.
   const trigger = db.prepare(
     "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_tasks_updated_at'"
   ).get();
@@ -865,7 +888,7 @@ test('Die Folgeinstanz einer wartenden Serie behaelt deren Ziel (#1515)', async 
   assert.equal(next.target_caldav_account_id, accountId);
   assert.equal(next.target_caldav_list_url, url);
   assert.equal(next.external_source, 'local', 'erst der Upload macht sie zum Spiegel');
-  assert.ok(pendingCreations(accountId).some((row) => row.id === next.id),
+  assert.ok(pendingCreations(db, accountId).some((row) => row.id === next.id),
     'der Outbound-Push muss die Folgeinstanz als Upload-Kandidaten sehen');
 });
 
@@ -877,9 +900,9 @@ test('Die Folgeinstanz einer hochgeladenen Serie geht als neues VTODO in dieselb
 
   // Erstes Vorkommen hochladen - danach ist es ein Spiegel ohne Zielspalten.
   const { uploads, client } = uploadRecorder();
-  assert.equal(await processPendingCreations(client, accountId, 'tasks', lists), 1);
+  assert.equal(await processPendingCreations(db, client, accountId, 'tasks', lists), 1);
   const first = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
-  assert.equal(first.external_uid, todoUidFor('tasks', id));
+  assert.equal(first.external_uid, todoUidFor(db, 'tasks', id));
   assert.equal(first.target_caldav_list_url, null);
 
   await call('PATCH', `/${id}/status`, { as: admin, body: { status: 'done' } });
@@ -894,9 +917,9 @@ test('Die Folgeinstanz einer hochgeladenen Serie geht als neues VTODO in dieselb
   assert.equal(next.external_uid, null);
   assert.equal(next.external_object_url, null);
 
-  assert.equal(await processPendingCreations(client, accountId, 'tasks', lists), 1);
+  assert.equal(await processPendingCreations(db, client, accountId, 'tasks', lists), 1);
   assert.equal(uploads.length, 2);
-  assert.equal(uploads[1].filename, `${todoUidFor('tasks', next.id)}.ics`);
+  assert.equal(uploads[1].filename, `${todoUidFor(db, 'tasks', next.id)}.ics`);
   assert.equal(uploads[1].calendar.url, url);
   assert.notEqual(uploads[1].filename, uploads[0].filename);
 
@@ -920,14 +943,14 @@ test('Eine importierte Serie bleibt, wie sie war: die Folgeinstanz bekommt kein 
   assert.ok(next);
   assert.equal(next.target_caldav_account_id, null);
   assert.equal(next.target_caldav_list_url, null);
-  assert.ok(!pendingCreations(accountId).some((row) => row.id === next.id));
+  assert.ok(!pendingCreations(db, accountId).some((row) => row.id === next.id));
 });
 
 test('Ist die Liste inzwischen abgewaehlt, bleibt die Folgeinstanz lokal (#1515)', async () => {
   const { accountId, url } = seedReminderList({ url: 'https://dav.example/dav/u/abgewaehlt-spaeter/' });
   const id = await createPushedSeries('Filter wechseln', url, accountId);
   const { client } = uploadRecorder();
-  await processPendingCreations(client, accountId, 'tasks', new Map([[url, { url }]]));
+  await processPendingCreations(db, client, accountId, 'tasks', new Map([[url, { url }]]));
   db.prepare('UPDATE caldav_reminder_selection SET enabled = 0 WHERE account_id = ?').run(accountId);
 
   await call('PATCH', `/${id}/status`, { as: { id: ALICE, role: 'admin' }, body: { status: 'done' } });
@@ -1252,7 +1275,7 @@ test('Kommentare: erwähnt wird gegen dieselbe Personenliste wie im Browser', as
   const sichtbar = options.body.users.map((u) => u.id);
   assert.ok(!sichtbar.includes(WORKER), 'Vorbedingung: die Haushaltskraft steht nicht in meta/options');
 
-  const { mentionedUserIds } = await import('../public/utils/mentions.js');
+  const { mentionedUserIds } = await import('../public/shared/mentions.ts');
   const alleNutzer = db.prepare('SELECT id, display_name FROM users').all();
   const wieDerServer = db.prepare(`
     SELECT id, display_name FROM users u
@@ -1279,7 +1302,7 @@ test('Kommentare: eine beim Bearbeiten dazugekommene Erwähnung wird gemeldet', 
 
   // Die Route liest die Empfänger aus dem Text und nur die NEUEN: eine zweite
   // Korrektur an derselben Erwähnung darf nicht noch einmal melden.
-  const { mentionedUserIds } = await import('../public/utils/mentions.js');
+  const { mentionedUserIds } = await import('../public/shared/mentions.ts');
   const users = db.prepare('SELECT id, display_name FROM users').all();
   const vorher = mentionedUserIds('Wer macht das?', users);
   const nachher = mentionedUserIds('@bob machst du das?', users);
@@ -1293,13 +1316,14 @@ test('Kommentare: eine beim Bearbeiten dazugekommene Erwähnung wird gemeldet', 
  * auf), die Aufrufe sind also gezählt, wenn die Antwort da ist.
  *
  * @param {() => Promise<void>} fn
+ * @param {Record<string, unknown>[]} [payloads] nimmt auf, was gesendet wurde
  * @returns {Promise<number[]>}
  */
-async function mentionPushes(fn) {
+async function mentionPushes(fn, payloads = []) {
   /** @type {number[]} */
   const pushed = [];
   const original = pushService.sendPushToUser;
-  pushService.sendPushToUser = async (userId) => { pushed.push(Number(userId)); return 1; };
+  pushService.sendPushToUser = async (_db, userId, payload) => { pushed.push(Number(userId)); payloads.push(payload); return 1; };
   try { await fn(); } finally { pushService.sendPushToUser = original; }
   return pushed;
 }
@@ -1336,13 +1360,19 @@ test('Kommentare: wem das Modul entzogen ist, bekommt keine Erwähnungs-Meldung'
   assert.notEqual(wieder.modules.tasks, 'none', 'Aufräumen: Bobs Zugriff ist wiederhergestellt');
   // Gegenprobe in derselben Aufgabe: mit Zugriff kommt die Meldung an, die
   // Stille oben lag also an der Modulprüfung und nicht am Aufbau des Tests.
+  /** @type {Record<string, unknown>[]} */
+  const payloads = [];
   const offen = await mentionPushes(async () => {
     const posted = await call('POST', `/${task.body.data.id}/comments`, {
       as: { id: ALICE, role: 'admin' }, body: { comment: '@bob jetzt schon' },
     });
     assert.equal(posted.status, 201);
-  });
+  }, payloads);
   assert.deepEqual(offen, [BOB]);
+  // Ein Etikett je Aufgabe, und eine weitere Erwähnung ersetzt still: neu melden
+  // darf sich nur eine Erinnerung (#3734).
+  assert.equal(payloads[0].tag, `task-comment-${task.body.data.id}`);
+  assert.ok(!('renotify' in payloads[0]));
 });
 
 test('Kommentare: eine Erwähnung erreicht niemanden, der die Aufgabe nicht sieht', async () => {
@@ -1944,4 +1974,464 @@ test('Serie: Original und Kopie einer Teilaufgabe zahlen auch in umgekehrter Rei
   assert.equal(balanceOf(kid), 5, 'S2 zahlt: die Gutschrift von S1 ist zurückgenommen');
   await tick(s1, 'done');
   assert.equal(balanceOf(kid), 5, 'S1 zahlt nicht noch einmal: die Serie ist für heute über S2 vergütet');
+});
+
+// --------------------------------------------------------
+// #2705: Das Faelligkeitsdatum geht, die Erinnerungen gehen mit
+// --------------------------------------------------------
+// Eine Erinnerung braucht ein Datum. Die Regel stand nur im Formular; der
+// Trigger aus Migration 292 haelt sie fuer jeden Schreibweg - auch fuer die
+// Erinnerungen ANDERER Mitglieder, die kein Formular je loeschen konnte.
+
+/**
+ * @param {number|bigint} taskId
+ * @param {number|bigint} userId
+ * @param {string} [entityType]
+ */
+function seedReminder(taskId, userId, entityType = 'task') {
+  db.prepare(`
+    INSERT INTO reminders (entity_type, entity_id, remind_at, created_by)
+    VALUES (?, ?, '2026-11-13T16:00:00', ?)
+  `).run(entityType, taskId, userId);
+}
+
+/** @param {number|bigint} taskId */
+function taskReminderOwners(taskId) {
+  return db.prepare("SELECT created_by FROM reminders WHERE entity_type = 'task' AND entity_id = ? ORDER BY created_by")
+    .all(taskId).map((/** @type {any} */ r) => Number(r.created_by));
+}
+
+/** @param {string} title */
+async function dueTask(title) {
+  const r = await call('POST', '/', { as: { id: ALICE, role: 'admin' }, body: { title, due_date: '2026-11-13', due_time: '18:00' } });
+  assert.equal(r.status, 201);
+  return r.body.data.id;
+}
+
+test('#2705: PUT ohne due_date loescht alle Erinnerungen der Aufgabe und nennt die der anderen', async () => {
+  const id = await dueTask('Stromrechnung bezahlen');
+  seedReminder(id, ALICE);
+  seedReminder(id, BOB);
+  // Dieselbe Zahl als Id einer anderen Art: die bleibt unberuehrt.
+  seedReminder(id, BOB, 'event');
+  const r = await call('PUT', `/${id}`, { as: { id: ALICE, role: 'admin' }, body: { due_date: null, due_time: null } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.due_date, null);
+  assert.deepEqual(taskReminderOwners(id), [], 'die eigene und die fremde Erinnerung sind weg');
+  assert.equal(r.body.data.reminders_removed_others, 1, 'eine davon gehoerte Bob');
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM reminders WHERE entity_type = 'event' AND entity_id = ?").get(id).n, 1);
+  db.prepare("DELETE FROM reminders WHERE entity_type = 'event' AND entity_id = ?").run(id);
+});
+
+test('#2705 Review: die Antwort nennt ALLE eigenen Erinnerungen, die mitgingen - Rueckgaengig braucht die ganze Menge', async () => {
+  const id = await dueTask('Zwei Erinnerungen');
+  const ins = db.prepare(`
+    INSERT INTO reminders (entity_type, entity_id, remind_at, created_by, pushed_at, dismissed)
+    VALUES ('task', ?, ?, ?, ?, ?)
+  `);
+  // GET /reminders liefert nur die juengste Zeile; PUT /reminders legt bis zu
+  // fuenf an. Die Leseansicht kannte also nicht alle eigenen.
+  // Die spaetere zuerst: die Antwort sortiert nach Zeitpunkt, nicht nach Zeile.
+  ins.run(id, '2026-11-13T16:00:00', ALICE, null, 0);
+  ins.run(id, '2026-11-13T08:00:00', ALICE, '2026-11-13T08:00:03.000Z', 0);
+  ins.run(id, '2026-11-13T12:00:00', ALICE, null, 1);
+  seedReminder(id, BOB);
+  const r = await call('PUT', `/${id}`, { as: { id: ALICE, role: 'admin' }, body: { due_date: null, due_time: null } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.data.reminders_removed_own, [
+    { remind_at: '2026-11-13T08:00:00', sent: true },
+    { remind_at: '2026-11-13T16:00:00', sent: false },
+  ], 'beide eigenen, die weggeklickte nicht, die fremde nicht');
+  assert.equal(r.body.data.reminders_removed_others, 1);
+  const again = await call('PUT', `/${id}`, { as: { id: ALICE, role: 'admin' }, body: { title: 'Zwei Erinnerungen!' } });
+  assert.deepEqual(again.body.data.reminders_removed_own, [], 'ohne Uebergang geht nichts');
+});
+
+test('#2705: bleibt das Datum, bleiben die Erinnerungen - auch wenn nur die Uhrzeit geht', async () => {
+  const id = await dueTask('Reifen wechseln');
+  seedReminder(id, ALICE);
+  seedReminder(id, BOB);
+  const title = await call('PUT', `/${id}`, { as: { id: ALICE, role: 'admin' }, body: { title: 'Reifen wechseln (Winter)' } });
+  assert.equal(title.body.data.reminders_removed_others, 0);
+  const time = await call('PUT', `/${id}`, { as: { id: ALICE, role: 'admin' }, body: { due_time: null } });
+  assert.equal(time.status, 200);
+  assert.equal(time.body.data.due_time, null);
+  assert.deepEqual(taskReminderOwners(id), [Number(ALICE), Number(BOB)].sort((a, b) => a - b));
+  assert.equal(time.body.data.reminders_removed_others, 0);
+});
+
+test('#2705: der Trigger gilt fuer jeden Schreibweg - gemessen wird der Uebergang, nicht der Zustand', () => {
+  const id = Number(db.prepare(`
+    INSERT INTO tasks (title, category, due_date, created_by) VALUES ('Aus CalDAV', 'misc', '2026-11-13', ?)
+  `).run(ALICE).lastInsertRowid);
+  seedReminder(id, BOB);
+  // So schreibt ein CalDAV-Abruf ein entferntes DUE: direkt in die Zeile.
+  db.prepare('UPDATE tasks SET due_date = NULL, due_time = NULL WHERE id = ?').run(id);
+  assert.deepEqual(taskReminderOwners(id), []);
+  // Eine Aufgabe, die schon ohne Datum dasteht, verliert bei einer anderen
+  // Aenderung nichts: der Trigger fragt nach dem Uebergang.
+  seedReminder(id, BOB);
+  db.prepare("UPDATE tasks SET title = 'Aus CalDAV (neu)', due_date = NULL WHERE id = ?").run(id);
+  assert.deepEqual(taskReminderOwners(id), [Number(BOB)]);
+  db.prepare("DELETE FROM reminders WHERE entity_type = 'task' AND entity_id = ?").run(id);
+});
+
+test('#2705: eine weggeklickte Erinnerung eines anderen wird nicht als verloren gemeldet', async () => {
+  const id = await dueTask('Muell rausbringen');
+  seedReminder(id, ALICE);
+  seedReminder(id, BOB);
+  // Bob hat seine Erinnerung gelesen und weggeklickt: nichts Sichtbares geht.
+  db.prepare("UPDATE reminders SET dismissed = 1 WHERE entity_type = 'task' AND entity_id = ? AND created_by = ?")
+    .run(id, BOB);
+  const r = await call('PUT', `/${id}`, { as: { id: ALICE, role: 'admin' }, body: { due_date: null, due_time: null } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.reminders_removed_others, 0, 'weggeklickt zaehlt nicht (wie GET /reminders)');
+  assert.deepEqual(taskReminderOwners(id), [], 'die Zeile selbst geht trotzdem mit dem Datum');
+});
+
+// --------------------------------------------------------
+// #2705, Review: „Rueckgaengig" und die eigene, schon gemeldete Erinnerung
+// --------------------------------------------------------
+// PUT /reminders schreibt nach dem Loeschen durch den Trigger frische Zeilen
+// ohne `pushed_at`. Gemessen: meldet sich eine Erinnerung, die schon
+// gegangen war und in der Vergangenheit liegt, nach „Rueckgaengig" noch einmal?
+
+/**
+ * Ein Lauf des Meldedienstes; liefert, wie viele Meldungen rausgingen.
+ * @param {Date} now
+ */
+async function deliverDue(now) {
+  const sent = [];
+  await processDueNotifications(db, {
+    channelStore: createNotificationChannelStore({ db }),
+    pushService: /** @type {any} */ ({
+      sendPushToUser: async (/** @type {unknown} */ _userId, /** @type {unknown} */ payload) => { sent.push(payload); return 1; },
+    }),
+    now,
+  });
+  return sent.length;
+}
+
+test('#2705 Review: Rueckgaengig bringt eine schon gemeldete Erinnerung nicht noch einmal', async () => {
+  // Was frühere Tests offen liessen, zaehlt hier nicht mit.
+  db.prepare("UPDATE reminders SET pushed_at = '2000-01-01T00:00:00Z' WHERE pushed_at IS NULL").run();
+  // Ohne Abo hat Alice kein Ziel, und die Zeile gilt sofort als erledigt.
+  db.prepare("INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?, 'https://push.example/alice', 'k', 'a')").run(ALICE);
+  const id = await dueTask('Steuererklaerung abgeben');
+  const asAlice = { as: { id: ALICE, role: 'admin' } };
+  const put = await fetch(`${remindersBase}/?entity_type=task&entity_id=${id}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ remind_ats: ['2026-11-13T16:00:00'] }),
+  });
+  assert.equal(put.status, 200);
+  const later = new Date('2026-11-13T17:00:00Z');
+  assert.equal(await deliverDue(later), 1, 'Positivkontrolle: die Erinnerung geht beim ersten Lauf raus');
+  const pushed = db.prepare("SELECT pushed_at FROM reminders WHERE entity_type = 'task' AND entity_id = ?").get(id);
+  assert.ok(pushed.pushed_at, 'Ausgangslage: die Erinnerung ist schon gemeldet');
+
+  const putReminders = (/** @type {object} */ body) => fetch(`${remindersBase}/?entity_type=task&entity_id=${id}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  // Genau der Undo-Pfad aus task-due.js: Datum entfernen (der Trigger loescht),
+  // Datum zurueck, Erinnerungen zurueckschreiben.
+  const clearAndRestore = async (/** @type {object} */ body) => {
+    await call('PUT', `/${id}`, { ...asAlice, body: { due_date: null, due_time: null } });
+    assert.deepEqual(taskReminderOwners(id), []);
+    await call('PUT', `/${id}`, { ...asAlice, body: { due_date: '2026-11-13', due_time: '18:00' } });
+    assert.equal((await putReminders(body)).status, 200);
+  };
+
+  // BEFUND: ohne Hinweis ist die zurueckgeschriebene Zeile frisch, ohne
+  // `pushed_at` - und die vergangene Erinnerung geht ein zweites Mal raus.
+  await clearAndRestore({ remind_ats: ['2026-11-13T16:00:00'] });
+  assert.equal(await deliverDue(later), 1, 'ohne already_sent meldet sich die Erinnerung erneut (der Befund)');
+
+  // FIX: Undo sagt, dass sie schon gemeldet war.
+  await clearAndRestore({ remind_ats: ['2026-11-13T16:00:00'], already_sent: ['2026-11-13T16:00:00'] });
+  assert.equal(await deliverDue(later), 0, 'mit already_sent meldet sich die vergangene Erinnerung nicht erneut');
+  // Eine, die noch NICHT gemeldet war, bleibt ausstehend und geht raus.
+  await clearAndRestore({ remind_ats: ['2026-11-13T16:00:00', '2026-11-13T16:30:00'], already_sent: ['2026-11-13T16:00:00'] });
+  assert.equal(await deliverDue(later), 1, 'nur die ungemeldete Zeile geht raus');
+});
+
+test('#2705 Review: already_sent wird wie remind_ats geprueft und wirkt nur auf Zeitpunkte der Menge', async () => {
+  const id = await dueTask('Pruefung already_sent');
+  const url = `${remindersBase}/?entity_type=task&entity_id=${id}`;
+  const put = (/** @type {object} */ body) => fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await put({ remind_ats: ['2026-11-13T16:00:00'], already_sent: 'x' })).status, 400, 'kein Array');
+  assert.equal((await put({ remind_ats: ['2026-11-13T16:00:00'], already_sent: ['kein Datum'] })).status, 400, 'kein Zeitpunkt');
+  // Ein Zeitpunkt, der nicht in der Menge steht, wird ignoriert (und legt nichts an).
+  const ok = await put({ remind_ats: ['2026-11-13T16:00:00'], already_sent: ['2026-11-13T09:00:00'] });
+  assert.equal(ok.status, 200);
+  const rows = db.prepare("SELECT remind_at, pushed_at FROM reminders WHERE entity_type = 'task' AND entity_id = ?").all(id);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].pushed_at, null, 'nicht genannt, nicht als gemeldet markiert');
+  db.prepare("DELETE FROM reminders WHERE entity_type = 'task' AND entity_id = ?").run(id);
+});
+
+// --------------------------------------------------------
+// #2705, Review: der echte CalDAV-Weg (upsertTask), nicht nur ein UPDATE
+// --------------------------------------------------------
+const CALDAV_ACCOUNT = Number(db.prepare(
+  "INSERT INTO caldav_accounts (name, caldav_url, username, password) VALUES ('Fake', 'https://dav.example/', 'u', 'p')",
+).run().lastInsertRowid);
+
+// upsertTask tippt die Objekt-URL als null; der Abruf reicht eine Zeichenkette.
+const OBJECT_URL = /** @type {any} */ ('/l/c1.ics');
+
+/** @param {string} uid @param {string|null} due */
+const vtodoOf = (uid, due) => parseVTODO([
+  'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Example//EN',
+  'BEGIN:VTODO', `UID:${uid}`, 'DTSTAMP:20261101T090000Z', `SUMMARY:Aufgabe ${uid}`,
+  ...(due ? [`DUE;VALUE=DATE:${due}`] : []),
+  'END:VTODO', 'END:VCALENDAR',
+].join('\r\n'))[0];
+
+test('#2705 Review: ein VTODO, dem die andere App DUE genommen hat, nimmt die Erinnerungen mit - jeder Abruf davor nicht', () => {
+  const id = Number(upsertTask(db, vtodoOf('clear-due-1', '20261113'), CALDAV_ACCOUNT, ALICE, OBJECT_URL));
+  assert.equal(db.prepare('SELECT due_date FROM tasks WHERE id = ?').get(id).due_date, '2026-11-13');
+  seedReminder(id, ALICE);
+  seedReminder(id, BOB);
+  // Jeder Abruf schreibt due_date erneut, auch unveraendert: keine Wirkung.
+  upsertTask(db, vtodoOf('clear-due-1', '20261113'), CALDAV_ACCOUNT, ALICE, OBJECT_URL);
+  assert.deepEqual(taskReminderOwners(id), [Number(ALICE), Number(BOB)].sort((a, b) => a - b));
+  // Die andere App hat DUE entfernt.
+  upsertTask(db, vtodoOf('clear-due-1', null), CALDAV_ACCOUNT, ALICE, OBJECT_URL);
+  assert.equal(db.prepare('SELECT due_date FROM tasks WHERE id = ?').get(id).due_date, null);
+  assert.deepEqual(taskReminderOwners(id), [], 'alle Erinnerungen gehen mit dem Datum');
+  // Und weitere Abrufe ohne DUE aendern nichts mehr (Uebergang, nicht Zustand).
+  seedReminder(id, BOB);
+  upsertTask(db, vtodoOf('clear-due-1', null), CALDAV_ACCOUNT, ALICE, OBJECT_URL);
+  assert.deepEqual(taskReminderOwners(id), [Number(BOB)]);
+  db.prepare("DELETE FROM reminders WHERE entity_type = 'task' AND entity_id = ?").run(id);
+});
+
+// Eine Teilaufgabe steht mit eigener `visibility` in der Tabelle (Vorgabe 'all').
+// Sie ist trotzdem nie sichtbarer als ihre Elternaufgabe - auf keinem Weg, der
+// eine Aufgabe ueber ihre Kennung nimmt, und auch fuer Zeilen von vor der Regel.
+test('eine Teilaufgabe unter einer verborgenen Elternaufgabe ist fuer andere nicht da', async () => {
+  const alice = { id: ALICE, role: 'admin' };
+  const bob = { id: BOB, role: 'member' };
+  for (const visibility of ['private', 'assignees']) {
+    const parent = (await call('POST', '/', { as: alice, body: { title: `Verborgen ${visibility}`, visibility } })).body.data.id;
+    const made = await call('POST', '/', { as: alice, body: { title: `Verborgener Schritt ${visibility}`, parent_task_id: parent } });
+    assert.equal(made.status, 201);
+    const sub = made.body.data.id;
+    // Eine Bestandszeile, wie sie frueher entstand: 'all' und Bob zugewiesen.
+    db.prepare("UPDATE tasks SET visibility = 'all' WHERE id = ?").run(sub);
+    db.prepare('INSERT OR IGNORE INTO task_assignments (task_id, user_id) VALUES (?, ?)').run(sub, BOB);
+    const comment = await call('POST', `/${sub}/comments`, { as: alice, body: { comment: 'Notiz' } });
+    assert.equal(comment.status, 201);
+    const before = JSON.stringify(db.prepare('SELECT * FROM tasks WHERE id IN (?, ?)').all(parent, sub));
+
+    for (const [method, path, body] of [
+      ['PUT', `/${sub}`, {}],
+      ['PUT', `/${sub}`, { title: 'geaendert' }],
+      ['PATCH', `/${sub}/status`, { status: 'done' }],
+      ['PATCH', `/${sub}/status`, { status: 'archived' }],
+      ['PATCH', `/${sub}/archive`, { archived: true }],
+      ['DELETE', `/${sub}`, undefined],
+      ['GET', `/${sub}/comments`, undefined],
+      ['POST', `/${sub}/comments`, { comment: 'von Bob' }],
+      ['PATCH', `/${sub}/comments/${comment.body.data.id}`, { comment: 'von Bob' }],
+      ['DELETE', `/${sub}/comments/${comment.body.data.id}`, undefined],
+      ['GET', `/${sub}/documents`, undefined],
+      ['PUT', `/${sub}/documents`, { document_ids: [] }],
+      ['PATCH', `/${sub}/check`, { line: 0, checked: true }],
+      ['GET', `/${sub}/completions`, undefined],
+      ['POST', '/', { title: 'Enkel', parent_task_id: sub }],
+    ]) {
+      const res = await call(method, path, { as: bob, body });
+      assert.equal(res.status, 404, `${visibility}: ${method} ${path} -> ${JSON.stringify(res.body)}`);
+      assert.doesNotMatch(JSON.stringify(res.body), /Verborgen/);
+    }
+    assert.equal(JSON.stringify(db.prepare('SELECT * FROM tasks WHERE id IN (?, ?)').all(parent, sub)), before, 'nichts geaendert');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM task_comments WHERE task_id = ?').get(sub).n, 1);
+    const reminder = await fetch(remindersBase, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entity_type: 'task', entity_id: sub, remind_at: '2099-01-01T08:00:00Z' }),
+    });
+    assert.equal(reminder.status, 404, 'keine Erinnerung auf die verborgene Teilaufgabe');
+
+    // Gegenprobe: fuer die Eigentuemerin gilt sie wie bisher, und sobald die
+    // Elternaufgabe offen ist, auch fuer Bob.
+    assert.equal((await call('PUT', `/${sub}`, { as: alice, body: { title: 'Schritt' } })).status, 200);
+    assert.equal((await call('PUT', `/${parent}`, { as: alice, body: { visibility: 'all' } })).status, 200);
+    assert.equal((await call('PATCH', `/${sub}/status`, { as: bob, body: { status: 'done' } })).status, 200);
+  }
+});
+
+// The list's ties must not depend on which index SQLite picks for the filters.
+test('GET /: tasks equal in every sort key stand in creation order, with and without a status filter', async () => {
+  const add = db.prepare(`
+    INSERT INTO tasks (title, status, priority, category, created_by, created_at)
+    VALUES (?, ?, 'low', 'misc', ?, '2020-01-01T00:00:00Z')
+  `);
+  const ids = ['open', 'in_progress', 'open', 'in_progress'].map((/** @type {string} */ status, /** @type {number} */ i) => Number(add.run(`Tie ${i}`, status, ALICE).lastInsertRowid));
+  for (const query of ['/', '/?status=open&status=in_progress', '/?include_future=1']) {
+    const res = await call('GET', query, { as: { id: ALICE, role: 'admin' } });
+    assert.deepEqual(res.body.data.map((/** @type {{id: number}} */ t) => t.id).filter((/** @type {number} */ id) => ids.includes(id)), ids, query);
+  }
+});
+
+// --------------------------------------------------------
+// The reminder list a synced task comes from (#3800)
+// --------------------------------------------------------
+
+/**
+ * A CalDAV account with its lists, `{ url: name }` below the account's address.
+ * @param {string} name @param {Record<string, string>} lists
+ */
+function seedDavAccount(name, lists) {
+  const root = `https://dav.example/${randomUUID()}/`;
+  const account = Number(db.prepare("INSERT INTO caldav_accounts (name, caldav_url, username, password) VALUES (?, ?, 'dav-user', 'x')")
+    .run(name, root).lastInsertRowid);
+  const ids = Object.fromEntries(Object.entries(lists).map(([path, listName]) => [path, Number(db.prepare(
+    "INSERT INTO caldav_reminder_selection (account_id, list_url, list_name, target_module, enabled) VALUES (?, ?, ?, 'tasks', 1)",
+  ).run(account, root + path, listName).lastInsertRowid)]));
+  return { account, root, ids };
+}
+
+/**
+ * A task as the inbound sync leaves it.
+ * @param {string} title @param {number} account @param {string | null} url
+ * @param {{ by?: number | bigint, visibility?: string }} [options]
+ */
+function seedSyncedTask(title, account, url, { by = ALICE, visibility = 'all' } = {}) {
+  return Number(db.prepare(`INSERT INTO tasks (title, category, created_by, visibility, external_source, external_account_id, external_object_url)
+    VALUES (?, ?, ?, ?, 'caldav', ?, ?)`).run(title, CATEGORY, by, visibility, account, url).lastInsertRowid);
+}
+
+const asAlice = { as: { id: ALICE, role: 'admin' } };
+const asBob = { as: { id: BOB, role: 'member' } };
+const asWall = { as: { id: BOB, role: 'member', authMethod: 'display' } };
+/** @param {any} r @param {number} id */
+const listOf = (r, id) => r.body.data.find((/** @type {any} */ task) => task.id === id)?.synced_list;
+/** @param {any} r */
+const titlesOf = (r) => r.body.data.map((/** @type {any} */ task) => task.title).sort();
+
+/**
+ * Remove what a list test wrote, so the next one starts without a sync.
+ * @param {Array<{ account: number }>} accounts
+ */
+function dropDav(...accounts) {
+  for (const { account } of accounts) {
+    db.prepare('DELETE FROM tasks WHERE external_account_id = ?').run(account);
+    db.prepare('DELETE FROM caldav_accounts WHERE id = ?').run(account);
+  }
+}
+
+test('synced_list: a household without a sync gets null and no lists (#3800)', async () => {
+  db.prepare('DELETE FROM caldav_reminder_selection').run(); // what the sync tests above left
+  const all = await call('GET', '/', asAlice);
+  assert.ok(all.body.data.length > 0);
+  assert.ok(all.body.data.every((/** @type {any} */ task) => task.synced_list === null), 'every task says null');
+  const lists = await call('GET', '/synced-lists', asAlice);
+  assert.equal(lists.status, 200);
+  assert.deepEqual(lists.body, { data: [] });
+});
+
+test('synced_list: two lists of the same name in two accounts stay apart, in the answer and in the filter (#3800)', async (t) => {
+  const home = seedDavAccount('Zuhause', { 'privat/': 'Privat', 'garten/': 'Garten' });
+  const work = seedDavAccount('Arbeit', { 'privat/': 'Privat' });
+  t.after(() => dropDav(home, work));
+  const a = seedSyncedTask('L-Zuhause', home.account, `${home.root}privat/1.ics`);
+  const b = seedSyncedTask('L-Arbeit', work.account, `${work.root}privat/1.ics`);
+  const c = seedSyncedTask('L-Garten', home.account, `${home.root}garten/1.ics`);
+
+  const all = await call('GET', '/', asAlice);
+  assert.deepEqual(listOf(all, a), { id: home.ids['privat/'], name: 'Privat', account_name: 'Zuhause' });
+  assert.deepEqual(listOf(all, b), { id: work.ids['privat/'], name: 'Privat', account_name: 'Arbeit' });
+  assert.deepEqual(listOf(all, c), { id: home.ids['garten/'], name: 'Garten', account_name: null },
+    'the account is named only where the name alone does not tell the lists apart');
+  assert.deepEqual((await call('GET', `/${a}`)).body.data.synced_list, listOf(all, a), 'the single task says the same');
+  assert.deepEqual((await call('GET', '/synced-lists')).body.data, [
+    { id: home.ids['garten/'], name: 'Garten', account_name: null },
+    { id: work.ids['privat/'], name: 'Privat', account_name: 'Arbeit' },
+    { id: home.ids['privat/'], name: 'Privat', account_name: 'Zuhause' },
+  ]);
+
+  assert.deepEqual(titlesOf(await call('GET', `/?synced_list=${home.ids['privat/']}`)), ['L-Zuhause']);
+  assert.deepEqual(titlesOf(await call('GET', `/?synced_list=${work.ids['privat/']}&synced_list=${home.ids['garten/']}`)),
+    ['L-Arbeit', 'L-Garten'], 'several lists are OR-ed');
+  assert.deepEqual(titlesOf(await call('GET', `/?synced_list=${work.ids['privat/']}&priority=urgent`)), [], 'and narrow with the other filters');
+
+  db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(c);
+  const stats = await call('GET', `/stats?synced_list=${home.ids['privat/']}&synced_list=${home.ids['garten/']}`);
+  assert.deepEqual(stats.body.data.counts, { open: 1, in_progress: 0, done: 1 }, 'the statistics count what the list shows');
+});
+
+test('synced_list: the name of a list stays with those who see a task from it (#3800)', async (t) => {
+  const dav = seedDavAccount('Zuhause', { 'geschenk/': 'Geschenk Mia', 'offen/': 'Haushalt' });
+  t.after(() => dropDav(dav));
+  const gift = seedSyncedTask('L-Geheim', dav.account, `${dav.root}geschenk/1.ics`, { visibility: 'private' });
+  const open = seedSyncedTask('L-Offen', dav.account, `${dav.root}offen/1.ics`);
+  const shared = [{ id: dav.ids['offen/'], name: 'Haushalt', account_name: null }];
+
+  assert.equal((await call('GET', '/synced-lists', asAlice)).body.data.length, 2, 'the author sees both');
+  for (const [who, reader] of Object.entries({ 'another member': asBob, 'a wall display': asWall })) {
+    const lists = await call('GET', '/synced-lists', reader);
+    assert.deepEqual(lists.body.data, shared, `${who}: only the list of the visible task`);
+    const all = await call('GET', '/');
+    assert.equal(all.body.data.some((/** @type {any} */ task) => task.id === gift), false);
+    assert.equal(listOf(all, open).name, 'Haushalt');
+    assert.doesNotMatch(JSON.stringify(all.body), /Geschenk/);
+    const hidden = await call('GET', `/?synced_list=${dav.ids['geschenk/']}`);
+    const unknown = await call('GET', '/?synced_list=999999');
+    assert.deepEqual([hidden.status, hidden.body], [unknown.status, unknown.body], `${who}: a hidden list answers like one that does not exist`);
+    assert.deepEqual(hidden.body, { data: [] });
+  }
+});
+
+test('synced_list: a wall display does not name the list of a task only its assignees see (#3800)', async (t) => {
+  const dav = seedDavAccount('Zuhause', { 'team/': 'Nur wir zwei' });
+  t.after(() => dropDav(dav));
+  const id = seedSyncedTask('L-Zugewiesen', dav.account, `${dav.root}team/1.ics`, { visibility: 'assignees' });
+  db.prepare('INSERT INTO task_assignments (task_id, user_id) VALUES (?, ?)').run(id, BOB);
+  assert.deepEqual((await call('GET', '/synced-lists', asBob)).body.data.map((/** @type {any} */ list) => list.name), ['Nur wir zwei']);
+  assert.deepEqual((await call('GET', '/synced-lists', asWall)).body.data, [], 'even when the display account is the assignee');
+  assert.deepEqual((await call('GET', `/?synced_list=${dav.ids['team/']}`)).body.data, []);
+});
+
+test('synced_list: a hidden list of the same name does not show through the account name (#3800)', async (t) => {
+  const home = seedDavAccount('Zuhause', { 'privat/': 'Privat' });
+  const work = seedDavAccount('Arbeit', { 'privat/': 'Privat' });
+  t.after(() => dropDav(home, work));
+  const seen = seedSyncedTask('L-Offen', home.account, `${home.root}privat/1.ics`);
+  seedSyncedTask('L-Geheim', work.account, `${work.root}privat/1.ics`, { visibility: 'private' });
+  assert.equal(listOf(await call('GET', '/', asBob), seen).account_name, null, 'naming the account would say there is a second one');
+  assert.equal(listOf(await call('GET', '/', asAlice), seen).account_name, 'Zuhause');
+});
+
+test('synced_list: the address may be written differently, a renamed or removed list follows the selection (#3800)', async (t) => {
+  const dav = seedDavAccount('Zuhause', { 'user@home/liste': 'Alt' });
+  t.after(() => dropDav(dav));
+  const id = seedSyncedTask('L-Adresse', dav.account, `${dav.root}user%40home/liste/1.ics`);
+  const local = seedSyncedTask('L-Unterwegs', dav.account, null);
+  const other = seedSyncedTask('L-Fremd', dav.account, `${dav.root}andere/1.ics`);
+  const selection = dav.ids['user@home/liste'];
+
+  const first = await call('GET', '/', asAlice);
+  assert.equal(listOf(first, id)?.name, 'Alt', '%40 and @, with and without the closing slash');
+  assert.equal(listOf(first, local), null, 'without an address there is no list yet');
+  assert.equal(listOf(first, other), null, 'a list the household does not know has no name');
+  assert.deepEqual(titlesOf(await call('GET', `/?synced_list=${selection}`)), ['L-Adresse']);
+
+  db.prepare("UPDATE caldav_reminder_selection SET list_name = 'Neu', enabled = 0 WHERE id = ?").run(selection);
+  assert.equal(listOf(await call('GET', '/'), id)?.name, 'Neu', 'renamed, and still named once switched off');
+  db.prepare('DELETE FROM caldav_reminder_selection WHERE id = ?').run(selection);
+  assert.equal(listOf(await call('GET', '/'), id), null);
+  assert.deepEqual((await call('GET', '/synced-lists')).body.data, []);
+});
+
+test('synced_list: no address and no account id in the new fields (#3800)', async (t) => {
+  const dav = seedDavAccount('Zuhause', { 'offen/': 'Haushalt' });
+  t.after(() => dropDav(dav));
+  const id = seedSyncedTask('L-Offen', dav.account, `${dav.root}offen/1.ics`);
+  const one = (await call('GET', `/${id}`, asBob)).body.data.synced_list;
+  const [entry] = (await call('GET', '/synced-lists')).body.data;
+  for (const answer of [one, entry]) {
+    assert.deepEqual(Object.keys(answer).sort(), ['account_name', 'id', 'name']);
+    assert.doesNotMatch(JSON.stringify(answer), /dav/);
+  }
 });

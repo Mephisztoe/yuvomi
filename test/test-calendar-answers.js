@@ -71,6 +71,7 @@ import path from 'node:path';
 import http from 'node:http';
 import rateLimit from 'express-rate-limit';
 import { createCalendarApp } from './calendar-app.js';
+import { ODT, dataUrl, openDocument } from './opendocument-fixtures.js';
 import { EXPECTED, CHANGED } from './calendar-answers-expected.js';
 
 const dbmod = await import('../server/db.js');
@@ -86,6 +87,7 @@ setConfig('household_timezone', 'Europe/Berlin');
 setConfig('holiday_country', 'DE');
 setConfig('holiday_subdivision', 'DE-BY');
 setConfig('holiday_show_public', '1');
+database().prepare("INSERT INTO google_calendar_selection (calendar_id, name, enabled) VALUES ('fam@group.calendar.google.com', 'Fam', 1)").run();
 database().prepare("INSERT INTO holiday_cache (country, subdivision, year, type, start_date, end_date, name) VALUES ('DE', NULL, 2026, 'public', '2026-12-25', '2026-12-25', 'Weihnachten')").run();
 mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-18T12:00:00Z') });
 
@@ -800,7 +802,7 @@ const STEPS = [
   ['upcoming fraction', 'GET', `${C}/upcoming?limit=1.5`, NO_BODY],
   ['upcoming empty', 'GET', `${C}/upcoming?limit=`, NO_BODY],
   ['search', 'GET', `${C}/search?q=Training`, NO_BODY],
-  ['search part', 'GET', `${C}/search?q=zahn`, NO_BODY],
+  ['search part', 'GET', `${C}/search?q=train`, NO_BODY],
   ['search mem private', 'GET', `${C}/search?q=Geheim`, NO_BODY, { actor: 'mem' }],
   ['search other private', 'GET', `${C}/search?q=Geheim`, NO_BODY, { actor: 'other' }],
   ['search display', 'GET', `${C}/search?q=Training`, NO_BODY, { actor: 'display' }],
@@ -1032,14 +1034,38 @@ test('an unexpected error after an attachment was staged removes the staged file
   assert.equal((await call('PUT', `${C}/${event}`, { title: 'Staging weiter' })).status, 200);
 });
 
+// ── An OpenDocument file the browser gave no type (#3797) ───────────────────
+test('every route that takes an attachment names an OpenDocument file by its file name', async () => {
+  const file = { attachment_data: dataUrl('application/octet-stream', openDocument(ODT)), attachment_name: 'Plan.odt' };
+  const event = await created(C, EV({ title: 'ODT' }));
+  const series = await created(C, SERIES({ title: 'ODT Serie' }));
+  /** @type {Array<[string, string, Record<string, unknown>, number]>} */
+  const rows = [
+    ['POST', C, EV({ title: 'ODT neu', ...file }), 201],
+    ['PUT', `${C}/${event}`, file, 200],
+    ['PUT', `${C}/${series}/occurrences/${KEY(20)}`, file, 200],
+    ['PUT', `${C}/${series}/occurrences/${KEY(21)}/following`, file, 201],
+  ];
+  for (const [method, route, body, status] of rows) {
+    const res = await call(method, route, body);
+    assert.equal(res.status, status, `${method} ${route}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.data.attachment_mime, ODT, `${method} ${route}`);
+  }
+});
+
 // ── Handled cases ───────────────────────────────────────────────────────────
 test('the handled cases keep their own answer and never reach the central handler', async () => {
   logged.error.length = 0;
   // A storage that cannot be written: the route's 502 with the storage code.
   const event = await created(C, EV({ title: 'Speicher' }));
   const series = await created(C, SERIES({ title: 'Speicher Serie' }));
-  const dirs = [STORAGE, ...fs.readdirSync(STORAGE, { recursive: true, withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(e.parentPath, e.name))];
-  for (const dir of dirs) fs.chmodSync(dir, 0o500);
+  // Not with permission bits: uid 0 writes through a 0500 directory, so the case would
+  // prove nothing. A file where the storage base must be a directory gives ENOTDIR for
+  // every uid; `toStorageError` maps any write failure to the same storage code.
+  const blocker = path.join(STORAGE, 'blocker');
+  fs.writeFileSync(blocker, '');
+  const previousBase = process.env.DOCUMENT_STORAGE_LOCAL_PATH;
+  process.env.DOCUMENT_STORAGE_LOCAL_PATH = path.join(blocker, 'inner');
   try {
     const refused = { error: 'Calendar attachment storage upload failed.', code: 502, storage_code: 'DOCUMENT_STORAGE_UPLOAD_FAILED' };
     assert.deepEqual(await call('POST', C, EV({ title: 'Speicher 2', attachment_data: PNG })), { status: 502, body: refused }, 'POST');
@@ -1047,7 +1073,8 @@ test('the handled cases keep their own answer and never reach the central handle
     assert.deepEqual(await call('PUT', `${C}/${series}/occurrences/${KEY(20)}`, { attachment_data: PNG }), { status: 502, body: refused }, 'PUT occurrence');
     assert.deepEqual(await call('PUT', `${C}/${series}/occurrences/${KEY(21)}/following`, { attachment_data: PNG }), { status: 502, body: refused }, 'PUT following');
   } finally {
-    for (const dir of dirs) fs.chmodSync(dir, 0o700);
+    process.env.DOCUMENT_STORAGE_LOCAL_PATH = previousBase;
+    fs.rmSync(blocker, { force: true });
   }
   // A private address while the private network is not allowed.
   process.env.ICS_SUBSCRIPTION_ALLOW_PRIVATE_NETWORK = 'false';
@@ -1147,7 +1174,7 @@ test('sink: the occurrence routes keep the check of the reminder lead times in f
   const sentence = { error: 'reminder_offsets: at most five distinct lead times in whole minutes from 0.', code: 400 };
   for (const raw of RAW) {
     for (const routePath of ['/:seriesId/occurrences/:recurrenceId', '/:seriesId/occurrences/:recurrenceId/following']) {
-      assert.deepEqual(await callBare('calendar/crud.js', 'put', routePath, { body: { reminder_offsets: raw }, params: { seriesId: String(series), recurrenceId: KEY(20) } }),
+      assert.deepEqual(await callBare('calendar/crud/index.ts', 'put', routePath, { body: { reminder_offsets: raw }, params: { seriesId: String(series), recurrenceId: KEY(20) } }),
         { status: 400, body: sentence }, `${routePath} ${JSON.stringify(raw)}`);
     }
   }
@@ -1158,7 +1185,7 @@ test('sink: the occurrence routes keep the check of the assignee ids in front of
   const sentence = { error: 'Assignment: choose people by valid positive user IDs.', code: 400 };
   for (const raw of [[{}], ['x'], [1.5], { length: 1e9 }]) {
     for (const routePath of ['/:seriesId/occurrences/:recurrenceId', '/:seriesId/occurrences/:recurrenceId/following']) {
-      assert.deepEqual(await callBare('calendar/crud.js', 'put', routePath, { body: { assigned_to: raw }, params: { seriesId: String(series), recurrenceId: KEY(20) } }),
+      assert.deepEqual(await callBare('calendar/crud/index.ts', 'put', routePath, { body: { assigned_to: raw }, params: { seriesId: String(series), recurrenceId: KEY(20) } }),
         { status: 400, body: sentence }, `${routePath} ${JSON.stringify(raw)}`);
     }
   }
@@ -1168,7 +1195,7 @@ test('sink: the occurrence routes keep the type check of a date in front of .tri
   const series = await created(C, SERIES({ title: 'Senke Datum' }));
   for (const raw of [5, { length: 1e9 }, ['2026-11-20']]) {
     for (const routePath of ['/:seriesId/occurrences/:recurrenceId', '/:seriesId/occurrences/:recurrenceId/following']) {
-      assert.deepEqual(await callBare('calendar/crud.js', 'put', routePath, { body: { start_datetime: raw }, params: { seriesId: String(series), recurrenceId: KEY(20) } }),
+      assert.deepEqual(await callBare('calendar/crud/index.ts', 'put', routePath, { body: { start_datetime: raw }, params: { seriesId: String(series), recurrenceId: KEY(20) } }),
         { status: 400, body: { error: 'start_datetime: enter a date with an optional time.', code: 400 } }, `${routePath} ${JSON.stringify(raw)}`);
     }
   }
@@ -1177,7 +1204,7 @@ test('sink: the occurrence routes keep the type check of a date in front of .tri
 test('sink: PUT of an event keeps the type check of the title in front of .trim()', async () => {
   const event = await created(C, EV({ title: 'Senke Titel' }));
   for (const raw of [5, { length: 1e9 }, ['x']]) {
-    assert.deepEqual(await callBare('calendar/crud.js', 'put', '/:id', { body: { title: raw }, params: { id: String(event) } }),
+    assert.deepEqual(await callBare('calendar/crud/index.ts', 'put', '/:id', { body: { title: raw }, params: { id: String(event) } }),
       { status: 400, body: { error: 'title must be text.', code: 400 } }, JSON.stringify(raw));
   }
 });

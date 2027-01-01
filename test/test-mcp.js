@@ -35,7 +35,7 @@ const { buildSessionModuleAccess, resolvePermissions } = await import('../server
 const { csrfMiddleware } = await import('../server/middleware/csrf.js');
 const { default: idempotencyMiddleware } = await import('../server/middleware/idempotency.js');
 const { createTasksApp } = await import('./tasks-app.js');
-const { default: shoppingRouter } = await import('../server/routes/shopping.js');
+const { default: shoppingRouter } = await import('../server/routes/shopping/index.ts');
 const { default: calendarRouter } = await import('../server/routes/calendar.js');
 
 const uid = db.prepare(
@@ -436,11 +436,17 @@ test('tools/call create_task: eigene Kategorie erlaubt, gelöschter Standard-Key
 
 // ── list_tasks ───────────────────────────────────────────────────────────────
 
-test('tools/call list_tasks: enthält den neu angelegten Task', async () => {
+test('tools/call list_tasks: enthält den neu angelegten Task, auch hinter 100 erledigten (#3082)', async (/** @type {import('node:test').TestContext} */ t) => {
+  // `created_at` ausdruecklich und absteigend (#3082): "Erledigt 0" bekommt den juengsten Stempel und bleibt so unabhaengig von echter Zeit unter den obersten 100.
+  const insert = db.prepare(`INSERT INTO tasks (title, created_by, status, visibility, due_date, created_at) VALUES (?, ?, 'done', 'all', '2020-01-01', ?)`);
+  for (let i = 0, base = Date.now(); i < 101; i += 1) insert.run(`Erledigt ${i}`, uid, new Date(base - i * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z'));
+  t.after(() => db.prepare(`DELETE FROM tasks WHERE title LIKE 'Erledigt %'`).run());
   const res = await toolCall('list_tasks', {});
   assert.equal(res.result.isError, false);
   const tasks = parseContent(res);
-  assert.ok(tasks.some((t) => t.title === 'Müll rausbringen'), 'neuer Task muss gelistet sein');
+  assert.ok(tasks.some((/** @type {any} */ x) => x.title === 'Müll rausbringen'), 'neuer Task muss gelistet sein, auch hinter 100 erledigten mit frueherem Datum');
+  assert.ok(!tasks.some((/** @type {any} */ x) => x.title.startsWith('Erledigt ')), 'erledigte Aufgaben erscheinen ohne status-Filter nicht');
+  assert.ok(parseContent(await toolCall('list_tasks', { status: 'done' })).some((/** @type {any} */ x) => x.title === 'Erledigt 0'), 'status: "done" listet sie weiterhin');
 });
 
 // Dieselbe Auswahl wie UI und REST-API (#825). Ohne diese Zusicherung faellt
@@ -475,7 +481,7 @@ test('tools/call list_tasks: was erst spaeter beginnt, ist noch nicht dran', asy
 // Von +14 und -11 weicht immer mindestens eine Zone vom Prozesstag ab.
 test('tools/call list_tasks: Startdatum-Riegel rechnet "heute" in der Haushaltszone', async (t) => {
   const { todayKey } = await import('../server/utils/timezone.js');
-  const { toLocalDateKey } = await import('../public/utils/date.js');
+  const { toLocalDateKey } = await import('../public/shared/date.ts');
   const setZone = db.prepare(`INSERT INTO sync_config (key, value) VALUES ('household_timezone', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
   const zone = ['Pacific/Kiritimati', 'Pacific/Pago_Pago'].find((z) => {

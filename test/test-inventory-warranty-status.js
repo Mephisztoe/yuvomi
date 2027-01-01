@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 const {
   WARRANTY_ALERT_DAYS, warrantyEndDateKey, warrantyStatus, hasWarrantyAlert,
   dateStatus, hasUpcomingDeadline, countUpcomingDeadlines,
-} = await import('../public/utils/inventory-warranty.js');
+} = await import('../public/utils/inventory-warranty.ts');
 
 const TODAY = '2026-07-29';
 const item = (over = {}) => ({ purchase_date: null, warranty_months: null, ...over });
@@ -141,7 +141,7 @@ test('countUpcomingDeadlines: alle Items brauchen Aufmerksamkeit', () => {
 // ("Familienauto", seit 17 Monaten abgelaufen). Sie zaehlt nur noch fuer einen
 // benannten Nachlauf; handelbare Fristen (TUeV, Service) bleiben, bis sie
 // erledigt sind.
-const { WARRANTY_EXPIRED_ATTENTION_DAYS, deadlineChipSpec } = await import('../public/utils/inventory-warranty.js');
+const { WARRANTY_EXPIRED_ATTENTION_DAYS, deadlineChipSpec } = await import('../public/utils/inventory-warranty.ts');
 
 test('WARRANTY_EXPIRED_ATTENTION_DAYS ist 30', () => {
   assert.equal(WARRANTY_EXPIRED_ATTENTION_DAYS, 30);
@@ -201,23 +201,7 @@ test('hasUpcomingDeadline und der Chip sprechen aus derselben Regel', () => {
   for (const c of cases) assert.equal(hasUpcomingDeadline(c, TODAY), deadlineChipSpec(c, TODAY) !== null);
 });
 
-test('die Inventarzeile zeigt die Frist als sichtbaren Chip statt eines stummen 12px-Icons', async () => {
-  const { readFileSync } = await import('node:fs');
-  const page = readFileSync(new URL('../public/pages/inventory.js', import.meta.url), 'utf8');
-  const row = page.slice(page.indexOf('function renderItemRow'), page.indexOf('function updateSearchScope'));
-  assert.doesNotMatch(row, /shield-alert/, 'das stumme Icon mit sr-only-Satz ohne Frist und Datum ist weg');
-  assert.match(row, /deadlineChipHtml\(item\)/);
-  const chip = page.slice(page.indexOf('function deadlineChipHtml'), page.indexOf('function renderItemRow'));
-  assert.match(chip, /deadlineChipSpec\(item\)/);
-  assert.match(chip, /class="doc-badge doc-badge--\$\{spec\.tone\}"/, 'derselbe Chip wie in Dokumente');
-  // Der Chip muss auf der Inventarseite auch GESTALTET sein: der Router laedt je
-  // Seite genau ein Modul-Stylesheet, documents.css ist dort nicht geladen.
-  const index = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  const { eachRule } = await import('./css-rules.js');
-  const global = [...index.matchAll(/<link rel="stylesheet" href="\/styles\/([\w-]+\.css)"/g)].map((m) => m[1]);
-  const defined = (selector) => global.some((file) => [...eachRule(readFileSync(new URL(`../public/styles/${file}`, import.meta.url), 'utf8'))]
-    .some((rule) => rule.at.length === 0 && rule.selector.split(',').map((x) => x.trim()).includes(selector)));
-  for (const selector of ['.doc-badge', '.doc-badge--expiring', '.doc-badge--unavailable']) {
-    assert.ok(defined(selector), `${selector} muss in einem global geladenen Stylesheet stehen`);
-  }
-});
+// Dass die Inventarzeile die Frist aus deadlineChipSpec() als sichtbaren Chip
+// zeigt, misst test-inventory-page.js an der gezeichneten Zeile; dass der Chip
+// auf der Inventarseite gestaltet ist (global geladenes Blatt), haelt der
+// Stil-Master des Golden Master (test/page-golden/inventory.js).

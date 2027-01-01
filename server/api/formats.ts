@@ -24,6 +24,9 @@ type Checked<T> = { value: T | null, error: string | null };
 // Globale Längengrenzen
 const MAX_TITLE    = 200;
 const MAX_TEXT     = 5000;
+// The preparation of a recipe (#1751): a whole method, and mirrored sources
+// run past MAX_TEXT - a duplicate of one has to fit too.
+const MAX_PREPARATION = 20000;
 const MAX_SHORT    = 100;
 const MAX_RRULE    = 300;
 const MAX_URL      = 2000;
@@ -54,9 +57,15 @@ const MONTH_RE    = /^\d{4}-\d{2}$/;
 // tragen, die anderen Frequenzen nicht. Der gemeinsame Schwanz (Endebedingung)
 // steht hinter beiden.
 const RRULE_TAIL  = '(;(UNTIL=\\d{8}(T\\d{6}Z)?|COUNT=\\d{1,4}))?';
-const RRULE_HEAD  = '(;INTERVAL=\\d{1,2})?(;BYDAY=[A-Z,]{2,}(,[A-Z]{2})*)?';
+const RRULE_EVERY = '(;INTERVAL=\\d{1,2})?';
+const RRULE_HEAD  = `${RRULE_EVERY}(;BYDAY=[A-Z,]{2,}(,[A-Z]{2})*)?`;
+// Ein Wochentag mit Ordnungszahl ("3SU", "-1FR", #2876) steht nur unter MONTHLY,
+// allein. Daneben darf `BYMONTHDAY=-1` stehen: beide grenzen einander ein, so
+// kommt die Regel aus Fremdkalendern und so rechnet sie `parseRRule` (#3921).
+const RRULE_NTH   = ';BYDAY=(-1|[1-4])(MO|TU|WE|TH|FR|SA|SU)';
 const RRULE_RE    = new RegExp(
   `^(FREQ=MONTHLY${RRULE_HEAD}(;BYMONTHDAY=-1)?${RRULE_TAIL}`
+  + `|FREQ=MONTHLY${RRULE_EVERY}${RRULE_NTH}(;BYMONTHDAY=-1)?${RRULE_TAIL}`
   + `|FREQ=(DAILY|WEEKLY|YEARLY)${RRULE_HEAD}${RRULE_TAIL})?$`
 );
 
@@ -385,6 +394,6 @@ function textShape(val: unknown, field: string, { nullable = false }: { nullable
 
 export {
   str, secret, oneOf, date, datetime, month, num, color, url, rrule, id, textShape, collectErrors,
-  MAX_TITLE, MAX_TEXT, MAX_SHORT, MAX_URL,
+  MAX_TITLE, MAX_TEXT, MAX_SHORT, MAX_URL, MAX_PREPARATION,
   DATE_RE, MONTH_RE, RRULE_RE,
 };

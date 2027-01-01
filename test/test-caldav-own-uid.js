@@ -41,6 +41,7 @@ process.env.DB_PATH = ':memory:';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { startFakeDavServer } from './caldav-fake-server.js';
+import { withTableGone } from './helpers/forced-db-error.js';
 
 const dbmod = await import('../server/db.js');
 const db = dbmod.get();
@@ -71,7 +72,7 @@ function reset() {
     'caldav_calendar_selection', 'caldav_todo_pending_deletions', 'tasks',
     'shopping_items', 'shopping_lists', 'caldav_reminder_selection', 'caldav_accounts',
   ]) db.prepare(`DELETE FROM ${table}`).run();
-  appleCalendar.clearCredentials();
+  appleCalendar.clearCredentials(db);
   dav.reset();
   accountId = Number(db.prepare(`
     INSERT INTO caldav_accounts (name, caldav_url, username, password) VALUES ('Fake', ?, 'u', 'p')
@@ -190,7 +191,7 @@ const WAYS = {
     setup() {
       const url = dav.addCollection('icloud', { name: 'iCloud', components: ['VEVENT'] });
       dav.putObject(url, 'neighbour.ics', ics('VEVENT', 'neighbour@test', 'Nachbar'));
-      appleCalendar.saveCredentials(dav.url, 'u', 'p');
+      appleCalendar.saveCredentials(db, dav.url, 'u', 'p');
       this.url = url;
       return url;
     },
@@ -818,7 +819,9 @@ for (const [label, way] of Object.entries(WAYS)) {
     const url = way.setup();
     const id  = way.create(url, 'Alt');
     if (way.table !== 'shopping_items') {
-      db.prepare(`UPDATE ${way.table} SET visibility = 'private', assigned_to = 1, description = 'lokal' WHERE id = ?`).run(id);
+      // Zu iCloud geht nur, was alle sehen (test:icloud-visibility).
+      db.prepare(`UPDATE ${way.table} SET visibility = ?, assigned_to = 1, description = 'lokal' WHERE id = ?`)
+        .run(way.source === 'apple' ? 'all' : 'private', id);
     } else {
       db.prepare("UPDATE shopping_items SET notes = 'lokal', quantity = '3' WHERE id = ?").run(id);
     }
@@ -933,7 +936,7 @@ test('adoptOwnUpload (Aufgabe): nur lokal, nur dieses Konto, nur diese Liste, nu
   const good = [uid, accountId, `${list}${uid}.ics`, { listUrl: list }];
   const before = snapshot('tasks', id);
   const refused = (why, ...args) => {
-    assert.equal(todoOutbound.adoptOwnUpload('tasks', ...args), false, why);
+    assert.equal(todoOutbound.adoptOwnUpload(db, 'tasks', ...args), false, why);
     assert.deepEqual(snapshot('tasks', id), before, `${why} - und die Zeile wurde trotzdem angefasst`);
   };
 
@@ -956,7 +959,7 @@ test('adoptOwnUpload (Aufgabe): nur lokal, nur dieses Konto, nur diese Liste, nu
                      external_object_url = ? WHERE id = ?
   `).run(otherAccount, `${otherList}theirs.ics`, id);
   const mirrored = snapshot('tasks', id);
-  assert.equal(todoOutbound.adoptOwnUpload('tasks', ...good), false, 'eine gespiegelte Zeile wurde übernommen');
+  assert.equal(todoOutbound.adoptOwnUpload(db, 'tasks', ...good), false, 'eine gespiegelte Zeile wurde übernommen');
   assert.deepEqual(snapshot('tasks', id), mirrored);
 
   // Die Gegenprobe: dieselbe Zeile, wieder lokal, dieselben Angaben.
@@ -964,7 +967,7 @@ test('adoptOwnUpload (Aufgabe): nur lokal, nur dieses Konto, nur diese Liste, nu
     UPDATE tasks SET external_source = 'local', external_uid = NULL, external_account_id = NULL,
                      external_object_url = NULL WHERE id = ?
   `).run(id);
-  assert.equal(todoOutbound.adoptOwnUpload('tasks', ...good), true, 'die wartende Zeile wurde nicht übernommen');
+  assert.equal(todoOutbound.adoptOwnUpload(db, 'tasks', ...good), true, 'die wartende Zeile wurde nicht übernommen');
   const now = snapshot('tasks', id);
   assert.equal(now.external_source, 'caldav');
   assert.equal(now.external_account_id, accountId);
@@ -984,7 +987,7 @@ test('adoptOwnUpload (Einkauf): nur lokal, nur die zugeordnete Liste, nur die ei
   const good = [uid, accountId, `${list}${uid}.ics`, { listUrl: list, targetListId: way.listId }];
   const before = snapshot('shopping_items', id);
   const refused = (why, ...args) => {
-    assert.equal(todoOutbound.adoptOwnUpload('shopping', ...args), false, why);
+    assert.equal(todoOutbound.adoptOwnUpload(db, 'shopping', ...args), false, why);
     assert.deepEqual(snapshot('shopping_items', id), before, `${why} - und die Zeile wurde trotzdem angefasst`);
   };
 
@@ -994,11 +997,11 @@ test('adoptOwnUpload (Einkauf): nur lokal, nur die zugeordnete Liste, nur die ei
 
   db.prepare("UPDATE shopping_items SET external_source = 'caldav', external_uid = 'theirs@test' WHERE id = ?").run(id);
   const mirrored = snapshot('shopping_items', id);
-  assert.equal(todoOutbound.adoptOwnUpload('shopping', ...good), false, 'ein gespiegelter Artikel wurde übernommen');
+  assert.equal(todoOutbound.adoptOwnUpload(db, 'shopping', ...good), false, 'ein gespiegelter Artikel wurde übernommen');
   assert.deepEqual(snapshot('shopping_items', id), mirrored);
 
   db.prepare("UPDATE shopping_items SET external_source = 'local', external_uid = NULL WHERE id = ?").run(id);
-  assert.equal(todoOutbound.adoptOwnUpload('shopping', ...good), true, 'der wartende Artikel wurde nicht übernommen');
+  assert.equal(todoOutbound.adoptOwnUpload(db, 'shopping', ...good), true, 'der wartende Artikel wurde nicht übernommen');
   assert.equal(snapshot('shopping_items', id).external_object_url, good[2]);
 });
 
@@ -1016,7 +1019,7 @@ test('adoptOwnEventUpload: nur lokal, nur wenn der Aufrufer das Warten bestätig
   };
   const before = snapshot('calendar_events', id);
   const refused = (why, change) => {
-    assert.equal(outbound.adoptOwnEventUpload({ ...good, ...change }), false, why);
+    assert.equal(outbound.adoptOwnEventUpload(db, { ...good, ...change }), false, why);
     assert.deepEqual(snapshot('calendar_events', id), before, `${why} - und der Termin wurde trotzdem angefasst`);
   };
 
@@ -1034,12 +1037,12 @@ test('adoptOwnEventUpload: nur lokal, nur wenn der Aufrufer das Warten bestätig
   // bekommt die Zeile nicht.
   db.prepare("UPDATE calendar_events SET external_source = 'caldav', external_calendar_id = 'theirs@test' WHERE id = ?").run(id);
   const mirrored = snapshot('calendar_events', id);
-  assert.equal(outbound.adoptOwnEventUpload(good), false, 'ein gespiegelter Termin wurde übernommen');
+  assert.equal(outbound.adoptOwnEventUpload(db, good), false, 'ein gespiegelter Termin wurde übernommen');
   assert.deepEqual(snapshot('calendar_events', id), mirrored);
 
   db.prepare("UPDATE calendar_events SET external_source = 'local', external_calendar_id = NULL WHERE id = ?").run(id);
   asked.length = 0;
-  assert.equal(outbound.adoptOwnEventUpload(good), true, 'der wartende Termin wurde nicht übernommen');
+  assert.equal(outbound.adoptOwnEventUpload(db, good), true, 'der wartende Termin wurde nicht übernommen');
   assert.deepEqual(asked, [id], 'gefragt wurde nicht nach der Zeile aus der UID');
   const now = snapshot('calendar_events', id);
   assert.equal(now.external_source, 'caldav');
@@ -1100,13 +1103,13 @@ test('Umzug: ohne Kalenderliste wartet er - auch wenn der Aufrufer keine mitgibt
   const moveTo = () => db.prepare('SELECT outbound_move_to FROM calendar_events WHERE id = ?').get(id).outbound_move_to;
 
   // Die Vorgabe des Parameters: früher eine leere Map, also "das Ziel gibt es nicht".
-  await caldavOutbound.processPendingUpdates(client, 'caldav', index);
+  await caldavOutbound.processPendingUpdates(db, client, 'caldav', index);
   assert.equal(moveTo(), dest, 'ohne Kalenderliste wurde der Umzug verworfen');
 
   // Der Sofortversuch, dem beim Auswählen der Arbeit noch kein Umzug vorlag
   // (needsCalendars = false) - er ist während eines await dazugekommen.
-  const pending = outbound.pendingUpdates('caldav').map((e) => ({ ...e, __calendarUrl: url }));
-  await caldavOutbound.flushAccount(client, 'caldav', { deletions: [], updates: pending, needsCalendars: false });
+  const pending = outbound.pendingUpdates(db, 'caldav').map((e) => ({ ...e, __calendarUrl: url }));
+  await caldavOutbound.flushAccount(db, client, 'caldav', { deletions: [], updates: pending, needsCalendars: false });
   assert.equal(moveTo(), dest, 'ein dazwischen vorgemerkter Umzug wurde verworfen');
   assert.equal(dav.seen('PUT').length, 0);
 });
@@ -1572,7 +1575,7 @@ test('Aufgabe: Ziel wechselt, bevor sie im selben Lauf an der Reihe ist - sie ge
   const happened = duringPut(() => setTaskTarget(id, second, theirs));
   // Nur das erste Konto läuft: was es mit der zweiten Aufgabe tut, ist die Frage.
   const client = await createCalDAVClient({ caldav_url: dav.url, username: 'u', password: 'p' });
-  await todoOutbound.processPendingCreations(client, accountId, 'tasks', new Map([[url, { url }]]));
+  await todoOutbound.processPendingCreations(db, client, accountId, 'tasks', new Map([[url, { url }]]));
   assert.ok(happened(), 'es lief kein PUT - der Fall ist nicht nachgestellt');
   dav.allowAll();
 
@@ -1706,16 +1709,16 @@ for (const via of ['Buchung', 'Übernahme']) {
     const objectUrl = `${url}${uid}.ics`;
 
     // Wie nach dem Zielwechsel während des Uploads über das erste Konto.
-    assert.equal(outbound.queueDeletion({
+    assert.equal(outbound.queueDeletion(db, {
       source: 'caldav', calendarExternalId: url, eventExternalId: uid, objectUrl, accountId,
     }), true);
     setEventTarget(id, second, noSlash);
     const what = { source: 'caldav', uid, objectUrl, calRefId: way.refId, calendarUrl: noSlash, accountId: second };
     if (via === 'Buchung') {
       const sent = db.prepare('SELECT * FROM calendar_events WHERE id = ?').get(id);
-      assert.equal(outbound.bookEventUpload(sent, { ...what, adopted: true }), 'mirrored');
+      assert.equal(outbound.bookEventUpload(db, sent, { ...what, adopted: true }), 'mirrored');
     } else {
-      assert.equal(outbound.adoptOwnEventUpload({ ...what, isWaitingHere: () => true }), true);
+      assert.equal(outbound.adoptOwnEventUpload(db, { ...what, isWaitingHere: () => true }), true);
     }
     assert.equal(db.prepare('SELECT caldav_account_id FROM calendar_events WHERE id = ?').get(id).caldav_account_id, second);
     assert.deepEqual(eventTombstones(), [], 'der Auftrag des ersten Kontos wartet weiter auf das übernommene Objekt');
@@ -1733,7 +1736,7 @@ test('Aufgabe: das unerreichbare Ziel wird nur abgeräumt, solange es noch das g
   // sie fragt, steht an der Zeile schon die andere.
   const lists = new Map();
   lists.get = () => { setTaskTarget(id, accountId, other); return undefined; };
-  await todoOutbound.processPendingCreations({}, accountId, 'tasks', lists);
+  await todoOutbound.processPendingCreations(db, {}, accountId, 'tasks', lists);
 
   const now = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
   assert.equal(now.target_caldav_list_url, other, 'das inzwischen gewählte Ziel wurde abgeräumt');
@@ -1782,7 +1785,7 @@ const moduleOf = (way) => (way.kind === 'item' ? 'shopping' : 'tasks');
 function deleteLikeTheRoute(way, id) {
   const victim = db.prepare(`SELECT * FROM ${way.table} WHERE id = ?`).get(id);
   const queued = way.kind === 'event'
-    ? outbound.queueEventDeletion(victim)
+    ? outbound.queueEventDeletion(db, victim)
     : todoOutbound.queueTodoDeletion(moduleOf(way), victim);
   db.prepare(`DELETE FROM ${way.table} WHERE id = ?`).run(id);
   return queued;
@@ -2540,7 +2543,7 @@ test('adoptOwnEventUpload: die Übernahme bucht - die Notiz des Uploads fällt m
     VALUES ('caldav', ?, 'event', ?, ?, ?, ?)
   `).run(accountId, id, url, uid, `${url}${uid}.ics`);
 
-  assert.equal(outbound.adoptOwnEventUpload({
+  assert.equal(outbound.adoptOwnEventUpload(db, {
     source: 'caldav', uid, objectUrl: `${url}${uid}.ics`, calendarUrl: url, calRefId: way.refId,
     accountId, isWaitingHere: () => true,
   }), true, 'der Fall ist nicht nachgestellt: nicht übernommen');
@@ -2702,7 +2705,7 @@ test('iCloud: beim Trennen der Verbindung fallen ihre Upload-Notizen', async () 
   const id  = way.create(url, 'Wartet');
   await uploadWithLostAnswer(way, url, id);
   assert.equal(uploadAttempts().length, 1, 'der Fall ist nicht nachgestellt: keine Notiz');
-  appleCalendar.clearCredentials();
+  appleCalendar.clearCredentials(db);
   assert.deepEqual(uploadAttempts(), []);
 });
 
@@ -2717,12 +2720,12 @@ test('Übernahme ohne Notiztabelle: gebucht wird trotzdem, ohne Fehler', async (
   const uid = ownUid('event', id, db);
   db.exec('ALTER TABLE caldav_upload_attempts RENAME TO caldav_upload_attempts_away');
   try {
-    assert.equal(outbound.adoptOwnEventUpload({
+    assert.equal(outbound.adoptOwnEventUpload(db, {
       source: 'caldav', uid, objectUrl: `${url}${uid}.ics`, calendarUrl: url, calRefId: way.refId,
       accountId, isWaitingHere: () => true,
     }), true);
-    assert.equal(await outbound.releaseLeftoverUploads(null, { source: 'caldav', accountId }), 0);
-    assert.equal(await todoOutbound.releaseLeftoverTodoUploads(null, accountId), 0);
+    assert.equal(await outbound.releaseLeftoverUploads(db, null, { source: 'caldav', accountId }), 0);
+    assert.equal(await todoOutbound.releaseLeftoverTodoUploads(db, null, accountId), 0);
   } finally {
     db.exec('ALTER TABLE caldav_upload_attempts_away RENAME TO caldav_upload_attempts');
   }
@@ -2798,7 +2801,7 @@ test('Konto auf einen anderen Server oder Benutzer umgestellt: seine Upload-Noti
   await uploadWithLostAnswer(way, url, id);
   assert.equal(uploadAttempts().length, 1, 'der Fall ist nicht nachgestellt: keine Notiz');
 
-  await caldavSync.updateAccount(accountId, { username: 'somebody-else', password: 'p' });
+  await caldavSync.updateAccount(dbmod.get(), accountId, { username: 'somebody-else', password: 'p' });
   assert.deepEqual(uploadAttempts(), [], 'die Notiz meint ein Objekt des alten Kontos und steht noch');
 });
 
@@ -2940,7 +2943,7 @@ test('adoptOwnUpload: die Übernahme bucht - die Notiz des Uploads fällt mit ih
     VALUES ('caldav', ?, 'task', ?, ?, ?, ?)
   `).run(accountId, id, url, uid, `${url}${uid}.ics`);
 
-  assert.equal(todoOutbound.adoptOwnUpload('tasks', uid, accountId, `${url}${uid}.ics`, { listUrl: url }), true,
+  assert.equal(todoOutbound.adoptOwnUpload(db, 'tasks', uid, accountId, `${url}${uid}.ics`, { listUrl: url }), true,
     'der Fall ist nicht nachgestellt: nicht übernommen');
   assert.deepEqual(uploadAttempts(), [], 'die Notiz hat die Übernahme überlebt');
 });
@@ -3020,7 +3023,7 @@ test('iCloud: Trennen lässt die Upload-Notizen stehen, solange die Verbindung �
   process.env.APPLE_USERNAME = 'u';
   process.env.APPLE_APP_SPECIFIC_PASSWORD = 'p';
   try {
-    appleCalendar.clearCredentials();
+    appleCalendar.clearCredentials(db);
     assert.equal(uploadAttempts().length, 1, 'die Notiz ist gefallen, obwohl die Verbindung weiterläuft');
   } finally {
     env.forEach((name, i) => { if (saved[i] === undefined) delete process.env[name]; else process.env[name] = saved[i]; });
@@ -3239,4 +3242,277 @@ test('Einkaufsartikel: woanders gespiegelt und dort von einer anderen App gelös
   assert.deepEqual([now.external_source, now.external_object_url, now.list_id],
     ['caldav', `${url}${uid}.ics`, way.listId], 'der Artikel steht nicht, wo der Server ihn führt');
   noBookkeepingLeft();
+});
+
+// ── Unlesbare Buchführung scheitert laut (#3181) ────────────────────────────────
+//
+// Vorher fing ein catch jeden Lesefehler und meldete "nichts notiert" bzw.
+// "nichts vorgemerkt". Der Abruf legte dann einen gelöschten Eintrag wieder an.
+
+const fake = /** @type {any} */ (dav);
+
+/** Hat der Lauf sich als gelungen vermerkt? @param {any} way */
+function markedAsSynced(way) {
+  if (way.source === 'apple') return appleCalendar.getStatus(db).lastSync !== null;
+  return db.prepare('SELECT COUNT(*) AS n FROM caldav_accounts WHERE name = ? AND last_sync IS NOT NULL').get('Fake').n > 0;
+}
+function forgetLastSync() {
+  db.prepare('UPDATE caldav_accounts SET last_sync = NULL').run();
+  db.prepare("DELETE FROM sync_config WHERE key = 'apple_last_sync'").run();
+}
+/** Der iCloud-Lauf wirft an den Aufrufer, die CalDAV-Läufe fangen je Konto. @param {any} way */
+async function syncAsScheduler(way) {
+  if (way.source !== 'apple') return way.sync();
+  await assert.rejects(way.sync(), /no such table/);
+  assert.match(String(appleCalendar.getStatus(db).lastError), /no such table/);
+}
+
+for (const [label, way] of Object.entries(WAYS)) {
+  const { rows, names } = helpers(way);
+
+  test(`${label}: Upload-Notizen nicht lesbar - der gelöschte Eintrag wird nicht importiert (#3181)`, async () => {
+    reset();
+    const url = way.setup();
+    const id  = way.create(url, 'Wird gelöscht');
+    await uploadWithLostAnswer(way, url, id);
+    deleteLikeTheRoute(way, id);
+    forgetLastSync();
+
+    await withTableGone(db, 'caldav_upload_attempts', () => syncAsScheduler(way));
+    assert.equal(rows().length, 0, 'der gelöschte Eintrag ist zurück');
+    assert.equal(markedAsSynced(way), false, 'das Konto gilt als synchronisiert');
+
+    await way.sync();
+    assert.equal(rows().length, 0);
+    assert.deepEqual(names(url), [], 'der nächste Lauf hat den Rest nicht entfernt');
+  });
+
+  // Der Wurf darf nicht im catch je Eintrag enden: der übersprungene Eintrag
+  // zählte als nicht gesehen, und der Prune löschte seine Zeile.
+  test(`${label}: Upload-Notizen nicht lesbar - der Prune löscht den gespiegelten Eintrag nicht (#3181)`, async () => {
+    reset();
+    const url = way.setup();
+    const id  = way.create(url, 'Bleibt');
+    await way.upload();
+    await way.sync();
+    assert.equal(rows()[0]?.external_source, way.source, 'der Fall ist nicht nachgestellt: nicht gespiegelt');
+
+    await withTableGone(db, 'caldav_upload_attempts', () => syncAsScheduler(way));
+    assert.deepEqual(rows().map((/** @type {any} */ r) => r.id), [id], 'die Zeile ist fort oder verdoppelt');
+  });
+}
+
+test('leftoverHoldsCarriedItem wirft, wenn die Upload-Notizen nicht lesbar sind (#3181)', async () => {
+  reset();
+  await withTableGone(db, 'caldav_upload_attempts', async () => {
+    assert.throws(() => todoOutbound.leftoverHoldsCarriedItem(db, 'x@test', fake.url),
+      /no such table: caldav_upload_attempts/);
+  });
+});
+
+for (const label of /** @type {const} */ (['Termin', 'iCloud-Termin'])) {
+  const way = WAYS[label];
+  const { rows, names } = helpers(way);
+
+  // Die Tabelle wird erst während des Abrufs unlesbar: davor liest der Lauf
+  // sie an anderen Stellen, und geprüft wird der Leser des Abrufs.
+  test(`${label}: Löschaufträge nicht lesbar - der gelöschte Termin wird nicht wieder angelegt (#3181)`, async () => {
+    reset();
+    const url = way.setup();
+    const id  = way.create(url, 'Wird gelöscht');
+    await way.upload();
+    await way.sync();
+    assert.equal(deleteLikeTheRoute(way, id), true, 'der Fall ist nicht nachgestellt: nichts vorgemerkt');
+    forgetLastSync();
+
+    // Ein zweites CalDAV-Konto kommt danach an die Reihe und liest wieder.
+    if (way.source === 'caldav') {
+      const other = addCalendar('work');
+      db.prepare('UPDATE caldav_calendar_selection SET account_id = ? WHERE calendar_url = ?')
+        .run(secondAccount(), other);
+    }
+
+    let gone = false;
+    let restored = false;
+    const restore = () => {
+      if (!gone || restored) return;
+      db.exec('ALTER TABLE calendar_pending_deletions_gone RENAME TO calendar_pending_deletions');
+      restored = true;
+    };
+    fake.refuse({ method: 'REPORT', status: 500, when: () => {
+      if (!gone) {
+        db.exec('ALTER TABLE calendar_pending_deletions RENAME TO calendar_pending_deletions_gone');
+        gone = true;
+      }
+      return false;
+    } });
+    // Die erste Anfrage NACH dem Abbruch stellt die Tabelle wieder her.
+    fake.refuse({ method: 'PROPFIND', status: 500, when: () => { restore(); return false; } });
+    try {
+      await syncAsScheduler(way);
+    } finally {
+      restore();
+      fake.allowAll();
+    }
+    assert.ok(gone, 'der Abruf lief nicht');
+    assert.equal(rows().length, 0, 'der gelöschte Termin ist zurück');
+    assert.equal(eventTombstones().length, 1, 'der Löschauftrag wartet nicht mehr');
+    assert.equal(markedAsSynced(way), false, 'das Konto gilt als synchronisiert');
+    if (way.source === 'caldav') {
+      assert.notEqual(db.prepare("SELECT last_sync FROM caldav_accounts WHERE name <> 'Fake'").get().last_sync, null,
+        'das zweite Konto wurde nicht mehr synchronisiert');
+    }
+
+    await way.sync();
+    assert.equal(rows().length, 0);
+    assert.deepEqual(names(url), [], 'die Löschung ging nicht hinaus');
+  });
+}
+
+// Bewusst NICHT geworfen: die Frage "welche Konten haben etwas zu senden" nimmt
+// nur dem Sofortversuch Arbeit, der volle Lauf fragt nicht danach.
+test('Sofortversuch: unlesbare Zuordnung verschiebt Einkaufs-Uploads nur auf den nächsten Lauf (#3181)', async () => {
+  reset();
+  const way = WAYS.Einkaufsartikel;
+  const { row, names } = helpers(way);
+  const url = way.setup();
+  const id  = way.create(url, 'Wartet');
+
+  await withTableGone(db, 'caldav_reminder_selection', () => way.push());
+  assert.equal(row(id).external_source, 'local');
+  assert.deepEqual(names(url), []);
+
+  await way.sync();
+  assert.equal(row(id).external_source, 'caldav');
+  assert.deepEqual(names(url), [`${ownUid('item', id, db)}.ics`]);
+});
+
+// Ein fremder Termin VOR dem eigenen Objekt war schon geschrieben, als die Frage
+// nach den Notizen warf: nie als gesehen markiert, blieb er nach seiner
+// Löschung auf dem Server für immer stehen.
+for (const [label, way] of Object.entries(WAYS)) {
+  const { names } = helpers(way);
+  test(`${label}: Upload-Notizen nicht lesbar - der Lauf importiert nichts, eine spätere Löschung am Server lässt keine Zeile zurück (#3181)`, async () => {
+    reset();
+    const url = way.setup();
+    const id  = way.create(url, 'Wird gelöscht');
+    await uploadWithLostAnswer(way, url, id);
+    deleteLikeTheRoute(way, id);
+    // Ein neuer fremder Eintrag, den der Abruf VOR dem eigenen Objekt liefert
+    // (die Attrappe liefert in der Reihenfolge des Anlegens).
+    const [ownName] = names(url);
+    const ownData = fake.getObject(url, ownName).data;
+    fake.removeObject(url, ownName);
+    fake.putObject(url, 'gone.ics', ics(way.component, 'gone@test', 'Nachbar'));
+    fake.putObject(url, ownName, ownData);
+    const uids = () => db.prepare(`SELECT ${way.uidColumn} AS uid FROM ${way.table}`).all()
+      .map((/** @type {any} */ r) => r.uid);
+    const before = uids();
+
+    await withTableGone(db, 'caldav_upload_attempts', () => syncAsScheduler(way));
+    const during = uids();
+    fake.removeObject(url, 'gone.ics');
+    await way.sync();
+
+    assert.equal(uids().includes('gone@test'), false, 'eine am Server gelöschte Zeile bleibt stehen');
+    assert.deepEqual(during, before, 'der abgebrochene Lauf hat importiert');
+  });
+}
+
+/** Die `nth`-te Abfrage der Notizen zu DIESER UID scheitert, als wäre die Tabelle nicht lesbar. */
+function failUploadNoteRead(/** @type {any} */ t, /** @type {string} */ failUid, /** @type {number} */ nth) {
+  const original = /** @type {any} */ (db.prepare);
+  const seen = { reads: 0 };
+  t.mock.method(db, 'prepare', function prepare(/** @type {string} */ sql) {
+    // @ts-ignore TS2683: `this` ist die Verbindung
+    const statement = original.call(this, sql);
+    if (!/FROM caldav_upload_attempts\s+WHERE source = \? AND kind = \? AND uid = \?/.test(sql)) return statement;
+    return {
+      all: (/** @type {any[]} */ ...args) => {
+        if (args[2] === failUid && ++seen.reads === nth) throw new Error('forced: upload notes not readable');
+        return statement.all(...args);
+      },
+    };
+  });
+  return seen;
+}
+
+// Die zweite Frage (`leftoverHoldsCarriedItem`) muss wie die erste vor dem catch
+// je Eintrag stehen: dort verschluckt, zählte die UID nicht als gesehen.
+test('Einkaufsartikel: scheitert nur die Frage nach dem mitgenommenen Rest, stoppt der Lauf vor dem Prune (#3181)', async (t) => {
+  reset();
+  const way = WAYS.Einkaufsartikel;
+  const { row, names } = helpers(way);
+  const url   = way.setup();
+  const other = fake.addCollection('shop2', { name: 'Drogerie', components: ['VTODO'] });
+  fake.putObject(other, 'neighbour2.ics', ics('VTODO', 'neighbour2@test', 'Nachbar'));
+  const otherList = db.prepare("INSERT INTO shopping_lists (name, created_by) VALUES ('Drogerie', 1) RETURNING id").get().id;
+  db.prepare(`
+    INSERT INTO caldav_reminder_selection (account_id, list_url, list_name, target_module, enabled, target_list_id)
+    VALUES (?, ?, 'Drogerie', 'shopping', 1, ?)
+  `).run(/** @type {any} */ (db.prepare('SELECT id FROM caldav_accounts').get()).id, other, otherList);
+  const id  = way.create(url, 'Wandert');
+  const uid = await uploadWithLostAnswer(way, url, id);
+  db.prepare('UPDATE shopping_items SET list_id = ? WHERE id = ?').run(otherList, id);
+  fake.refuse({ method: 'DELETE', status: 403 });
+  await way.push();
+  fake.allowAll();
+  assertMirroredWithLeftover(way, { id, uid, url, other });
+  // Ein Lauf sieht die Kopie in der zweiten Liste: erst eine gesehene Zeile
+  // löscht der Prune. Der Rest bleibt, der Server lehnt sein Entfernen ab.
+  fake.refuse({ method: 'DELETE', status: 403 });
+  await way.sync();
+  fake.allowAll();
+  assert.equal(row(id).seen_on_server, 1, 'der Fall ist nicht nachgestellt: die Zeile wurde nie gesehen');
+  await deletedByAnotherApp(other, `${uid}.ics`);
+  const before = row(id);
+  forgetLastSync();
+
+  const seen = failUploadNoteRead(t, uid, 2);
+  await way.sync();
+  t.mock.restoreAll();
+
+  assert.ok(seen.reads >= 2, 'die zweite Frage kam nicht');
+  assert.deepEqual(row(id), before, 'der Prune hat die Zeile angefasst');
+  assert.equal(markedAsSynced(way), false, 'das Konto gilt als synchronisiert');
+  assert.deepEqual(names(url), [`${uid}.ics`]);
+});
+
+// Scheitert das Neulesen nach der Atempause, darf der Lauf nicht mit dem Stand
+// von davor weiterschreiben: eine Löschung aus der Pause stünde nicht darin.
+test('Termin: Löschaufträge nach der Atempause nicht lesbar - der in der Pause gelöschte Termin kommt nicht zurück (#3181)', async (t) => {
+  reset();
+  const way = WAYS.Termin;
+  const url = way.setup();
+  // Mehr Objekte, als der Lauf ohne Atempause verarbeitet (YIELD_EVERY = 50).
+  for (let i = 0; i < 60; i++) fake.putObject(url, `bulk-${i}.ics`, ics('VEVENT', `bulk-${i}@test`, 'Masse'));
+  await way.sync();
+  const find = (/** @type {string} */ uid) => db.prepare('SELECT * FROM calendar_events WHERE external_calendar_id = ?').get(uid);
+  const victim = find('bulk-59@test');
+  assert.ok(victim, 'der Lauf hat den Termin nicht gespiegelt');
+  // Übernimmt der Lauf `bulk-0`, steht er in der Schleife: die erste Atempause
+  // danach ist seine.
+  fake.putObject(url, 'bulk-0.ics', ics('VEVENT', 'bulk-0@test', 'Geändert'));
+  forgetLastSync();
+
+  const original = /** @type {any} */ (globalThis.setImmediate);
+  let gone = false;
+  t.mock.method(globalThis, 'setImmediate', (/** @type {any[]} */ ...args) => {
+    if (!gone && find('bulk-0@test').title === 'Geändert') {
+      assert.equal(deleteLikeTheRoute(way, victim.id), true);
+      db.exec('ALTER TABLE calendar_pending_deletions RENAME TO calendar_pending_deletions_gone');
+      gone = true;
+    }
+    return original(...args);
+  });
+  try {
+    await way.sync();
+  } finally {
+    t.mock.restoreAll();
+    if (gone) db.exec('ALTER TABLE calendar_pending_deletions_gone RENAME TO calendar_pending_deletions');
+  }
+
+  assert.ok(gone, 'nichts fiel in die Atempause - der Fall misst nichts');
+  assert.equal(find('bulk-59@test'), undefined, 'der gelöschte Termin ist zurück');
+  assert.equal(markedAsSynced(way), false, 'das Konto gilt als synchronisiert');
 });

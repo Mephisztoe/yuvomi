@@ -42,7 +42,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import rateLimit from 'express-rate-limit';
 import { AUTH_PREFIX, createAuthApp } from './auth-app.js';
@@ -292,7 +292,7 @@ test('invitations: the join page passes and creates the account, a token that is
   // sign-in on the route asks for it in its own sentence.
   const noPassword = await call('POST', '/invites/accept', { json: { token, username: 'joiner', display_name: 'Joiner' } });
   assert.deepEqual(noPassword.body, { error: 'Token and password are required.', code: 400 });
-  // public/pages/join.js
+  // public/pages/join/index.ts
   const accepted = await call('POST', '/invites/accept', { json: { token, username: 'joiner', display_name: 'Joiner', password: 'longenough1' } });
   assert.equal(accepted.status, 201, JSON.stringify(accepted.body));
 });
@@ -378,7 +378,7 @@ test('devices: the iOS app adds, lists and signs out a device; pairing from the 
   const gone = await call('DELETE', `/devices/${added.body.data.id}`, { session });
   assert.equal(gone.status, 200);
 
-  // public/settings/signed-in-devices.js
+  // public/settings/signed-in-devices.ts
   const pair = await call('POST', '/devices/pair', { session, json: { server: origin } });
   assert.equal(pair.status, 201, JSON.stringify(pair.body));
   refused(await call('POST', '/devices/pair', { session, json: { server: 5 } }), 'body/server', 'type');
@@ -411,7 +411,7 @@ test('PATCH /me/password: the body of the password card passes (the old document
   const id = await account('vpass', 'member');
   const session = await signIn('vpass');
   const before = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(id).password_hash;
-  // public/settings/pages/personal-account.js
+  // public/settings/pages/personal-account.ts
   const changed = await call('PATCH', '/me/password', { session, json: { current_password: PASSWORD, new_password: 'another-pass-2' } });
   assert.equal(changed.status, 200, JSON.stringify(changed.body));
   assert.notEqual(db.prepare('SELECT password_hash FROM users WHERE id = ?').get(id).password_hash, before);
@@ -425,7 +425,7 @@ test('PATCH /me/password: the body of the password card passes (the old document
 
 test('PATCH /me/profile: the body of the profile form passes, garbage per field is a 400', async () => {
   const session = await signIn('vmem');
-  // public/settings/pages/personal-account.js, as it sends it
+  // public/settings/pages/personal-account.ts, as it sends it
   const full = await call('PATCH', '/me/profile', { session, json: {
     display_name: 'Mo', avatar_color: '#34c759', avatar_data: null, phone: null, email: 'mo@example.com',
     birth_date: '1990-04-12', birth_year_unknown: false,
@@ -560,7 +560,10 @@ test('POST /login: with RATE_LIMIT_MAX_ATTEMPTS=5 the sixth schema 400 is a 429'
 // --------------------------------------------------------------------------
 
 test('the family roles and the invitation presets of server/services/auth-fields.js are those of the database and the rights', () => {
-  const src = readFileSync(new URL('../server/db.js', import.meta.url), 'utf8');
+  // The CHECK stands in the migrations, one file each under server/migrations/.
+  const dir = new URL('../server/migrations/', import.meta.url);
+  const src = readdirSync(dir).filter((f) => /^\d{4}\.ts$/.test(f)).sort()
+    .map((f) => readFileSync(new URL(f, dir), 'utf8')).join('\n');
   const checks = [...src.matchAll(/CHECK\(family_role IN \(([^)]*)\)\)/g)].map((m) => m[1].split(',').map((v) => v.trim().replace(/^'|'$/g, '')));
   assert.ok(checks.length >= 1, 'the CHECK of users.family_role is found');
   for (const values of checks) assert.deepEqual(values, [...fields.FAMILY_ROLES]);

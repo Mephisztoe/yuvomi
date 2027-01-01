@@ -8,19 +8,24 @@
  *          - no corpus database at all is red;
  *          - the newest release must have one when its schema differs from the
  *            newest corpus database (the gap the drill reports);
- *          - the schema version of a tag is the highest `version: N,` in its
- *            server/db.js, the same number the restored database reports.
+ *          - the schema version of a tag is its highest migration, the same
+ *            number the restored database reports: the highest `./NNNN.ts` in
+ *            server/migrations/index.ts, and for older tags without that file
+ *            the highest `version: N,` in server/db.js.
  * Ausführen: npm run test:corpus-assets
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './tmp-dir.js';
-import { checkGap, compareTags, planCorpus, schemaFromDbSource } from '../scripts/corpus-assets.mjs';
+import {
+  checkGap, compareTags, planCorpus, schemaFromDbSource, schemaFromMigrationIndex, schemaOfTree,
+  fetchRetryingServerErrors, schemaFromGitHub,
+} from '../scripts/corpus-assets.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/corpus-assets.mjs', import.meta.url));
 
@@ -36,13 +41,32 @@ test('tags compare as versions, not as text', () => {
   assert.equal(compareTags('v2.88.0', 'v2.88.0'), 0);
 });
 
-test('the schema version of a tag is the highest migration in its server/db.js', () => {
-  const head = readFileSync(new URL('../server/db.js', import.meta.url), 'utf8');
-  const versions = [...head.matchAll(/^ {4}version: (\d+),$/gm)].map((m) => Number(m[1]));
-  assert.ok(versions.length > 100, 'the pattern still finds the migrations');
-  assert.equal(schemaFromDbSource(head), Math.max(...versions));
-  assert.equal(schemaFromDbSource('const MIGRATIONS = [\n  {\n    version: 7,\n  },\n  {\n    version: 12,\n  },\n];'), 12);
+// An old tag (server/db.js with the array) in the format every tag up to the
+// move wrote; a new tag (server/migrations/index.ts) like this tree.
+const OLD_DB_JS = 'const MIGRATIONS = [\n  {\n    version: 7,\n  },\n  {\n    version: 12,\n  },\n];';
+const NEW_INDEX = "import m0001 from './0001.ts';\nimport m0002 from './0002.ts';\n\nexport const MIGRATIONS = [\n  m0001,\n  m0002,\n];\n";
+
+test('the schema version of a tag in the old layout is the highest version in its server/db.js', () => {
+  assert.equal(schemaFromDbSource(OLD_DB_JS), 12);
   assert.throws(() => schemaFromDbSource('export const x = 1;'), /no migration/);
+});
+
+test('the schema version of a tag in the new layout is the highest migration file its index.ts imports', () => {
+  const head = readFileSync(new URL('../server/migrations/index.ts', import.meta.url), 'utf8');
+  const files = readdirSync(new URL('../server/migrations/', import.meta.url)).filter((f) => /^\d{4}\.ts$/.test(f));
+  assert.ok(files.length > 100, 'the migrations are one file each');
+  assert.equal(schemaFromMigrationIndex(head), Math.max(...files.map((f) => Number(f.slice(0, 4)))));
+  assert.equal(schemaFromMigrationIndex(NEW_INDEX), 2);
+  assert.throws(() => schemaFromMigrationIndex("import x from './helpers.ts';\n"), /no migration/);
+});
+
+test('a tree is read in the layout it has: index.ts first, server/db.js only without it', async () => {
+  /** @param {Record<string, string>} files */
+  const tree = (files) => async (/** @type {string} */ path) => files[path] ?? null;
+  assert.equal(await schemaOfTree(tree({ 'server/db.js': OLD_DB_JS })), 12);
+  // A new tree still has a server/db.js, without migrations: index.ts decides.
+  assert.equal(await schemaOfTree(tree({ 'server/migrations/index.ts': NEW_INDEX, 'server/db.js': 'export const x = 1;' })), 2);
+  await assert.rejects(schemaOfTree(tree({})), /neither server\/migrations\/index\.ts nor server\/db\.js/);
 });
 
 test('the plan lists every complete pair, newest first, and nothing else', () => {
@@ -125,4 +149,101 @@ test('the CLI still writes the list when it exits 1, so the drill can run the re
   assert.equal(run.status, 1);
   assert.match(run.stderr, /::error::half a corpus pair .*v2\.88\.0: yuvomi-2\.88\.0-corpus\.db\.sha256 missing/);
   assert.equal(readFileSync(out, 'utf8'), 'v2.87.0 yuvomi-2.87.0-corpus.db\nv2.87.0 yuvomi-2.87.0-corpus.db.sha256\n');
+});
+
+/**
+ * Replaces globalThis.fetch for the duration of fn, then puts the real one back.
+ * @param {(...args: any[]) => Promise<any>} stub
+ * @param {() => Promise<void>} fn
+ */
+async function withFetch(stub, fn) {
+  const real = globalThis.fetch;
+  globalThis.fetch = stub;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+// --- fetchRetryingServerErrors: GitHub's raw file server, not this script's
+// logic, can answer with a 503 or a 429 (#3877) ---
+
+test('#3877: a 503 then a 200 - tried again, the later answer wins', async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return calls < 3 ? { ok: false, status: 503 } : { ok: true, status: 200 };
+    },
+    async () => {
+      const res = await fetchRetryingServerErrors('https://example.invalid/x', { pauseMs: 1 });
+      assert.equal(res.status, 200);
+      assert.equal(calls, 3);
+    },
+  );
+});
+
+test('#3877: 429 is tried again like a 5xx', async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return calls < 2 ? { ok: false, status: 429 } : { ok: true, status: 200 };
+    },
+    async () => {
+      const res = await fetchRetryingServerErrors('https://example.invalid/x', { pauseMs: 1 });
+      assert.equal(res.status, 200);
+      assert.equal(calls, 2);
+    },
+  );
+});
+
+test('#3877: a 404 is an answer, not tried again', async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return { ok: false, status: 404 };
+    },
+    async () => {
+      const res = await fetchRetryingServerErrors('https://example.invalid/x', { pauseMs: 1 });
+      assert.equal(res.status, 404);
+      assert.equal(calls, 1, 'a 404 does not get a second try');
+    },
+  );
+});
+
+test('#3877: staying broken past the last attempt still fails - no infinite wait, no silent success', async () => {
+  let calls = 0;
+  await withFetch(
+    async () => {
+      calls += 1;
+      return { ok: false, status: 503 };
+    },
+    async () => {
+      const res = await fetchRetryingServerErrors('https://example.invalid/x', { attempts: 3, pauseMs: 1 });
+      assert.equal(res.status, 503);
+      assert.equal(calls, 3, 'exactly `attempts` tries, then gives up');
+    },
+  );
+});
+
+test('#3877: schemaFromGitHub survives a 503 on the way to a real answer, and still 404s a missing file', async () => {
+  let calls = 0;
+  await withFetch(
+    async (/** @type {string} */ url) => {
+      calls += 1;
+      if (url.endsWith('server/migrations/index.ts')) {
+        if (calls === 1) return { ok: false, status: 503, text: async () => '' };
+        return { ok: true, status: 200, text: async () => "import m0001 from './0001.ts';\nexport const MIGRATIONS = [m0001];\n" };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    },
+    async () => {
+      const schema = await schemaFromGitHub('example/repo')('v1.0.0');
+      assert.equal(schema, 1);
+      assert.equal(calls, 2, 'the retried 503, then the 200 that answered it');
+    },
+  );
 });

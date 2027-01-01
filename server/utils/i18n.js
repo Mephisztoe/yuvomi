@@ -6,7 +6,7 @@
  * das nicht: Geburtstags-Termine landen als Zeile in `calendar_events` und gehen
  * von dort in die REST-API, den ICS-Feed, den CalDAV-/Google-Outbound und den
  * FTS-Suchindex. Jeder dieser Kanäle sieht den gespeicherten Titel, keiner
- * durchläuft die clientseitige Übersetzung in `public/utils/birthday-event.js`.
+ * durchläuft die clientseitige Übersetzung in `public/utils/birthday-event.ts`.
  *
  * Deshalb hat der Haushalt eine eigene Datensprache (`language` in sync_config,
  * siehe resolveHouseholdLocale) - analog zu `currency`, `date_format` und
@@ -25,7 +25,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveKoreanParticles } from '../../public/utils/korean-particles.js';
+import { resolveKoreanParticles } from '../../public/shared/korean-particles.ts';
 
 const LOCALES_DIR = fileURLToPath(new URL('../../public/locales/', import.meta.url));
 
@@ -234,8 +234,7 @@ function resolveKey(obj, key) {
  * Schlüsselgleichheit über alle Locales erzwingt - sie ist die Absicherung für
  * den Fall, dass diese Zusage einmal gelockert wird.
  *
- * Ohne `count`-Pluralisierung: serverseitig erzeugte Texte sind Titel und
- * Beschreibungen einzelner Datensätze, keine Mengenangaben.
+ * Ohne `count`-Pluralisierung; ein Text, der zaehlt, nimmt `translateCount()`.
  *
  * @param {string} locale  ISO-639-1-Code
  * @param {string} key     Dot-Notation, z. B. 'birthdays.calendarEventTitle'
@@ -277,6 +276,20 @@ export function translate(locale, key, params = {}) {
   // fällt ein koreanischer Key auf en oder de zurück, ist der Text kein
   // Koreanisch. Jede andere Sprache zahlt genau diesen einen Vergleich.
   return strLocale === 'ko' ? resolveKoreanParticles(str, fill) : fill(str);
+}
+
+/**
+ * `translate()` for a text that counts: the plural form of `params.count` in the language, by the
+ * `_one`/`_two`/`_few`/`_many` keys t() in the browser takes; without one, the key itself.
+ * @param {string} locale
+ * @param {string} key
+ * @param {Record<string, unknown> & { count: number }} params
+ * @returns {string}
+ */
+export function translateCount(locale, key, params) {
+  const lang = isSupportedLocale(locale) ? locale : DEFAULT_LOCALE;
+  const form = `${key}_${new Intl.PluralRules(lang).select(params.count)}`;
+  return translate(lang, typeof resolveKey(loadLocale(lang), form) === 'string' ? form : key, params);
 }
 
 const VALID_DATE_FORMATS = ['mdy', 'dmy', 'ymd', 'mdy_dot', 'dmy_dot', 'dmy_slash', 'dmy_dash', 'ymd_dot', 'ymd_slash'];

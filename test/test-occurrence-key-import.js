@@ -56,7 +56,7 @@ beforeEach(() => {
     'calendar_event_exceptions', 'calendar_pending_deletions', 'calendar_events', 'external_calendars',
     'caldav_calendar_selection', 'caldav_accounts',
   ]) db.prepare(`DELETE FROM ${table}`).run();
-  appleCalendar.clearCredentials();
+  appleCalendar.clearCredentials(db);
   dav.reset();
 });
 
@@ -160,7 +160,7 @@ function setupCalDav() {
 
 function setupApple() {
   const url = dav.addCollection('icloud', { name: 'iCloud', components: ['VEVENT'] });
-  appleCalendar.saveCredentials(dav.url, 'u', 'p');
+  appleCalendar.saveCredentials(db, dav.url, 'u', 'p');
   return url;
 }
 
@@ -194,9 +194,8 @@ test('ICS-Abo, Berlin 01:30: ein geaendertes Einzelvorkommen ersetzt genau sein 
 });
 
 test('ICS-Abo, Start in der Umstellungsnacht: die Absage greift wie auf main', () => {
-  // Review zu #2300: `formatICSDate` liest einen DTSTART am Umstellungstag mit
-  // der alten Uhr, die Vorkommen stehen eine Stunde neben dem Originalstart der
-  // Absage. Dann bleibt es beim alten Tag.
+  // Review zu #2300: bis #4086 stand der Start eine Stunde neben seinem
+  // Zeitpunkt und damit jedes Vorkommen neben dem Originalstart der Absage.
   const ics = vcalendar(...vevent('dst@test', {
     start: 'TZID=America/New_York:20350311T033000', end: 'TZID=America/New_York:20350311T043000',
     rule: 'FREQ=DAILY;COUNT=3', exdates: ['TZID=America/New_York:20350312T033000'],
@@ -277,6 +276,71 @@ for (const [way, w] of Object.entries(STORED)) {
   });
 }
 
+// #4086: Start in den Stunden um eine Umstellung. Die gespeicherte Zeile traegt
+// noch die alte Lesart, eine Stunde daneben; der naechste Abruf rueckt sie zurecht.
+for (const [way, w] of Object.entries(STORED)) {
+  for (const [zone, digits, former, right] of [
+    ['Australia/Sydney', '20350331T190000', '2035-03-31T09:00:00Z', '2035-03-31T08:00:00Z'],
+    ['America/New_York', '20350311T040000', '2035-03-11T09:00:00Z', '2035-03-11T08:00:00Z'],
+    ['Europe/Berlin', '20350325T013000', '2035-03-24T23:30:00Z', '2035-03-25T00:30:00Z'],
+    ['Pacific/Auckland', '20350930T003000', '2035-09-29T11:30:00Z', '2035-09-29T12:30:00Z'],
+  ]) {
+    for (const rule of [null, 'FREQ=DAILY;COUNT=4']) {
+      test(`${way}, ${zone}: a ${rule ? 'series' : 'single event'} next to a clock change moves to its instant and keeps person and reminder (#4086)`, async () => {
+        setHousehold(zone);
+        const url = w.setup();
+        const day = `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+        const off = shiftDay(day, 2);
+        const start = `TZID=${zone}:${digits}`;
+        const ics = vcalendar(...vevent('near@test', {
+          start, end: start, rule, exdates: /** @type {any} */ (rule ? [`TZID=${zone}:${off.replaceAll('-', '')}${digits.slice(8)}`] : []),
+        }).filter((line) => rule || !line.startsWith('RRULE')));
+        /** @type {any} */ (dav).putObject(url, 'near.ics', ics);
+        await w.sync();
+        const { id } = db.prepare('SELECT id FROM calendar_events').get();
+        db.prepare('UPDATE calendar_events SET start_datetime = ?, end_datetime = ? WHERE id = ?').run(former, former, id);
+        // Neben dem alten Start lag kein Vorkommen am Originalstart der Absage: abgelegt wurde ihr UTC-Tag.
+        const [exact] = exceptionsOf(id);
+        if (rule) db.prepare('UPDATE calendar_event_exceptions SET exception_date = ? WHERE event_id = ?').run(exact.slice(0, 10), id);
+        db.prepare('INSERT INTO event_assignments (event_id, user_id) VALUES (?, 1)').run(id);
+        db.prepare("INSERT INTO reminders (entity_type, entity_id, remind_at, created_by) VALUES ('event', ?, ?, 1)").run(id, former);
+        const state = () => ({
+          // iCloud schreibt jede Zeile bei jedem Lauf, der Trigger stellt updated_at auf die Sekunde.
+          rows: db.prepare('SELECT * FROM calendar_events').all().map((/** @type {any} */ r) => ({ ...r, updated_at: null })),
+          people: db.prepare('SELECT event_id, user_id FROM event_assignments').all(),
+          reminders: db.prepare('SELECT entity_id, remind_at FROM reminders').all(),
+          exceptions: exceptionsOf(id),
+        });
+        await w.sync();
+        const now = state();
+        assert.deepEqual(now.rows.map((/** @type {any} */ r) => [r.id, r.start_datetime]), [[id, right]]);
+        assert.deepEqual(now.people, [{ event_id: id, user_id: 1 }]);
+        assert.deepEqual(now.reminders.map((/** @type {any} */ r) => [r.entity_id, Date.parse(r.remind_at)]), [[id, Date.parse(right)]]);
+        if (rule) assert.deepEqual(shownDays(zone, [shiftDay(day, -2), shiftDay(day, 6)]), [day, shiftDay(day, 1), shiftDay(day, 3)]);
+        await w.sync();
+        assert.deepEqual(state(), now, 'a second run changes nothing');
+      });
+    }
+  }
+}
+
+test('iCloud: a series edited here and leaving keeps the days left out, not one more (#4086)', async () => {
+  // The row still has the former start, 23:30 of the 29th; the day left out is its third occurrence.
+  setHousehold('Pacific/Auckland');
+  const { keepExceptions } = await import('../server/services/icloud-removal.js');
+  const [ev] = /** @type {any[]} */ (normalizeRecurrenceOverrides(parseICS(vcalendar(...vevent('gone@test', {
+    start: 'TZID=Pacific/Auckland:20350930T003000', end: 'TZID=Pacific/Auckland:20350930T013000',
+    rule: 'FREQ=DAILY;COUNT=5', exdates: /** @type {any} */ (['TZID=Pacific/Auckland:20351002T003000']),
+  })))));
+  const id = Number(db.prepare(`
+    INSERT INTO calendar_events (title, start_datetime, end_datetime, all_day, recurrence_rule, tzid, external_calendar_id, external_source, created_by)
+    VALUES ('Serie', '2035-09-29T11:30:00Z', '2035-09-29T12:30:00Z', 0, 'RRULE:FREQ=DAILY;COUNT=5', 'Pacific/Auckland', 'gone@test', 'apple', 1)
+  `).run().lastInsertRowid);
+  db.prepare('INSERT INTO calendar_event_exceptions (event_id, exception_date) VALUES (?, ?)').run(id, '2035-10-01');
+  keepExceptions(db, id, ev);
+  assert.deepEqual(shownDays('Pacific/Auckland', ['2035-09-28', '2035-10-06']), ['2035-09-29', '2035-09-30', '2035-10-02', '2035-10-03']);
+});
+
 // ── Einmaliger ICS-Import ──────────────────────────────────────────────────────
 
 test('ICS-Import ganztaegig: eine Datums-Absage bleibt ihr Tag', async () => {
@@ -286,7 +350,7 @@ test('ICS-Import ganztaegig: eine Datums-Absage bleibt ihr Tag', async () => {
     'DTSTART;VALUE=DATE:20350320', 'DTEND;VALUE=DATE:20350321', 'RRULE:FREQ=DAILY',
     'EXDATE;VALUE=DATE:20350326', 'END:VEVENT',
   );
-  await importToLocal(1, { ics });
+  await importToLocal(db, 1, { ics });
   const series = seriesRow();
   assert.deepEqual(exceptionsOf(series.id), ['2035-03-26']);
 });
@@ -311,7 +375,7 @@ const BERLIN_WEEKLY = {
 for (const [name, c] of Object.entries({ 'Berlin woechentlich 01:30': BERLIN_WEEKLY, ...CASES })) {
   test(`ICS-Import, ${name}: die Serie behaelt ihre Zone, die Absage trifft ihr Vorkommen`, async () => {
     setHousehold(c.zone);
-    await importToLocal(1, { ics: c.ics() });
+    await importToLocal(db, 1, { ics: c.ics() });
     const series = seriesRow();
     assert.deepEqual(shownDays(c.zone, c.window), c.expected, 'Kalender');
     assert.equal(series.tzid, c.zone, 'tzid des DTSTART bleibt an der Serie');
@@ -325,7 +389,7 @@ for (const [name, c] of Object.entries({ 'Berlin woechentlich 01:30': BERLIN_WEE
 
 test('ICS-Import, Berlin woechentlich: eine Haushaltszone ausserhalb der Serie aendert nichts', async () => {
   setHousehold('America/Chicago');
-  await importToLocal(1, { ics: BERLIN_WEEKLY.ics() });
+  await importToLocal(db, 1, { ics: BERLIN_WEEKLY.ics() });
   assert.deepEqual(shownDays(BERLIN_WEEKLY.zone, BERLIN_WEEKLY.window), BERLIN_WEEKLY.expected);
 });
 
@@ -335,7 +399,7 @@ test('ICS-Import mit fremdem Zonennamen: die Serie bleibt ohne Zone', async () =
     start: 'TZID=W. Europe Standard Time:20351007T013000', end: 'TZID=W. Europe Standard Time:20351007T023000',
     rule: 'FREQ=WEEKLY',
   }));
-  await importToLocal(1, { ics });
+  await importToLocal(db, 1, { ics });
   assert.equal(seriesRow().tzid, null);
 });
 
@@ -345,7 +409,7 @@ test('ICS-Import ohne TZID: die Serie bleibt ohne Zone', async () => {
     start: 'VALUE=DATE-TIME:20351007T120000Z', end: 'VALUE=DATE-TIME:20351007T130000Z',
     rule: 'FREQ=WEEKLY',
   }));
-  await importToLocal(1, { ics });
+  await importToLocal(db, 1, { ics });
   assert.equal(seriesRow().tzid, null);
 });
 

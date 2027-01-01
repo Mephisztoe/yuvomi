@@ -43,7 +43,7 @@ const { baseUrl: BASE, dbPath: DB_PATH } = await startTestServer({
 const dbmod = await import('../server/db.js');
 const db = dbmod.get();
 const members = await import('../server/services/household-members.js');
-const { compareMembers, compareNamesNoCase, sortMembers, memberRanks, memberRankOf } = await import('../public/utils/member-order.js');
+const { compareMembers, compareNamesNoCase, sortMembers, memberRanks, memberRankOf } = await import('../public/utils/member-order.ts');
 
 // --------------------------------------------------------------------------
 // Werkzeug
@@ -186,7 +186,7 @@ test('migration 232 on an existing database (v231): runs, adds the column, leave
     assert.deepEqual(old.prepare('SELECT id, username, display_name, deactivated_at FROM users ORDER BY id').all(), before, 'die Zeilen selbst sind unveraendert');
     // Und der Leser ordnet den Bestand wie vorher: nur die Mitglieder, nach Name.
     assert.deepEqual(
-      members.listMemberOrder({ db: old }).map((row) => row.id),
+      members.listMemberOrder(old).map((row) => row.id),
       [idOf.Anna, idOf.Ben, idOf.Zoe],
     );
   } finally {
@@ -591,7 +591,7 @@ test('compareMembers: placed first, gaps allowed, ties by id; a string position 
   const d = { id: 4, display_name: 'Ben', sort_order: 7 };
   const e = { id: 5, display_name: 'Aaron' };
   const f = { user_id: 6, display_name: 'aaron', sort_order: '1' };
-  assert.deepEqual(sortMembers([f, e, d, c, b, a]).map((p) => p.id ?? p.user_id), [3, 4, 1, 5, 6, 2]);
+  assert.deepEqual(sortMembers(/** @type {Array<{ id?: number, user_id?: number }>} */ ([f, e, d, c, b, a])).map((p) => p.id ?? p.user_id), [3, 4, 1, 5, 6, 2]);
   assert.equal(compareMembers(a, a), 0);
 });
 

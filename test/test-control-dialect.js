@@ -20,7 +20,7 @@
  *          row-checkbox        Auswahl in Listenzeilen ohne native Checkbox
  *          segment-indicator   jede Segment-/Tab-Leiste gleitet mit dem geteilten Indikator
  *          search-width        Breite und Lage der Kopfsuche gehoeren page-search.css
- *          sheet-drag          ein Blatt zieht ueber utils/sheet-drag.js, nicht per Eigenbau
+ *          sheet-drag          ein Blatt zieht ueber utils/sheet-drag.ts, nicht per Eigenbau
  *        Runde 14 (Re-Critique 2026-09-28, A6 P2-5):
  *          native-date         ein Datumsfeld ist `yuvomi-datepicker`, kein `<input type="date">`
  *        R21 (Critique 2026-10-21, D10 Zeilen-Endzone):
@@ -31,6 +31,18 @@
  *        #2119 (2026-10-25, Haken mit Gegenstueck):
  *          action-hook         ein `[data-action="x"]` im Listener hat ein `x` im Markup
  *          cta-hook            eine Leerzustand-Aktion ohne onClick traegt einen gebundenen Haken
+ *        R22 bis R24 (seit 2026-12-28 hier, vorher eigene Faelle):
+ *          footer-inline-style  der Dialogfuss schiebt und gruppiert ueber Klassen
+ *          danger-ghost        Loeschen hat EINE Form, `btn--danger-outline`
+ *          toggle-role         ein Schalter im Moduldialog traegt role=switch
+ *          group-title-icon    ein Gruppentitel einer Liste traegt kein Zeichen
+ *          search-unwired      jedes Feld aus renderPageSearch ist verdrahtet
+ *          empty-state-primary  ein Leerzustand neben dem FAB hat keine zweite Primaeraktion
+ *          drag-opacity        Ziehplatz und Ziehbild tragen keine eigene Deckung
+ *
+ * NUR WAS FUER JEDE DATEI GILT, STEHT HIER. Was eine Seite oder ein Element
+ * zeigt, misst test-control-pages.js (gezeichnet und bedient) und
+ * test-control-cascade.js (der geltende Wert am gezeichneten Element).
  *
  * DAS IST EIN RATCHET, KEINE ALLOWLIST. `PENDING` ist der Bestand vom
  * 2026-09-26 (Datei -> Anzahl), fuer die sechs Regeln der Runde 7 der vom
@@ -55,12 +67,15 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { eachRule } from './css-rules.js';
+import { appSources } from './app-sources.js';
+import { readFileSync } from './read-source.js';
+import { isStylePart } from '../scripts/build/css-parts.ts';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const PUBLIC = join(REPO, 'public');
@@ -79,11 +94,30 @@ function walk(dir, out = []) {
 }
 
 const ALL_FILES = walk(PUBLIC);
-const JS = ALL_FILES
-  .filter((f) => f.endsWith('.js') && !f.endsWith('.min.js'))
-  .map((f) => ({ file: relative(REPO, f).split(sep).join('/'), src: readFileSync(f, 'utf8') }));
+const JS = appSources().map((f) => ({ file: `public/${f}`, src: readFileSync(join(PUBLIC, f), 'utf8') }));
+/**
+ * JS with each folder page (public/pages/<module>/, phase 4 E1) as ONE entry `public/pages/<module>/`:
+ * the parts joined in path order. For the checks that pair two places of one page ("the bar and its
+ * indicator", "the field and its wiring"): a cut puts the two into different parts of the page.
+ */
+const JS_PAGES = (() => {
+  const folder = (/** @type {string} */ file) => /^public\/pages\/[^/]+\//.exec(file)?.[0] ?? null;
+  /** @type {Map<string, { file: string, src: string }>} */
+  const pages = new Map();
+  /** @type {{ file: string, src: string }[]} */
+  const out = [];
+  for (const entry of JS) {
+    const dir = folder(entry.file);
+    if (!dir) { out.push(entry); continue; }
+    let page = pages.get(dir);
+    if (!page) { page = { file: dir, src: '' }; pages.set(dir, page); out.push(page); }
+    page.src += `${entry.src}\n`;
+  }
+  return out;
+})();
+// Ein geschnittenes Blatt zaehlt einmal, als Ganzes: seine Teile stehen in der Quelle seiner Liste.
 const CSS = ALL_FILES
-  .filter((f) => f.endsWith('.css'))
+  .filter((f) => f.endsWith('.css') && !isStylePart(relative(PUBLIC, f).split(sep).join('/')))
   .map((f) => ({ file: relative(REPO, f).split(sep).join('/'), src: readFileSync(f, 'utf8') }));
 
 const lineOf = (src, index) => src.slice(0, index).split('\n').length;
@@ -457,7 +491,7 @@ export function scanRowChevronWithMenu(src) {
  * minlength, pattern, Zahl-/Mail-/URL-Typ), traegt `novalidate` - sonst zeigt
  * der Browser seine Blase in seiner Sprache und Gestalt, statt dass die
  * Meldung am Feld steht (`constraintErrors()` + `reportFieldErrors()` aus
- * components/modal.js). Gemessen vor S9a: 28 von 59 solchen Formularen ohne,
+ * components/modal/). Gemessen vor S9a: 28 von 59 solchen Formularen ohne,
  * in Schichtplan (5), Aufteilung (5), Haushaltshilfe (4), Abos, Dokumenten,
  * Fasten, den Einstellungen und der Tablet-Kopplung. `maxlength` zaehlt
  * nicht: es laesst sich nicht verletzen.
@@ -540,7 +574,7 @@ export function scanRowActionName(src) {
 
 /**
  * Punkt 2: ein Suchfeld, das nicht die geteilte Komponente ist. Die globale
- * Suche (`search-overlay__input`, router.js) zaehlt als Kanon: sie teilt die
+ * Suche (`search-overlay__input`, shell/router/app-shell.ts) zaehlt als Kanon: sie teilt die
  * Regel in page-search.css per Selektorliste, nur ohne Lupe. Template:
  * `<input ... type="search">` ohne `page-search__input`; DOM-API:
  * `x.type = 'search'` ohne `x.className = '...page-search__input...'`.
@@ -715,17 +749,21 @@ export function scanFooterIconDelete(src) {
  * Benannte Ausnahmen (AUSWAHL aus einer Menge, keine Einstellung - dieselbe
  * Grenze wie bei den Filterblaettern, Entscheidung 2026-09-26):
  *  - `api-token-scopes__cell`: Lesen/Schreiben je Modul in der Scope-Matrix
- *    eines API-Tokens (admin-api.js);
+ *    eines API-Tokens (admin-api.ts);
  *  - (bis R17 auch `reminder-preset`: die Standard-Erinnerungen sind seit E9
  *    `.filter-chip` mit `aria-pressed` und brauchen keine Ausnahme mehr - eine
  *    16px-Checkbox in einer Pille faellt wieder auf;)
  *  - `backfill-moved__`: Auswahl der verschobenen Termine im Nachtrag-Dialog
- *    samt "alle" (sync-calendar.js).
+ *    samt "alle" (sync-calendar.ts);
+ *  - `caldav-calendar-item`, `caldav-reminder-checkbox`: welche Adressbuecher und
+ *    Listen eines verbundenen Kontos abgeglichen werden (sync-contacts.ts,
+ *    sync-reminders.ts). Bis zum Umbau auf lit-html baute sie `createElement`, das
+ *    sah der Scanner nicht.
  */
-const SETTINGS_SELECTION = /class="(?:[^"]*\s)?(?:api-token-scopes__cell|backfill-moved__[\w-]+)(?:\s[^"]*)?"[^<]*$/;
+const SETTINGS_SELECTION = /class="(?:[^"]*['\s])?(?:api-token-scopes__cell|caldav-calendar-item|backfill-moved__[\w-]+)(?:['\s][^"]*)?"[^<]*$/;
 export function scanSettingsCheckbox(src, file) {
   const found = [];
-  if (!file.startsWith('public/settings/') || file === 'public/settings/components.js') return found;
+  if (!file.startsWith('public/settings/') || file === 'public/settings/components.ts') return found;
   let m;
   const callRe = /\btoggleRowHtml\s*\(/g;
   while ((m = callRe.exec(src))) {
@@ -739,7 +777,7 @@ export function scanSettingsCheckbox(src, file) {
     if (inComment(src, m.index)) continue;
     const before = src.slice(Math.max(0, m.index - 160), m.index);
     if (/class="toggle"|class="toggle /.test(before) || /role="switch"/.test(m[0])) continue;
-    if (SETTINGS_SELECTION.test(before)) continue;
+    if (SETTINGS_SELECTION.test(before) || /class="caldav-reminder-checkbox"/.test(m[0])) continue;
     found.push({ line: lineOf(src, m.index), what: (m[0].match(/\b(?:id|name|class)="[^"]*"/) || ['<input type=checkbox>'])[0] });
   }
   return found;
@@ -800,7 +838,7 @@ function codeLines(src) {
 /**
  * Punkt D3: der eigene Kopfknopf `.toolbar-new-btn` (Klasse im Markup, als
  * Selektor im JS oder im CSS). `toolbar-new-btn__label` ist die Beschriftung
- * des ANGEDOCKTEN FAB (router.js `dockFabIntoToolbar`) und zaehlt nicht.
+ * des ANGEDOCKTEN FAB (shell/router/fab-dock.ts `dockFabIntoToolbar`) und zaehlt nicht.
  * Kanon: `createPageFab({ dockLabel })` - die Shell dockt ihn am Desktop an.
  */
 export function scanToolbarNewBtn(src) {
@@ -844,7 +882,7 @@ export function scanHoverReveal(css) {
  * ihr Label traegt `bulk`/`select` in der Klasse oder `data-select(-id)`.
  * Formularfelder ("Wiederkehrend", "Gesperrt") und Auswahllisten in Dialogen
  * sind keine Listenzeilen und zaehlen nicht; ein Schalter (`role="switch"`)
- * auch nicht. Kanon: Auswahlkreis statt Statuskreis + `utils/bulk-pill.js`.
+ * auch nicht. Kanon: Auswahlkreis statt Statuskreis + `utils/bulk-pill.ts`.
  */
 export function scanRowCheckbox(src) {
   const found = [];
@@ -869,9 +907,9 @@ export function scanRowCheckbox(src) {
  * `documents-view-toggle`; dazu `renderSubTabs(`-Aufrufe) minus
  * Anschluesse (`attachSegmentIndicator(` und `renderSubTabs(` mit
  * `indicator`). Die Bausteine selbst (sub-tabs.js, tablist.js, der Indikator)
- * zaehlen nicht. Kanon: utils/segment-indicator.js.
+ * zaehlen nicht. Kanon: utils/segment-indicator.ts.
  */
-const SEGMENT_KIT = new Set(['public/utils/sub-tabs.js', 'public/utils/tablist.js', 'public/utils/segment-indicator.js']);
+const SEGMENT_KIT = new Set(['public/utils/sub-tabs.ts', 'public/utils/tablist.ts', 'public/utils/segment-indicator.ts']);
 const SEGMENT_CLASS = /(?:^|\s)(?:segmented|sub-tabs-bar|group-toggle|documents-view-toggle)(?=\s|$)/;
 export function scanSegmentIndicator(src, file = '') {
   if (SEGMENT_KIT.has(file)) return [];
@@ -948,10 +986,10 @@ export function scanSearchWidth(css, classes) {
  * Element, das `sheet` oder `panel` heisst, ausserhalb des geteilten Helfers.
  * Vorher gab es zwei Grammatiken (Mehr-Blatt: erst bei touchend ab 60px;
  * Dialog: Faktor 0.6, ohne Tempo). Kanon: `wireSheetDrag()` aus
- * utils/sheet-drag.js.
+ * utils/sheet-drag.ts.
  */
 export function scanSheetDrag(src, file = '') {
-  if (file === 'public/utils/sheet-drag.js') return [];
+  if (file === 'public/utils/sheet-drag.ts') return [];
   const found = [];
   const re = /\b(\w*(?:[Ss]heet|[Pp]anel))\.addEventListener\(\s*['"](touch(?:start|move|end|cancel))['"]/g;
   let m;
@@ -970,10 +1008,10 @@ export function scanSheetDrag(src, file = '') {
  * noch Datumsformat der Einstellungen. Gezaehlt wird das Template
  * (`<input ... type="date">`) und die DOM-API (`.type = 'date'`,
  * `setAttribute('type', 'date')`). Kanon: `<yuvomi-datepicker type="date">`
- * (components/datepicker.js), der das native Feld intern selbst verwaltet.
+ * (components/datepicker/), der das native Feld intern selbst verwaltet.
  */
 export function scanNativeDate(src, file = '') {
-  if (file === 'public/components/datepicker.js') return [];
+  if (file.startsWith('public/components/datepicker/')) return [];
   const found = [];
   const re = /<input\b[^>]*\btype=(["'])date\1[^>]*>|\.type\s*=\s*(["'])date\2|setAttribute\(\s*(["'])type\3\s*,\s*(["'])date\4\s*\)/g;
   let m;
@@ -986,12 +1024,12 @@ export function scanNativeDate(src, file = '') {
 
 /**
  * EIN FARBWAEHLER (Critique R24, E6): ein natives Farbfeld gibt es nur noch
- * als "Eigene" im Baustein utils/color-picker.js - sonst stand es als
+ * als "Eigene" im Baustein utils/color-picker.ts - sonst stand es als
  * violetter Balken (Schichtplan, Haushaltshilfe, Abos) oder als runder Knopf
  * (Konto, Kalender-Import) neben fuenf Swatch-Reihen.
  */
 export function scanNativeColor(src, file = '') {
-  if (file === 'public/utils/color-picker.js') return [];
+  if (file === 'public/utils/color-picker.ts') return [];
   const found = [];
   const re = /<input\b[^>]*\btype=(["'])color\1[^>]*>|\.type\s*=\s*(["'])color\2|setAttribute\(\s*(["'])type\3\s*,\s*(["'])color\4\s*\)/g;
   let m;
@@ -1009,7 +1047,7 @@ export function scanNativeColor(src, file = '') {
  * eigenen Ring. Gezaehlt wird jede Klasse auf `-swatch`, die als Radio waehlt.
  */
 export function scanSwatchDialect(src, file = '') {
-  if (file === 'public/utils/color-picker.js') return [];
+  if (file === 'public/utils/color-picker.ts') return [];
   const found = [];
   const re = /<(?:div|button|span)\b[^>]*>/g;
   let m;
@@ -1055,17 +1093,20 @@ export function scanEditAutofocus(src) {
  * findet ein Feld dort nur, wer schon weiss, dass es existiert.
  */
 export function scanAdvancedHint(src, file = '') {
-  if (file === 'public/components/modal.js') return [];
+  if (file.startsWith('public/components/modal/')) return [];
   const found = [];
-  const re = /\badvancedSection\(/g;
+  // Seit 2c auch die lit-Zwillinge advancedSectionMarkup (utils/fold-markup.ts)
+  // und advancedSectionTemplate (pages/health/ui-parts.ts), #3251.
+  const re = /\badvancedSection(?:Markup|Template)?\(/g;
   let m;
   while ((m = re.exec(src))) {
     if (inComment(src, m.index)) continue;
     const before = src.slice(Math.max(0, m.index - 30), m.index);
+    if (/\bfunction\s+$/.test(before)) continue;
     if (/import\s*\{[^}]*$|,\s*$/.test(before) && !/\$\{\s*$/.test(before)) continue;
     const args = callArgs(src, m.index + m[0].length - 1);
     if (/\b(?:hint|label)\s*:/.test(args)) continue;
-    found.push({ line: lineOf(src, m.index), what: 'advancedSection ohne hint' });
+    found.push({ line: lineOf(src, m.index), what: `${m[0].slice(0, -1)} ohne hint` });
   }
   return found;
 }
@@ -1092,7 +1133,7 @@ export function scanPrimaryDisabled(src) {
  * einem rohen `<fieldset>` (Aufteilung-Teilnehmende bis R24).
  */
 export function scanPeopleCheckbox(src, file = '') {
-  if (file === 'public/components/user-multi-select.js') return [];
+  if (file === 'public/components/user-multi-select.ts') return [];
   const found = [];
   const re = /<input\b[^>]*\btype="checkbox"[^>]*>/g;
   let m;
@@ -1239,7 +1280,7 @@ export function scanSectionToolbarCreate(src) {
  * `id: 'x'` (Leerzustand-Helfer der Gesundheit). Faellt das Gegenstueck weg
  * (`action: 'add-group'` umbenannt, `items: []`), bindet der Listener ins
  * Leere, und der Knopf ist weg oder tot. `close-modal` ist Kanon des Dialogs
- * (components/modal.js) und gilt in jeder Datei als gesendet.
+ * (components/modal/) und gilt in jeder Datei als gesendet.
  * Guard: `test:control-dialect` `action-hook`
  */
 const SHARED_ACTIONS = new Set(['close-modal']);
@@ -1263,16 +1304,20 @@ export function scanActionHook(src, imported = []) {
   return found;
 }
 
-/** Die Quellen der Module, die `src` per absolutem (`/utils/x.js`) oder relativem Pfad importiert. */
+/** Die Quellen der Module, die `src` per absolutem (`/utils/x.js`) oder relativem Pfad (auch `./x.ts`) importiert. */
 function importedSources(src, file, byFile) {
   const out = [];
-  for (const m of src.matchAll(/\bfrom\s+['"]([^'"]+\.js)['"]/g)) {
+  for (const m of src.matchAll(/\bfrom\s+['"]([^'"]+\.(?:js|ts))['"]/g)) {
     const spec = m[1];
     let target;
     if (spec.startsWith('/')) target = `public${spec}`;
     else if (spec.startsWith('.')) target = join(file, '..', spec).split(sep).join('/');
     if (target && byFile.has(target)) out.push(byFile.get(target));
   }
+  // A folder page (public/pages/<module>/, phase 4 E1) is one page cut into parts: the listener in the
+  // shell and the markup in a view were one file before the cut, so the siblings count as imported.
+  const dir = /^public\/pages\/[^/]+\//.exec(file)?.[0];
+  if (dir) for (const [other, src2] of byFile) if (other !== file && other.startsWith(dir)) out.push(src2);
   return out;
 }
 
@@ -1540,10 +1585,12 @@ test('Scanner: settings-checkbox gilt nur in den Einstellungen und laesst den Sc
       <input type="checkbox" id="backfill-moved-all" checked>
     </label>
     <label class="backfill-moved__item"><span>x</span></label>
+    <label class="caldav-calendar-item"><input type="checkbox" class="cardav-addressbook-checkbox"></label>
+    <input type="checkbox" class="caldav-reminder-checkbox">
     <input type="checkbox" id="raw-after-selection">`;
   // Die Auswahl-Ausnahme gilt nur fuer die Checkbox IN ihrem Label - die rohe
   // Checkbox danach zaehlt wieder.
-  assert.deepEqual(scanSettingsCheckbox(src, 'public/settings/pages/x.js').map((f) => f.what),
+  assert.deepEqual(scanSettingsCheckbox(src, 'public/settings/pages/x.ts').map((f) => f.what),
     ["toggleRowHtml ohne control: 'switch'", 'id="raw"', 'class="js-default-reminder"', 'id="raw-after-selection"']);
   assert.deepEqual(scanSettingsCheckbox(src, 'public/pages/calendar.js'), []);
 });
@@ -1616,9 +1663,9 @@ test('Scanner: segment-indicator zaehlt Leisten minus Anschluesse und laesst die
     <div class="segmented__item is-active"></div>
     <div class="fasting-dial fasting-dial--segmented"></div>
     renderSubTabs(container, { semantics: 'nav', tabs, indicator: { key: 'health' } });
-    import { attachSegmentIndicator } from '/utils/segment-indicator.js';`;
+    import { attachSegmentIndicator } from '/utils/segment-indicator.ts';`;
   assert.deepEqual(scanSegmentIndicator(good, 'public/pages/x.js'), []);
-  assert.deepEqual(scanSegmentIndicator(bad, 'public/utils/sub-tabs.js'), [], 'der Baustein selbst zaehlt nicht');
+  assert.deepEqual(scanSegmentIndicator(bad, 'public/utils/sub-tabs.ts'), [], 'der Baustein selbst zaehlt nicht');
 });
 
 test('Scanner: search-width faengt Modulbreiten der Kopfsuche, nicht Aussehen und nicht Suchen ausserhalb des Kopfes', () => {
@@ -1651,7 +1698,7 @@ test('Scanner: native-date faengt das native Datumsfeld (Template und DOM) und l
     // <input type="date"> stand hier bis R14
     el.dataset.type = 'dates';`;
   assert.deepEqual(scanNativeDate(good, 'public/pages/x.js'), []);
-  assert.deepEqual(scanNativeDate(bad, 'public/components/datepicker.js'), [], 'der Baustein selbst zaehlt nicht');
+  assert.deepEqual(scanNativeDate(bad, 'public/components/datepicker/index.ts'), [], 'der Baustein selbst zaehlt nicht');
 });
 
 test('Scanner: native-color faengt das native Farbfeld (Template und DOM) und laesst den Baustein durch', () => {
@@ -1666,7 +1713,7 @@ test('Scanner: native-color faengt das native Farbfeld (Template und DOM) und la
     // <input type="color"> stand hier bis R24
     <input type="text" class="form-input">`;
   assert.deepEqual(scanNativeColor(good, 'public/pages/x.js'), []);
-  assert.deepEqual(scanNativeColor(bad, 'public/utils/color-picker.js'), [], 'der Baustein selbst zaehlt nicht');
+  assert.deepEqual(scanNativeColor(bad, 'public/utils/color-picker.ts'), [], 'der Baustein selbst zaehlt nicht');
 });
 
 test('Scanner: swatch-dialect faengt die eigene Swatch-Klasse als Radio und laesst .color-swatch und Schmuck durch', () => {
@@ -1687,11 +1734,21 @@ test('Scanner: Dialogregeln - edit-autofocus, advanced-hint, primary-disabled, p
     openSharedModal({ title: t('a.only'), content });
     openModal({ title: isEdit ? t('b.edit') : t('b.new'), initialFocus: isEdit ? 'edit' : 'first-field', content });`;
   assert.deepEqual(scanEditAutofocus(edit).map((h) => h.line), [1], 'nur der bearbeitende Dialog ohne initialFocus');
-  const adv = `import { advancedSection } from '/components/modal.js';
+  const adv = `import { advancedSection } from '/components/modal/advanced-section.ts';
     \${advancedSection(fieldsHtml, { open })}
     \${advancedSection(fieldsHtml, { hint: t('x.topics'), open })}
     \${advancedSection(list, { label: t('x.fold') })}`;
   assert.deepEqual(scanAdvancedHint(adv, 'public/pages/x.js').map((h) => h.line), [2]);
+  // Die lit-Zwillinge seit 2c (#3251): fold-markup und health/ui-parts zeichnen
+  // denselben Falz als Vorlage. Ihre Definitionen sind kein Aufruf.
+  const lit = `import { advancedSectionMarkup } from '/utils/fold-markup.ts';
+    \${advancedSectionMarkup(html\`<p></p>\`, { open })}
+    \${advancedSectionMarkup(fields, { hint: t('x.topics') })}
+    cond ? advancedSectionTemplate(inner, { open: true }) : nothing
+    \${advancedSectionTemplate(inner, { label: t('x.fold') })}
+    export function advancedSectionMarkup(inner: unknown, { label, open = false, hint = '' }: { label?: string } = {}) {}
+    export function advancedSectionTemplate(inner: unknown, { label, open = false, hint = '' }: { label?: string } = {}) {}`;
+  assert.deepEqual(scanAdvancedHint(lit, 'public/pages/x/dialogs/y.ts').map((h) => h.line), [2, 4], 'beide Zwillinge, ohne ihre Definitionen');
   const prim = `saveBtn.disabled = true;
     saveBtn.disabled = false;
     save.disabled = !valid;
@@ -1830,16 +1887,16 @@ test('Scanner: sheet-drag faengt Touch-Gesten an Blatt und Tafel ausserhalb des 
   const bad = `
     panel.addEventListener('touchstart', (e) => {}, { passive: true });
     sheet.addEventListener("touchend", (e) => {});`;
-  assert.equal(scanSheetDrag(bad, 'public/router.js').length, 2);
-  assert.deepEqual(scanSheetDrag(bad, 'public/utils/sheet-drag.js'), [], 'der Helfer selbst zaehlt nicht');
+  assert.equal(scanSheetDrag(bad, 'public/router.ts').length, 2);
+  assert.deepEqual(scanSheetDrag(bad, 'public/utils/sheet-drag.ts'), [], 'der Helfer selbst zaehlt nicht');
   assert.deepEqual(scanSheetDrag(`rows.addEventListener('touchstart', f);\n// panel.addEventListener('touchmove', g)`, 'public/pages/x.js'), []);
 });
 
 // ---------------------------------------------------------------------------
-// Der Helfer der Zeilenaktion (utils/row-action.js)
+// Der Helfer der Zeilenaktion (utils/row-action.ts)
 // ---------------------------------------------------------------------------
 
-const { rowActionHtml } = await import('../public/utils/row-action.js');
+const { rowActionHtml } = await import('../public/utils/row-action.ts');
 
 test('Scanner: row-endzone-order faengt den Griff vor dem Mehr-Knopf und die Aktion dahinter, laesst [Aktion][Mehr][Griff] durch', () => {
   const griffZuerst = '<div class="list-row__actions"><button class="row-action list-row__drag" aria-label="x"><i data-lucide="grip-vertical"></i></button>${rowMenuHtml({ id: \'m\', label: l, items })}</div>';
@@ -1876,53 +1933,6 @@ function areaRow(a) {
   assert.deepEqual(scanRowChevronWithMenu(navigation), []);
 });
 
-/* D10, DRITTER SATZ: DIE GANZE ZEILE OEFFNET (list-row.css). Gemessen vorher
- * (390px, Tipp auf Metazeile/Polster/Avatar, nicht auf ein Steuerelement):
- * in Aufgaben, Rezepten, Vorrat, Geburtstagen, Inventar, Kontakten und
- * Haushaltshilfe ging NICHTS auf - nur der Titel (Aufgaben 29 % der Flaeche)
- * bzw. der Hauptteil oeffnete. Gegen den Stand davor rot gesehen. */
-test('D10: der Oeffner einer Zeile streckt sich ueber die ganze Zeile, Steuerelemente stehen darueber', () => {
-  const css = readFileSync(join(PUBLIC, 'styles/list-row.css'), 'utf8');
-  const rules = [...eachRule(css)];
-  const row = rules.filter((r) => r.selector.trim() === '.list-row' && !r.at.length);
-  assert.ok(row.some((r) => /position:\s*relative/.test(r.body) && /isolation:\s*isolate/.test(r.body)),
-    '.list-row ist der Bezugsrahmen der Strecke und ihr eigener Stapelkontext');
-  const stretch = rules.find((r) => /\.list-row :is\(\.u-row-title, \.list-row__main--interactive\)::after/.test(r.selector));
-  assert.ok(stretch, 'das ::after des Oeffners (Zeilentitel oder antippbarer Hauptteil)');
-  assert.match(stretch.body, /content:\s*""/);
-  assert.match(stretch.body, /position:\s*absolute/);
-  assert.match(stretch.body, /inset:\s*0/);
-  const raise = rules.find((r) => /^:where\(\.list-row :is\(/.test(r.selector.trim()));
-  assert.ok(raise, 'die Steuerelemente der Zeile stehen ueber der Strecke - mit Spezifitaet null (:where)');
-  for (const el of ['a[href]', 'button', 'input', 'select', 'label', '[role="button"]', '[role="checkbox"]', '[role="switch"]']) {
-    assert.ok(raise.selector.includes(el), `${el} steht ueber der Strecke`);
-  }
-  assert.match(raise.selector, /:not\(\.u-row-title, \.list-row__main--interactive\)/, 'der Oeffner selbst nicht');
-  assert.match(raise.body, /position:\s*relative/);
-  assert.match(raise.body, /z-index:\s*1/);
-});
-
-test('D10: kein Modul stellt den Oeffner einer Zeile selbst auf position - die Strecke endete sonst an ihm', () => {
-  // Die Oeffner im Bestand: Zeilentitel und antippbarer Hauptteil, dazu die
-  // Modulklassen, die diese Elemente tragen.
-  const OPENERS = /\.(?:u-row-title|list-row__main--interactive|task-card__title|recipe-row__toggle|contact-item__open|pantry-row__main|documents-folder-item__select|subscription-card__main|housekeeping-task__body)(?![\w-])/;
-  const found = [];
-  for (const { file, src } of CSS) {
-    for (const rule of eachRule(src)) {
-      for (const part of rule.selector.split(/,(?![^(]*\))/).map((x) => x.trim())) {
-        if (part.includes('::') || /:(?:before|after)\b/.test(part)) continue;
-        // Das Subjekt ohne `:not(...)`: die Hebe-Regel nennt die Oeffner, um
-        // sie AUSZUNEHMEN.
-        const last = (part.split(/\s+(?![^(]*\))|>|\+|~/).filter(Boolean).pop() ?? '').replace(/:not\([^)]*\)/g, '');
-        if (!OPENERS.test(last)) continue;
-        const pos = rule.body.match(/(?:^|;|\s)position:\s*(relative|absolute|fixed|sticky)/);
-        if (pos) found.push(`${file}: ${part} { position: ${pos[1]} }`);
-      }
-    }
-  }
-  assert.deepEqual(found, []);
-});
-
 test('Scanner: form-novalidate faengt das Formular mit Feldregeln ohne novalidate, laesst maxlength und novalidate durch', () => {
   assert.equal(scanFormNovalidate('<form id="a"><input required></form>').length, 1);
   assert.equal(scanFormNovalidate('<form id="a" novalidate><input required></form>').length, 0);
@@ -1950,7 +1960,7 @@ test('rowActionHtml: Anrufen als Link, ohne data-action, unbekannter Ton faellt 
   assert.doesNotMatch(html, /data-action|type=/);
 });
 
-const { toggleRowHtml } = await import('../public/settings/components.js');
+const { toggleRowHtml } = await import('../public/components/toggle-row.ts');
 
 test('toggleRowHtml({ control: \'switch\' }): Label links, geteilte .toggle-Bahn rechts, role=switch; ohne Option bleibt die Haken-Zeile', () => {
   const sw = toggleRowHtml({ label: 'Push <an>', checked: true, control: 'switch', attrs: { id: 'push-on' } });
@@ -1961,74 +1971,200 @@ test('toggleRowHtml({ control: \'switch\' }): Label links, geteilte .toggle-Bahn
   const check = toggleRowHtml({ label: 'Filter' });
   assert.match(check, /^<label class="toggle-row"><input type="checkbox">/);
   assert.doesNotMatch(check, /role="switch"|toggle__track/);
-  // Die Bahn traegt ihre Regeln global (layout.css), sonst kaeme sie in den
-  // Einstellungen ungestylt an.
-  const layout = readFileSync(join(PUBLIC, 'styles/layout.css'), 'utf8');
-  const selectors = [...eachRule(layout)].map((r) => r.selector);
-  for (const sel of ['.toggle__track', '.toggle input:checked + .toggle__track', '.toggle-row--switch .toggle-row__label']) {
-    assert.ok(selectors.includes(sel), `${sel} fehlt in layout.css`);
+  // Dass die Bahn in der Shell gezeichnet ist: test-control-cascade.js.
+});
+
+// ---------------------------------------------------------------------------
+// R22 bis R24: Verbote ueber den ganzen Baum. Sie standen als neun eigene Faelle
+// mit je eigener Dateiliste am Ende dieser Datei (die Dialogfuesse allein als
+// fuenf, einer je Runde); hier sind es Regeln des Ratchets wie jede andere.
+// Was sich an der Seite zeigt, messen test-control-pages.js und
+// test-control-cascade.js.
+// ---------------------------------------------------------------------------
+
+/**
+ * R22 S10/D9/D12/D20: den Anfangsrand geben `.modal-panel__delete` und
+ * `.modal-panel__footer-start`, die Gruppe `.modal-panel__footer-group`
+ * (layout.css). `margin-right: auto` ist in ar/fa der Rand VOR dem Knopf - er
+ * klebte dort neben der Primaeraktion (Codex an #1478). Ein `<span>` um das
+ * Wort am Loeschen-Knopf blieb mobil sichtbar, weil decorateFooterDelete nur
+ * loses Wort und `.btn__label` zur Wortspanne macht.
+ * @param {string} src
+ */
+function scanFooterInlineStyle(src) {
+  const hits = [];
+  src.split('\n').forEach((line, i) => {
+    if (/style="[^"]*margin-(?:left|right|inline-end)\s*:\s*auto/.test(line)) hits.push({ line: i + 1, what: 'Auto-Rand als Inline-Stil' });
+    else if (/style="display:flex;gap:var\(--space-\d\)/.test(line)) hits.push({ line: i + 1, what: 'Knopfgruppe als Inline-Stil' });
+    else if (/btn--danger-outline"[^>]*style="/.test(line)
+      || /<button[^>]*(?:modal-delete|cm-delete|bd-delete)[^>]*style="/.test(line)) hits.push({ line: i + 1, what: 'Loeschen-Knopf mit Inline-Stil' });
+  });
+  for (const m of src.matchAll(/btn--danger-outline"[^>]*>\s*<i data-lucide="trash-2"[^>]*><\/i><span>/g)) hits.push({ line: lineOf(src, m.index), what: '<span> am Loeschen-Wort' });
+  return hits;
+}
+
+/**
+ * R24 G0-Shell-P3-1: Loeschen hat EINE Form. Bis dahin stand es in Leseblatt,
+ * Detailspalte, Popover und Notiz-Lesedialog als roter Text ohne Kante.
+ * @param {string} src
+ * @param {string} file
+ */
+function scanDangerGhost(src, file) {
+  if (file.endsWith('.css')) return [...eachRule(src)].filter((r) => /\.btn--danger-ghost\b/.test(r.selector)).map((r) => ({ what: r.selector.trim() }));
+  return src.split('\n').flatMap((line, i) => (/danger-ghost/.test(line) && !/^\s*(?:\/\/|\*)/.test(line) ? [{ line: i + 1, what: line.trim() }] : []));
+}
+
+const BARE_TOGGLE = /<label class="toggle\b[^"]*"[^>]*>\s*(?:'\s*\+\s*')?<input\b([^>]*)>/g;
+
+/**
+ * R23 D8: Moduldialoge bauen ihren Schalter mit formSwitchRowHtml
+ * (settings/components.ts). Eine freistehende `.toggle`-Bahn bleibt nur, wo eine
+ * Zeile ihren Namen schon traegt - dann mit role=switch.
+ * @param {string} src
+ */
+function scanToggleRole(src) {
+  const hits = [];
+  for (const m of src.matchAll(BARE_TOGGLE)) {
+    if (!/role="switch"/.test(m[1])) hits.push({ line: lineOf(src, m.index), what: '.toggle ohne role=switch' });
   }
-});
+  for (const m of src.matchAll(/class="(form-check|rw-switch)\b/g)) hits.push({ line: lineOf(src, m.index), what: m[1] });
+  return hits;
+}
 
-test('Beifang: das Offline-Banner (fixed, top 0) haelt die Statusleiste frei', () => {
-  // viewport-fit=cover (index.html): ohne Inset stand der Text der installierten
-  // App hinter Uhr und Notch (Critique 2026-09-26, Minor Observations).
-  const layout = readFileSync(join(PUBLIC, 'styles/layout.css'), 'utf8');
-  const rule = [...eachRule(layout)].find((r) => r.selector === '.offline-banner' && !r.at.length);
-  assert.ok(rule, '.offline-banner fehlt in layout.css');
-  assert.match(rule.body, /position\s*:\s*fixed/);
-  assert.match(rule.body, /padding(?:-top|-block-start)?\s*:[^;]*var\(--safe-area-inset-top\)/,
-    'die Oberkante braucht var(--safe-area-inset-top)');
-});
+/**
+ * R23 D10: ein Gruppentitel IN einer Liste ist Wort plus Zaehlstand, ohne
+ * Zeichen (DESIGN.md, Icon vor dem Titel). Gelesen wird je Fundstelle bis zum
+ * Zaehlstand; nur der Auf/Zu-Winkel darf darin stehen.
+ * @param {string} src
+ */
+function scanGroupTitleIcon(src) {
+  return groupTitles(src).flatMap(({ index, head }) => [...head.matchAll(/data-lucide="([^"]+)"/g)]
+    .filter((icon) => icon[1] !== 'chevron-down').map((icon) => ({ line: lineOf(src, index), what: icon[1] })));
+}
 
-test('Beifang: das Offline-Banner laesst am Desktop die Seitenleiste frei (Re-Critique 2026-10-17)', () => {
-  // Volle Breite verdeckte Logo, Suche und Einklappen der schwebenden Tafel.
-  const layout = readFileSync(join(PUBLIC, 'styles/layout.css'), 'utf8');
-  const desk = [...eachRule(layout)].find((r) => r.selector === '.offline-banner'
-    && r.at.some((a) => /min-width:\s*1024px/.test(a)));
-  assert.ok(desk, 'ab 1024px fehlt eine eigene Regel fuer .offline-banner');
-  assert.match(desk.body, /left\s*:\s*calc\(var\(--sidebar-width\) \+ var\(--sidebar-float-gap\)\)/,
-    'das Banner beginnt rechts der schwebenden Tafel (Spalte + Abstand zur Kante)');
-  const content = [...eachRule(layout)].find((r) => r.selector === '.app-content'
-    && r.at.some((a) => /min-width:\s*1024px/.test(a)) && /margin-left/.test(r.body));
-  assert.match(content?.body ?? '', /margin-left\s*:\s*var\(--sidebar-width\)/, 'dieselbe Variable wie der Inhalt');
-});
+/** Die Gruppentitel mit Zaehlstand, je bis zu ihm: was die Regel wirklich liest. @param {string} src */
+function groupTitles(src) {
+  return [...src.matchAll(/list-group__title/g)].map((m) => {
+    const rest = src.slice(m.index, m.index + 700);
+    return { index: m.index, head: rest.slice(0, Math.max(rest.indexOf('list-group__count'), 0)) };
+  }).filter(({ head }) => head);
+}
 
-test('Zeilenaktionen sind dauerhaft sichtbar: keine Regel blendet einen Aktions-Traeger per opacity: 0 aus', () => {
-  // ignore.md (2026-08-17, bestaetigt): Ruhe durch Kontrast, nicht durch
-  // Unsichtbarkeit - hover-Enthuellung hat hier zweimal dieselbe Defektklasse
-  // gebaut, und Tablet/Trackpad haben kein verlaessliches hover. Die
-  // Kommentar-Aktionen der Aufgabe (seit Runde 5 `.row-action`) standen bis
-  // 2026-09-26 trotzdem auf opacity 0 und erschienen erst beim Ueberfahren
-  // (Sichtpruefung der Integration).
-  // Benannte Ausnahmen mit Grund:
-  const NOT_ROW_ACTIONS = new Map([
-    ['.fab-actions', 'Aufklapp-Menue der Schnellaktionen (dashboard.css), keine Zeilenaktion'],
-    ['.meal-card__actions', 'Essenskarte im 148px-Slot des Wochenrasters, eigene Grammatik (meals.css, benannt in scanRowAction)'],
-    // R21 S8: die Faltzeile der Kueche (layout.css, R17 K1) gleitet angedockt als
-    // GANZE Werkzeugzeile hinter die Leiste; ihr Inhalt blendet mit. Bis R21 stand
-    // dort `> *` - derselbe Knoten, nur ohne Namen (der Universalselektor hinter
-    // :has() machte jede Einfuegung zur Stilrunde ueber das ganze Dokument).
-    ['.page-toolbar--fold-row.is-collapsed:not(:focus-within):not(:has(input:not(:placeholder-shown))):not(:has(:popover-open)) > :is(.page-toolbar__center, .page-toolbar__actions, .page-toolbar__tools)',
-      'Faltzeile: die ganze Werkzeugzeile gleitet hinter die Leiste, keine Zeilenaktion'],
-    // Ihr Zwilling fuer den Popover-Polyfill (reset.css, #2650): dieselbe Regel
-    // an der Klasse `.\:popover-open`.
-    ['.page-toolbar--fold-row.is-collapsed:not(:focus-within):not(:has(input:not(:placeholder-shown))):not(:has(.\\:popover-open)) > :is(.page-toolbar__center, .page-toolbar__actions, .page-toolbar__tools)',
-      'Faltzeile unter dem Popover-Polyfill: derselbe Fall wie oben'],
-  ]);
-  const hidden = [];
-  for (const { file, src } of CSS) {
-    for (const rule of eachRule(src)) {
-      if (!/(?:^|;|\s)opacity\s*:\s*0(?![.\d])/.test(rule.body)) continue;
-      // Kommas in Klammern (`:is(a, b)`) trennen keine Selektoren.
-      for (const part of rule.selector.split(/,(?![^(]*\))/).map((x) => x.trim().replace(/\s+/g, ' '))) {
-        if (!/(?:__actions|row-actions|row-action)(?![\w-])/.test(part)) continue;
-        if (NOT_ROW_ACTIONS.has(part)) continue;
-        hidden.push(`${file}: ${part}${rule.at.length ? `  [${rule.at.join(' ')}]` : ''}`);
-      }
+/**
+ * Jedes Suchfeld aus renderPageSearch ist mit derselben id verdrahtet. Die
+ * Kapsel bringt einen Loeschen-Knopf mit, der `hidden` startet; nur
+ * wirePageSearch blendet ihn beim Tippen ein, und page-search.css unterdrueckt
+ * das native Kreuz (Kalender-Suche, Codex an #1478).
+ * @param {string} src
+ * @param {string} file
+ */
+function scanSearchUnwired(src, file) {
+  if (file.endsWith('page-search.ts')) return [];
+  const ids = (/** @type {RegExp} */ re) => [...src.matchAll(re)].map((m) => m[1].trim());
+  const wired = new Set(ids(/wirePageSearch\([^,]+,\s*\{[\s\S]*?\bid:\s*([^,\n}]+)/g));
+  return ids(/renderPageSearch\(\{[\s\S]*?\bid:\s*([^,\n}]+)/g).filter((id) => !wired.has(id)).map((id) => ({ what: id }));
+}
+
+/**
+ * R23 D14 (Kanon D5): "Ein Leerzustand neben dem FAB hat keine zweite
+ * Primaeraktion." Gescannt wird jeder Aufruf von
+ * emptyStateHTML/emptyStateEl/mountEmptyState in einer Seite mit FAB, dessen
+ * Aktion als Objekt-Literal mit `label:` im Aufruf steht: die Aktion traegt
+ * `tone: 'secondary'`. Ausgenommen sind Fehler/kein Treffer (eigener Ton) und
+ * Stellen, deren Kommentar im Aufruf sagt, dass dort KEIN FAB steht. Die
+ * Dokumente bauen ihre Aktionen als Liste: test-control-pages.js.
+ * Gelesen wird die Ordnerseite als Ganzes: FAB und Leerzustand stehen seit dem
+ * Ordnerschnitt in zwei Dateien, je Datei traf die Regel nichts mehr.
+ * @param {string} src
+ */
+function scanEmptyStatePrimary(src) {
+  return emptyStateActions(src).filter(({ body }) => !/tone:\s*'secondary'/.test(body))
+    .map(({ line }) => ({ line, what: 'Primaeraktion im Leerzustand neben dem FAB' }));
+}
+
+/** Die Leerzustand-Aktionen einer Seite mit FAB, die die Regel liest. @param {string} src */
+function emptyStateActions(src) {
+  /** @type {{ line: number, body: string }[]} */
+  const out = [];
+  if (!/createPageFab|pageFabHtml|setPageFabAction|class="page-fab"/.test(src)) return out;
+  for (const m of src.matchAll(/(?:emptyState(?:HTML|El)|mountEmptyState)\((?:[^,()]*,\s*)?\{/g)) {
+    let depth = 0;
+    let j = m.index + m[0].length - 1;
+    for (; j < src.length; j++) {
+      if (src[j] === '{') depth++;
+      else if (src[j] === '}' && --depth === 0) break;
     }
+    const call = src.slice(m.index, j + 1);
+    if (/variant:\s*'(?:error|no-results)'/.test(call) || /kein FAB/.test(call)) continue;
+    const action = /\baction:\s*[^{}]*?(\{[^{}]*?\blabel:[^}]*\})/.exec(call);
+    if (action) out.push({ line: lineOf(src, m.index), body: action[1] });
   }
-  assert.deepEqual(hidden, [], 'Aktions-Traeger, die per opacity: 0 verschwinden - Zeilenaktionen bleiben sichtbar (ignore.md):');
+  // Die Aktion als eigene Konstante, die ein Helfer der Seite an den Leerzustand reicht (Belohnungen).
+  for (const m of src.matchAll(/\bconst action = [^;{]*(\{[^{}]*?\blabel:[^}]*\})/g)) {
+    if (/emptyState/.test(src.slice(m.index, m.index + 600))) out.push({ line: lineOf(src, m.index), body: m[1] });
+  }
+  return out;
+}
+
+/**
+ * R23 N3: der Ziehplatz ist EIN leerer Schlitz (layout.css, `opacity: 1`), das Ziehbild deckend. Eine zweite
+ * Deckung am gezogenen Element machte aus dem Platz wieder ein blasses Duplikat.
+ * @param {string} css
+ */
+function scanDragOpacity(css) {
+  return [...eachRule(css)].filter((r) => /\.sortable-(?:ghost|drag)(?![\w-])(?!\))/.test(r.selector) && /(?:^|[;\s])opacity\s*:(?!\s*1\s*(?:;|$))/.test(r.body))
+    .map((r) => ({ what: r.selector.trim() }));
+}
+
+test('Scanner: footer-inline-style faengt Auto-Rand, Gruppe und Stil am Loeschen-Knopf und laesst die Klassen durch', () => {
+  for (const bad of [
+    '<button style="margin-right:auto">', '<button style="color:red;margin-left: auto">', '<button style="margin-inline-end:auto">',
+    '<div style="display:flex;gap:var(--space-3)">', '<button class="btn btn--danger-outline" id="x" style="color:red">',
+    '<button class="btn" id="bd-delete" style="order:1">', '<button class="btn btn--danger-outline"><i data-lucide="trash-2" aria-hidden="true"></i><span>Weg</span>',
+  ]) assert.equal(scanFooterInlineStyle(bad).length, 1, bad);
+  assert.deepEqual(scanFooterInlineStyle('<div class="modal-panel__footer-group"><button class="btn btn--danger-outline modal-panel__delete"><i data-lucide="trash-2"></i>Weg</button><i style="margin-top:4px"></i></div>'), []);
+});
+
+test('Scanner: danger-ghost faengt Klasse und Regel, laesst Kommentar und danger-outline durch', () => {
+  assert.equal(scanDangerGhost("  variant: 'danger-ghost',", 'a.ts').length, 1);
+  assert.equal(scanDangerGhost('.x .btn--danger-ghost { color: red; }', 'a.css').length, 1);
+  assert.deepEqual(scanDangerGhost("  // danger-ghost gab es bis R24\n variant: 'danger-outline',", 'a.ts'), []);
+});
+
+test('Scanner: toggle-role faengt die Bahn ohne role=switch und die System-Checkbox als Schalter', () => {
+  assert.equal(scanToggleRole('<label class="toggle"><input type="checkbox"></label>').length, 1);
+  assert.equal(scanToggleRole('<div class="form-check"></div><div class="rw-switch"></div>').length, 2);
+  assert.deepEqual(scanToggleRole('<label class="toggle"><input type="checkbox" role="switch"></label>'), []);
+});
+
+test('Scanner: group-title-icon faengt das Zeichen vor dem Zaehlstand und laesst den Winkel durch', () => {
+  const title = (/** @type {string} */ icon) => `<h3 class="list-group__title"><i data-lucide="${icon}"></i>Obst<span class="list-group__count">3</span></h3><i data-lucide="trash-2"></i>`;
+  assert.deepEqual(scanGroupTitleIcon(title('apple')).map((h) => h.what), ['apple']);
+  assert.deepEqual(scanGroupTitleIcon(title('chevron-down')), []);
+});
+
+test('Scanner: search-unwired faengt das Feld ohne Verdrahtung und laesst das verdrahtete durch', () => {
+  const field = "renderPageSearch({\n  id: 'a-search',\n})";
+  assert.deepEqual(scanSearchUnwired(field, 'a.ts').map((h) => h.what), ["'a-search'"]);
+  assert.equal(scanSearchUnwired(`${field}; wirePageSearch(root, { id: 'b-search' })`, 'a.ts').length, 1, 'eine andere id verdrahtet es nicht');
+  assert.deepEqual(scanSearchUnwired(`${field}; wirePageSearch(root, { id: 'a-search' })`, 'a.ts'), []);
+});
+
+test('Scanner: empty-state-primary faengt die Primaeraktion neben dem FAB, laesst secondary, Fehler und Seiten ohne FAB durch', () => {
+  const fab = 'createPageFab(); ';
+  assert.equal(scanEmptyStatePrimary(`${fab}emptyStateHTML({ title: 'x', action: { label: 'y', icon: 'plus' } })`).length, 1);
+  assert.equal(scanEmptyStatePrimary(`${fab}mountEmptyState(el, { title: 'x', action: ro ? null : {\n label: 'y' } })`).length, 1);
+  assert.deepEqual(scanEmptyStatePrimary(`${fab}emptyStateHTML({ title: 'x', action: { label: 'y', tone: 'secondary' } })`), []);
+  assert.deepEqual(scanEmptyStatePrimary(`${fab}emptyStateHTML({ variant: 'error', action: { label: 'y' } })`), []);
+  assert.equal(scanEmptyStatePrimary(`${fab}emptyStateHTML({ title: 'x', action: { icon: 'plus', label: 'y' } })`).length, 1, 'auch wenn label nicht vorn steht');
+  assert.equal(scanEmptyStatePrimary(`${fab}const action = ok ? { label: 'y' } : null;\nemptyState('gift', 'x', action);`).length, 1, 'als Konstante gereicht');
+  assert.deepEqual(scanEmptyStatePrimary("emptyStateHTML({ title: 'x', action: { label: 'y' } })"), [], 'ohne FAB ist die Aktion die primaere');
+});
+
+test('Scanner: drag-opacity faengt eine Deckung an Ziehplatz und Ziehbild und laesst den geteilten Schlitz durch', () => {
+  assert.equal(scanDragOpacity('.kanban-card.sortable-ghost { opacity: 0.4; }').length, 1);
+  assert.equal(scanDragOpacity('.x.sortable-drag { color: red; opacity: .8 }').length, 1);
+  assert.deepEqual(scanDragOpacity('.sortable-ghost { opacity: 1; } .sortable-ghost > * { visibility: hidden; } .w:not(.sortable-ghost) { opacity: 0.5; }'), []);
 });
 
 // ---------------------------------------------------------------------------
@@ -2059,8 +2195,7 @@ const PENDING = {
   // #2152 ist er dort ein `.row-action.list-row__drag` und damit gezaehlt.
   // Gegen den Stand vor R21 rot gesehen: Einkauf (Griff vor dem Mehr-Knopf).
   'row-endzone-order': {},
-  // Bestand: dieselben Verwalter-, Formular- und Kommentarzeilen mit Stift und
-  // Papierkorb wie row-danger-visible; dazu zwei benannte Ausnahmen in
+  // Was bleibt, ist keine Zeile mit zwei Handlungen: zwei benannte Ausnahmen in
   // documents.js - die Leiste der KARTE (renderActions: Auge, Herunterladen;
   // in der Zeile blendet documents.css das Auge aus) und die Werkzeugleiste
   // des Betrachters (wie row-action-count) - und housekeeping.js, wo zwei
@@ -2069,11 +2204,9 @@ const PENDING = {
   // #2152: Tag-Verwalter und Abo-Verwalter fuehren Umbenennen und Loeschen im
   // Mehr-Knopf.
   'row-primary-count': {
-    'public/components/task-detail.js': 1,
-    'public/pages/documents.js': 2,
-    'public/pages/health-fasting.js': 1,
-    'public/pages/housekeeping.js': 1,
-    'public/settings/pages/personal-calendar-subscriptions.js': 1,
+    'public/pages/documents/dialogs/viewer.ts': 1,
+    'public/pages/documents/views/card.ts': 1,
+    'public/pages/housekeeping/views/staff.ts': 1,
   },
   // Leer seit R21: gegen den Stand davor rot gesehen (Rezeptzeile).
   'row-chevron-with-menu': {},
@@ -2090,15 +2223,10 @@ const PENDING = {
   // ueber ihren Mehr-Knopf. R19 Schritt 4: der Kategorien-Verwalter auch.
   // #2152: Tag-Verwalter, Abo-Verwalter, Familie (Mitglied entfernen,
   // Einladung widerrufen) ebenso.
-  'row-danger-visible': {
-    'public/components/task-detail.js': 1,
-    'public/pages/contacts.js': 1,
-    'public/pages/health-fasting.js': 1,
-    'public/pages/health.js': 2,
-    'public/settings/pages/admin-api.js': 1,
-    'public/settings/pages/personal-calendar-subscriptions.js': 1,
-    'public/utils/ingredient-row.js': 1,
-  },
+  // #1800: Kommentare, Fasten-Verlauf, Abos, API-Tokens, Laborwerte und
+  // Einnahmeplan loeschen ueber den Mehr-Knopf. Leer seit der Entscheidung zu
+  // den Eingabezeilen (EXCEPTIONS unten): ab hier ist jede neue rot.
+  'row-danger-visible': {},
   'search-field': {},
   'list-rows': {
     // Die drei Selektoren von `.list-rows` selbst. Kein Markup rendert die
@@ -2111,7 +2239,9 @@ const PENDING = {
   'body-actions': {},
   'cancel-ghost': {},
   'footer-icon-delete': {},
-  'settings-checkbox': {},
+  // Welche Schlagwoerter in den Live-Ordnern frei sind: Auswahl aus einer Menge in der
+  // Haken-Zeile (`toggleRowHtml` ohne Schalter), bis zum Umbau auf lit-html von Hand gebaut.
+  'settings-checkbox': { 'public/settings/pages/documents-live-folders.ts': 1 },
   // Leer seit Runde 5, Schritt 1: die 38 Regeln sind entfernt (je belegt,
   // dass dort kein <i> gerendert wird). Ab hier ist jede neue rot.
   'dead-i-rule': {},
@@ -2131,7 +2261,7 @@ const PENDING = {
   // D4: leer - Breite und Lage der Kopfsuche traegt page-search.css allein.
   'search-width': {},
   // D2: leer seit Runde 7, Schritt 1 - Dialog-Sheet und Mehr-Blatt ziehen
-  // ueber utils/sheet-drag.js.
+  // ueber utils/sheet-drag.ts.
   'sheet-drag': {},
   // --- Runde 14, Bestand 2026-09-28 (g14, z14), nach der Integration (i14). ---
   // D9: leer - die letzten fuenf (documents.js 1, health.js 2,
@@ -2168,46 +2298,81 @@ const PENDING = {
   // Schichtplan meldet "Extra ohne Schichttyp" seit R24 S12 beim Absenden.
   'primary-disabled': {},
   'people-checkbox': {},
+  // --- R22 bis R24, seit R8 (2026-12-28) hier: leer ab Beginn. ---
+  'footer-inline-style': {},
+  'danger-ghost': {},
+  'toggle-role': {},
+  'group-title-icon': {},
+  'search-unwired': {},
+  'empty-state-primary': {},
+  'drag-opacity': {},
 };
 
 const HEAD_SEARCH = headSearchClasses(JS);
 const JS_BY_FILE = new Map(JS.map(({ file, src }) => [file, src]));
 
 const RULES = {
-  'row-action': { files: JS, scan: (s) => scanRowAction(s), canon: '`.row-action` / `.row-action--danger` (utils/row-action.js `rowActionHtml`)' },
+  'row-action': { files: JS, scan: (s) => scanRowAction(s), canon: '`.row-action` / `.row-action--danger` (utils/row-action.ts `rowActionHtml`)' },
   'row-action-name': { files: JS, scan: (s) => scanRowActionName(s), canon: 'aria-label mit Objekt, z. B. `t(\'common.deleteNamed\', { name })`' },
-  'row-action-count': { files: JS, scan: (s) => scanRowActionCount(s), canon: 'hoechstens zwei sichtbare `.row-action` je Zeile, der Rest in `rowMenuHtml()` (utils/row-action.js)' },
+  'row-action-count': { files: JS, scan: (s) => scanRowActionCount(s), canon: 'hoechstens zwei sichtbare `.row-action` je Zeile, der Rest in `rowMenuHtml()` (utils/row-action.ts)' },
   'row-endzone-order': { files: JS, scan: (s) => scanRowEndzoneOrder(s), canon: 'Endzone [eine Handlung][Mehr-Knopf][Griff] - der Griff zuletzt, keine Aktion hinter dem Mehr-Knopf (DESIGN.md D10)' },
   'row-primary-count': { files: JS, scan: (s) => scanRowPrimaryCount(s), canon: 'hoechstens EINE sichtbare Handlung je Zeile, der Rest in `rowMenuHtml()` (DESIGN.md D10)' },
-  'form-novalidate': { files: JS, scan: (s) => scanFormNovalidate(s), canon: '`<form novalidate>` + `reportFieldErrors(constraintErrors(form))` (components/modal.js) - keine Browser-Blase' },
+  'form-novalidate': { files: JS, scan: (s) => scanFormNovalidate(s), canon: '`<form novalidate>` + `reportFieldErrors(constraintErrors(form))` (components/form-feedback.ts) - keine Browser-Blase' },
   'row-chevron-with-menu': { files: JS, scan: (s) => scanRowChevronWithMenu(s), canon: 'Chevron nur an reiner Navigation; eine Zeile mit Mehr-Knopf traegt keinen (DESIGN.md D10)' },
   'row-text-capsule': { files: JS, scan: (s) => scanRowTextCapsule(s), canon: 'Bearbeiten/Loeschen einer Listenzeile = `rowMenuHtml()`, keine beschriftete `.btn`-Kapsel' },
   'row-danger-visible': { files: JS, scan: (s) => scanRowDangerVisible(s), canon: 'Loeschen einer Zeile = Eintrag in `rowMenuHtml()` (`danger: true`), kein sichtbarer Papierkorb' },
-  'search-field': { files: JS, scan: (s) => scanSearchField(s), canon: '`renderPageSearch()` aus utils/page-search.js (gefuellte Kapsel)' },
+  'search-field': { files: JS, scan: (s) => scanSearchField(s), canon: '`renderPageSearch()` aus utils/page-search.ts (gefuellte Kapsel)' },
   'list-rows': { files: [...JS, ...CSS], scan: (s, f) => (f.endsWith('.css') ? scanListRowsCss(s) : scanListRowsJs(s)), canon: '`.row-carrier` (list-row.css)' },
-  'floating-fab': { files: JS, scan: (s) => scanFloatingFab(s), canon: '`page-fab` mit `dockLabel` (utils/fab.js)' },
+  'floating-fab': { files: JS, scan: (s) => scanFloatingFab(s), canon: '`page-fab` mit `dockLabel` (utils/fab.ts)' },
   'body-actions': { files: JS, scan: (s) => scanBodyActions(s), canon: '`.modal-panel__footer` (mountFooter hebt sie an den Blattrand)' },
   'cancel-ghost': { files: JS, scan: (s) => scanCancelGhost(s), canon: 'Abbrechen = `btn btn--secondary` (nie ghost)' },
   'footer-icon-delete': { files: JS, scan: (s) => scanFooterIconDelete(s), canon: 'Loeschen im Dialogfuss = `btn btn--danger-outline` mit Text, links' },
   'settings-checkbox': { files: JS, scan: (s, f) => scanSettingsCheckbox(s, f), canon: '`toggleRowHtml({ ..., control: \'switch\' })`' },
   'dead-i-rule': { files: CSS, scan: (s) => scanDeadIRules(s), canon: 'keine Regel auf `<i>` - Lucide rendert `<svg>`; auf `svg` zielen' },
-  'toolbar-new-btn': { files: [...JS, ...CSS], scan: (s) => scanToolbarNewBtn(s), canon: '`createPageFab({ dockLabel })` (utils/fab.js) - die Shell dockt ihn an' },
+  'toolbar-new-btn': { files: [...JS, ...CSS], scan: (s) => scanToolbarNewBtn(s), canon: '`createPageFab({ dockLabel })` (utils/fab.ts) - die Shell dockt ihn an' },
   'hover-reveal': { files: CSS, scan: (s) => scanHoverReveal(s), canon: 'Aktionen dauerhaft sichtbar, ruhig per Tertiaerfarbe (ignore.md)' },
-  'row-checkbox': { files: JS, scan: (s) => scanRowCheckbox(s), canon: 'Auswahlkreis ersetzt den Statuskreis, Leiste = `setBulkPill()` (utils/bulk-pill.js)' },
-  'segment-indicator': { files: JS, scan: (s, f) => scanSegmentIndicator(s, f), canon: '`attachSegmentIndicator(bar)` bzw. `renderSubTabs({ indicator })` (utils/segment-indicator.js)' },
+  'row-checkbox': { files: JS, scan: (s) => scanRowCheckbox(s), canon: 'Auswahlkreis ersetzt den Statuskreis, Leiste = `setBulkPill()` (utils/bulk-pill.ts)' },
+  'segment-indicator': { files: JS_PAGES, scan: (s, f) => scanSegmentIndicator(s, f), canon: '`attachSegmentIndicator(bar)` bzw. `renderSubTabs({ indicator })` (utils/segment-indicator.ts)' },
   'search-width': { files: CSS.filter((f) => f.file !== 'public/styles/page-search.css'), scan: (s) => scanSearchWidth(s, HEAD_SEARCH), canon: '`--page-search-width` + Center-Slot (page-search.css), keine Modulbreite' },
-  'sheet-drag': { files: JS, scan: (s, f) => scanSheetDrag(s, f), canon: '`wireSheetDrag()` (utils/sheet-drag.js)' },
-  'native-date': { files: JS, scan: (s, f) => scanNativeDate(s, f), canon: '`<yuvomi-datepicker type="date">` (components/datepicker.js)' },
+  'sheet-drag': { files: JS, scan: (s, f) => scanSheetDrag(s, f), canon: '`wireSheetDrag()` (utils/sheet-drag.ts)' },
+  'native-date': { files: JS, scan: (s, f) => scanNativeDate(s, f), canon: '`<yuvomi-datepicker type="date">` (components/datepicker/)' },
   'section-action': { files: JS, scan: (s) => scanSectionAction(s), canon: 'genau EINE `btn--secondary btn--sm` (Icon + Wort) im Abschnittskopf; Nebenaktionen hinter `popover-menu__trigger` mit `<modul>-section-tools` (DESIGN.md D5)' },
   'section-toolbar-create': { files: JS, scan: (s) => scanSectionToolbarCreate(s), canon: 'Erstell-Aktion im Abschnittskopf hinter `popover-menu__trigger`, kein nackter `btn--icon` mit Plus-Icon (DESIGN.md D5)' },
   'action-hook': { files: JS, scan: (s, f) => scanActionHook(s, importedSources(s, f, JS_BY_FILE)), canon: 'jedes `[data-action="x"]` im Listener hat ein `x` im Markup derselben Datei oder eines importierten Moduls (#2119)' },
-  'native-color': { files: JS, scan: (s, f) => scanNativeColor(s, f), canon: '`colorPickerHtml()` + `wireColorPicker()` (utils/color-picker.js) - Familientoene, "Eigene" dahinter (E6)' },
-  'edit-autofocus': { files: JS, scan: (s) => scanEditAutofocus(s), canon: '`initialFocus: \'edit\'` an jedem Dialog, der auch bearbeitet (components/modal.js, R23 D13)' },
+  'native-color': { files: JS, scan: (s, f) => scanNativeColor(s, f), canon: '`colorPickerHtml()` + `wireColorPicker()` (utils/color-picker.ts) - Familientoene, "Eigene" dahinter (E6)' },
+  'edit-autofocus': { files: JS, scan: (s) => scanEditAutofocus(s), canon: '`initialFocus: \'edit\'` an jedem Dialog, der auch bearbeitet (components/modal/, R23 D13)' },
   'advanced-hint': { files: JS, scan: (s, f) => scanAdvancedHint(s, f), canon: '`advancedSection(html, { hint })` - "Weitere Angaben" nennt, was dahinter liegt (Inventar-Muster)' },
   'primary-disabled': { files: JS, scan: (s) => scanPrimaryDisabled(s), canon: 'Primaerknopf immer aktiv, Pruefung beim Absenden (`reportFieldErrors(constraintErrors(form))`)' },
-  'people-checkbox': { files: JS, scan: (s, f) => scanPeopleCheckbox(s, f), canon: '`renderUserMultiSelect()` (components/user-multi-select.js) statt nativer Kaestchen je Person' },
-  'swatch-dialect': { files: JS, scan: (s, f) => scanSwatchDialect(s, f), canon: '`.color-swatch` aus `colorPickerHtml()` (utils/color-picker.js), keine eigene Swatch-Klasse je Modul' },
-  'cta-hook': { files: JS, scan: (s) => scanCtaHook(s), canon: 'eine Leerzustand-Aktion ohne `onClick` traegt einen Haken (`attrs: { \'data-action\' }`, `id`, Klasse), den die Datei bindet (#2210)' },
+  'people-checkbox': { files: JS, scan: (s, f) => scanPeopleCheckbox(s, f), canon: '`renderUserMultiSelect()` (components/user-multi-select.ts) statt nativer Kaestchen je Person' },
+  'swatch-dialect': { files: JS, scan: (s, f) => scanSwatchDialect(s, f), canon: '`.color-swatch` aus `colorPickerHtml()` (utils/color-picker.ts), keine eigene Swatch-Klasse je Modul' },
+  // JS_PAGES: the action and its binding can stand in two parts of a folder page.
+  'cta-hook': { files: JS_PAGES, scan: (s) => scanCtaHook(s), canon: 'eine Leerzustand-Aktion ohne `onClick` traegt einen Haken (`attrs: { \'data-action\' }`, `id`, Klasse), den die Datei bindet (#2210)' },
+  'footer-inline-style': { files: JS, scan: (s) => scanFooterInlineStyle(s), reach: { of: (s) => s.split('btn--danger-outline').length - 1, min: 10 }, canon: '`.modal-panel__delete` / `.modal-panel__footer-start` / `.modal-panel__footer-group` (layout.css), kein Inline-Stil am Dialogfuss' },
+  'danger-ghost': { files: [...JS, ...CSS], scan: (s, f) => scanDangerGhost(s, f), canon: 'Loeschen = `btn--danger-outline` mit Wort' },
+  // settings/ steht mit Absicht draussen: components.ts dort IST der Schalter, den die Dialoge nehmen.
+  'toggle-role': { files: JS.filter(({ file }) => /^public\/(?:(?:pages|components|utils)\/|[^/]+$)/.test(file)), scan: (s) => scanToggleRole(s), reach: { of: (s) => [...s.matchAll(BARE_TOGGLE)].length, min: 3 }, canon: '`formSwitchRowHtml()` (settings/components.ts), eine freistehende Bahn mit role=switch' },
+  'group-title-icon': { files: JS.filter(({ file }) => file.startsWith('public/pages/')), scan: (s) => scanGroupTitleIcon(s), reach: { of: (s) => groupTitles(s).length, min: 5 }, canon: 'ein Gruppentitel ist Wort plus Zaehlstand, hoechstens mit Auf/Zu-Winkel (DESIGN.md)' },
+  // JS_PAGES: Feld und Verdrahtung duerfen in zwei Teilen einer Ordnerseite stehen.
+  'search-unwired': { files: JS_PAGES, scan: (s, f) => scanSearchUnwired(s, f), reach: { of: (s) => s.split('renderPageSearch({').length - 1, min: 10 }, canon: '`wirePageSearch()` mit der id aus `renderPageSearch()` (utils/page-search.ts)' },
+  'empty-state-primary': { files: JS_PAGES.filter(({ file }) => file.startsWith('public/pages/')), scan: (s) => scanEmptyStatePrimary(s), reach: { of: (s) => emptyStateActions(s).length, min: 10 }, canon: 'Leerzustand neben dem FAB: `tone: \'secondary\'`, oder im Aufruf begruenden, dass dort kein FAB steht' },
+  'drag-opacity': { files: CSS, scan: (s) => scanDragOpacity(s), reach: { of: (s) => [...eachRule(s)].filter((r) => /\.sortable-(?:ghost|drag)/.test(r.selector)).length, min: 5 }, canon: '`.sortable-ghost` in layout.css; die Deckung des Ziehbilds gibt utils/sortable.ts zurueck' },
+};
+
+/**
+ * Benannte Ausnahmen, kein Bestand: sie bleiben, weil DESIGN.md sie nennt.
+ * Eine neue Zeile hier braucht dort einen Satz.
+ * @type {Record<string, Record<string, number>>}
+ */
+const EXCEPTIONS = {
+  // D5 gilt neben dem FAB: im Reiter Berichte versteckt syncAddAction() ihn (TAB_CAPS ohne `add`), der
+  // Leerzustand der Statistik ist dort der einzige Weg zum Eintrag. Die Regel liest die Ordnerseite, nicht den Reiter.
+  'empty-state-primary': { 'public/pages/budget/': 1 },
+  // D10: Eingabezeilen im offenen Formular (Telefon und E-Mail am Kontakt, Zutat) behalten ihr
+  // sichtbares x, es nimmt nur eine noch nicht gespeicherte Eingabe weg (Ulas 2026-12-25, #1800).
+  'row-danger-visible': {
+    'public/pages/contacts/dialogs/form-parts.ts': 1,
+    'public/utils/ingredient-row.ts': 1,
+  },
 };
 
 function census(rule) {
@@ -2233,17 +2398,22 @@ if (process.env.CONTROL_DIALECT_DUMP) {
 test('Reichweite: die Scanner laufen ueber die ganze App (JS und CSS)', () => {
   assert.ok(JS.length >= 150, `nur ${JS.length} JS-Dateien gelesen - der Walker ist kaputt`);
   assert.ok(CSS.length >= 40, `nur ${CSS.length} CSS-Dateien gelesen`);
-  assert.ok(JS.some((f) => f.file === 'public/pages/budget.js'));
+  assert.ok(JS.some((f) => f.file === 'public/pages/budget/index.ts'));
   assert.ok(JS.some((f) => f.file.startsWith('public/settings/pages/')));
   assert.deepEqual(Object.keys(PENDING).sort(), Object.keys(RULES).sort());
+  for (const rule of ['toggle-role', 'group-title-icon']) assert.ok(RULES[/** @type {keyof typeof RULES} */ (rule)].files.length > 50, `${rule}: die Suche sieht die Module`);
 });
 
 for (const rule of Object.keys(RULES)) {
   test(`${rule}: kein neuer Abweichler (Kanon: ${RULES[rule].canon})`, () => {
     const pending = PENDING[rule];
+    // Ein Muster, das nichts mehr trifft, ist kein "alles erledigt": was die Regel mustert, muss es geben.
+    const { reach, files } = /** @type {{ files: { src: string }[], reach?: { of: (src: string) => number, min: number } }} */ (RULES[/** @type {keyof typeof RULES} */ (rule)]);
+    const seen = reach ? files.reduce((n, { src }) => n + reach.of(src), 0) : 0;
+    assert.ok(!reach || seen >= reach.min, `Reichweite: die Regel liest nur ${seen} Stellen (mindestens ${reach?.min})`);
     const problems = [];
     for (const [file, hits] of Object.entries(census(rule))) {
-      const allowed = pending[file] ?? 0;
+      const allowed = (pending[file] ?? 0) + (EXCEPTIONS[rule]?.[file] ?? 0);
       if (hits.length > allowed) {
         problems.push(`${file}: ${hits.length} Funde, erlaubt ${allowed}\n    `
           + hits.map((h) => `${h.line ? `:${h.line} ` : ''}${h.what}`).join('\n    '));
@@ -2255,192 +2425,16 @@ for (const rule of Object.keys(RULES)) {
   test(`${rule}: die Ausnahmeliste ist aktuell (sinkt nur; rot = ein Fix wirkt, Integration streicht)`, () => {
     const now = census(rule);
     const stale = [];
-    for (const [file, allowed] of Object.entries(PENDING[rule])) {
+    for (const [file, allowed] of [...Object.entries(PENDING[rule]), ...Object.entries(EXCEPTIONS[rule] ?? {})]) {
       const count = now[file]?.length ?? 0;
       if (count < allowed) stale.push(`${file}: ${allowed} -> ${count}${count === 0 ? ' (Zeile loeschen)' : ''}`);
     }
-    assert.deepEqual(stale, [], `PENDING['${rule}'] nachziehen:\n  ${stale.join('\n  ')}`);
+    assert.deepEqual(stale, [], `PENDING/EXCEPTIONS['${rule}'] nachziehen:\n  ${stale.join('\n  ')}`);
   });
 }
 
-test('Kopfsuche: EINE Breite als Token und EINE Stelle, beides in page-search.css (Re-Critique 2026-09-27, A8 P3-2)', () => {
-  const css = readFileSync(join(PUBLIC, 'styles/page-search.css'), 'utf8');
-  assert.match(css, /--page-search-width:\s*320px/);
-  const desk = [...eachRule(css)].find((r) => r.at.some((a) => /min-width:\s*1024px/.test(a)) && /\.page-toolbar > label\.page-search/.test(r.selector));
-  assert.ok(desk, 'die Desktop-Regel der Kopfsuche fehlt');
-  assert.match(desk.body, /max-width:\s*var\(--page-search-width\)/);
-  assert.match(desk.body, /flex:\s*0 1 var\(--page-search-width\)/);
-  assert.match(desk.body, /margin-inline-start:\s*0/, 'keine Suche am Zeilenende (Notizen, Einstellungen)');
-  // Eigene Regel (F4.2): in einer Liste mit dem :has() fiel ohne :has() auch die Suche selbst.
-  const slot = [...eachRule(css)].find((r) => r.at.some((a) => /min-width:\s*1024px/.test(a)) && /\.page-toolbar__center:has\(> label\.page-search:only-child\)/.test(r.selector));
-  assert.ok(slot, 'ein Wrapper-Slot nur mit der Suche ist dieselbe Stelle');
-  assert.equal(slot.body.replace(/\s+/g, ' '), desk.body.replace(/\s+/g, ' '), 'Slot und Suche teilen dieselbe Breite');
-});
-
-test('jedes Suchfeld aus renderPageSearch ist verdrahtet: wirePageSearch mit derselben id in derselben Datei', () => {
-  // Die Kapsel bringt einen Loeschen-Knopf mit, der `hidden` startet; nur
-  // wirePageSearch blendet ihn beim Tippen ein und leert damit die Suche.
-  // page-search.css unterdrueckt das native Kreuz. Ein Feld mit eigenem
-  // `input`-Listener hat also KEIN Loeschen (Kalender-Suche, Codex an #1478).
-  const idOf = (m) => m[1].trim();
-  const offenders = [];
-  for (const { file, src } of JS) {
-    if (file.endsWith('page-search.js')) continue;
-    const rendered = [...src.matchAll(/renderPageSearch\(\{[\s\S]*?\bid:\s*([^,\n}]+)/g)].map(idOf);
-    if (!rendered.length) continue;
-    const wired = new Set([...src.matchAll(/wirePageSearch\([^,]+,\s*\{[\s\S]*?\bid:\s*([^,\n}]+)/g)].map(idOf));
-    for (const id of rendered) if (!wired.has(id)) offenders.push(`${file}: ${id}`);
-  }
-  assert.ok(JS.some(({ src }) => src.includes('renderPageSearch(')), 'Vorbedingung: der Scanner findet Suchfelder');
-  assert.deepEqual(offenders, []);
-});
-
-test('Dialog-Fussleisten schieben mit logischem Rand: kein Inline-Stil setzt margin-left/right: auto (RTL)', () => {
-  // Der Loeschen-Knopf links in `.modal-panel__footer` rueckt per Auto-Rand von
-  // Abbrechen/Speichern ab. `margin-right: auto` ist in ar/fa der Rand VOR dem
-  // Knopf - er klebte dort neben der Primaeraktion (Codex an #1478). Budget und
-  // Muell nutzten schon `margin-inline-end: auto`.
-  const offenders = [];
-  for (const { file, src } of JS) {
-    src.split('\n').forEach((line, i) => {
-      if (/style="[^"]*margin-(?:left|right)\s*:\s*auto/.test(line)) offenders.push(`${file}:${i + 1}`);
-    });
-  }
-  // Seit R22 (S10) traegt kein Fuss mehr einen Inline-Rand (Guard weiter
-  // unten); die Vorbedingung ist deshalb nur noch, dass der Scanner Inline-Stile
-  // ueberhaupt sieht.
-  assert.ok(JS.some(({ src }) => /style="[^"]*margin[\w-]*\s*:/.test(src)), 'Vorbedingung: der Scanner sieht Inline-Stile');
-  assert.deepEqual(offenders, []);
-});
-
-test('R22 D20: die Formular-Fuesse von Notizen, Kontakten und Geburtstagen tragen keinen Inline-Stil', () => {
-  // Den Anfangsrand des Loeschen-Knopfs haelt seit R16 EINE Regel an
-  // `.modal-panel__delete` (layout.css, gesetzt von decorateFooterDelete) -
-  // das `style="margin-inline-end:auto"` je Modul war ein Rest davon. Die
-  // drei Module dieses Schritts sind frei; die uebrigen (Budget, Abos,
-  // Gesundheit, Entsorgung, Schnelllinks) folgen in ihren Schritten.
-  const offenders = [];
-  for (const { file, src } of JS) {
-    if (!/pages\/(notes|contacts|birthdays)\.js$/.test(file)) continue;
-    src.split('\n').forEach((line, i) => {
-      if (/<button[^>]*(?:modal-delete|cm-delete|bd-delete)[^>]*style="/.test(line)
-        || /btn--danger-outline"[^>]*style="/.test(line)) offenders.push(`${file}:${i + 1}`);
-    });
-  }
-  assert.equal(JS.filter(({ file }) => /pages\/(notes|contacts|birthdays)\.js$/.test(file)).length, 3, 'Vorbedingung: der Scanner sieht die drei Seiten');
-  assert.deepEqual(offenders, []);
-});
-
-test('R22 D9: die Dialog-Fuesse von Budget, Plan und Abos tragen keinen Inline-Stil', () => {
-  // Wie die drei Module aus D20: den Anfangsrand haelt `.modal-panel__delete`
-  // (layout.css), die Gruppe Abbrechen/Speichern `.modal-panel__footer-group`.
-  // Ein `<span>` um das Wort am Loeschen-Knopf blieb mobil sichtbar, weil
-  // decorateFooterDelete nur loses Wort und `.btn__label` zur Wortspanne macht.
-  const PAGES = /pages\/(budget|budget-plans|subscriptions)\.js$/;
-  const offenders = [];
-  for (const { file, src } of JS) {
-    if (!PAGES.test(file)) continue;
-    src.split('\n').forEach((line, i) => {
-      if (/btn--danger-outline"[^>]*style="/.test(line)
-        || /style="[^"]*margin-inline-end\s*:\s*auto/.test(line)
-        || /style="display:flex;gap:var\(--space-\d\)/.test(line)) offenders.push(`${file}:${i + 1}`);
-    });
-    for (const m of src.matchAll(/btn--danger-outline"[^>]*>\s*<i data-lucide="trash-2"[^>]*><\/i><span>/g)) {
-      offenders.push(`${file}: <span> am Loeschen-Wort (${m.index})`);
-    }
-  }
-  assert.equal(JS.filter(({ file }) => PAGES.test(file)).length, 3, 'Vorbedingung: der Scanner sieht die drei Seiten');
-  assert.deepEqual(offenders, []);
-});
-
-test('R22 S10: kein Dialogfuss der App schiebt oder gruppiert per Inline-Stil', () => {
-  // Der Rest nach D9/D12/D20: Entsorgung, Schnelllinks, Aufteilung, Einkauf,
-  // Aufgaben, Mahlzeit, Rezept und Kalender trugen noch je ein
-  // `style="margin-inline-end:auto"` am Loeschen-Knopf oder ein
-  // `style="display:flex;gap:..."` um Abbrechen und Speichern. Den Anfangsrand
-  // geben `.modal-panel__delete` und `.modal-panel__footer-start`, die Gruppe
-  // `.modal-panel__footer-group` (layout.css) - jetzt in JEDEM Skript der App.
-  const offenders = [];
-  for (const { file, src } of JS) {
-    if (!/^public\/(pages|settings|components|utils)\//.test(file)) continue;
-    src.split('\n').forEach((line, i) => {
-      if (/style="[^"]*margin-inline-end\s*:\s*auto/.test(line)
-        || /style="display:flex;gap:var\(--space-\d\)/.test(line)) offenders.push(`${file}:${i + 1}`);
-    });
-  }
-  assert.ok(JS.filter(({ file }) => /^public\/pages\//.test(file)).length > 20, 'Vorbedingung: der Scanner sieht die Seiten');
-  assert.deepEqual(offenders, []);
-  const layout = CSS.find(({ file }) => file === 'public/styles/layout.css')?.src ?? '';
-  const push = [...eachRule(layout)].find((r) => /\.modal-panel__footer > \.modal-panel__footer-start/.test(r.selector));
-  assert.ok(push && /margin-inline-end:\s*auto/.test(push.body), '.modal-panel__footer-start schiebt den Rest ans Ende');
-  // Ohne `:has()` (Firefox 115 an der Untergrenze) verwirft der Browser eine Selektorliste ganz:
-  // der Schub am Loeschen-Knopf steht deshalb in einer Regel ohne `:has()`.
-  const del = [...eachRule(layout)].find((r) => /\.modal-panel__footer > \.modal-panel__delete(?![\w-])/.test(r.selector) && /margin-inline-end:\s*auto/.test(r.body));
-  assert.ok(del && !/:has\(/.test(del.selector), `der Schub am Loeschen-Knopf haengt an keiner :has()-Liste: ${del?.selector}`);
-});
-
-test('R22 D12: die Dialog-Fuesse der Gesundheit und ihres Einstellungsblatts tragen keinen Inline-Stil', () => {
-  // Dieselbe Regel wie D9/D20: den Anfangsrand des Loeschen-Knopfs haelt
-  // `.modal-panel__delete` (layout.css, decorateFooterDelete). Neun Dialoge der
-  // Gesundheit (Messung, Einnahme, Medikament, Befund, Training, Vorsorge,
-  // Naehrwerte, Periode, Tag) und die Vorsorge-Art im Einstellungsblatt
-  // schoben ihn noch je selbst weg.
-  const PAGES = /(pages\/health(?:-fasting)?\.js|settings\/pages\/modules-health\.js)$/;
-  const offenders = [];
-  for (const { file, src } of JS) {
-    if (!PAGES.test(file)) continue;
-    src.split('\n').forEach((line, i) => {
-      if (/btn--danger-outline"[^>]*style="/.test(line)
-        || /style="[^"]*margin-inline-end\s*:\s*auto/.test(line)) offenders.push(`${file}:${i + 1}`);
-    });
-  }
-  assert.equal(JS.filter(({ file }) => PAGES.test(file)).length, 3, 'Vorbedingung: der Scanner sieht die drei Dateien');
-  assert.deepEqual(offenders, []);
-});
-
-test('R24 Loeschen: EINE Form app-weit - `btn--danger-outline` mit Wort, kein `danger-ghost` mehr (G0-Shell-P3-1)', () => {
-  // Bis R24 stand Loeschen in Leseblatt, Detailspalte, Popover und
-  // Notiz-Lesedialog als `danger-ghost` (roter Text ohne Kante), im
-  // Dialogfuss als `danger-outline`: dieselbe Handlung in zwei Gewichten.
-  const offenders = [];
-  for (const { file, src } of JS) {
-    src.split('\n').forEach((line, i) => {
-      if (/danger-ghost/.test(line) && !/^\s*(?:\/\/|\*)/.test(line)) offenders.push(`${file}:${i + 1}`);
-    });
-  }
-  assert.deepEqual(offenders, []);
-  const css = readdirSync(new URL('../public/styles/', import.meta.url)).filter((f) => f.endsWith('.css'))
-    .flatMap((f) => [...eachRule(readFileSync(new URL(`../public/styles/${f}`, import.meta.url), 'utf8'))].map((r) => r.selector));
-  assert.ok(!css.some((sel) => /\.btn--danger-ghost\b/.test(sel)), 'keine Regel fuer `.btn--danger-ghost`');
-  // Der Notiz-Lesedialog schaltet das Gewicht nicht mehr um.
-  const notes = JS.find(({ file }) => file.endsWith('pages/notes.js')).src;
-  const sync = notes.slice(notes.indexOf('function syncFooter(view)'), notes.indexOf('function animatePane('));
-  assert.doesNotMatch(sync, /classList\.toggle\('btn--danger/);
-  assert.match(notes, /<button type="button" class="btn btn--danger-outline" id="note-modal-delete">/);
-});
-
-test('Auswahlkreis: EIN Baustein in der Shell (layout.css), jede Mehrfachauswahl nutzt ihn (R8 H14)', () => {
-  // Aufgaben (R7), Kontakte und Dokumente (R8) waehlen per `.select-circle`.
-  // Modul-CSS laedt nur auf seiner Route - stuende der Kreis dort, braeuchte
-  // jedes weitere Modul eine Kopie, und die Kopien laufen auseinander (so kam
-  // er in Runde 8 zweimal gleichlautend in documents.css und contacts.css an).
-  // Kontextregeln (`.contact-item__select .select-circle:disabled`) bleiben im
-  // Modul; die Form selbst (Selektor BEGINNT mit dem Kreis) wohnt nur in der Shell.
-  const homes = new Set();
-  for (const { file, src } of CSS) {
-    for (const { selector } of eachRule(src)) {
-      if (selector.split(',').some((part) => /^\.select-circle\b/.test(part.trim()))) homes.add(file);
-    }
-  }
-  assert.deepEqual([...homes], ['public/styles/layout.css']);
-  for (const page of ['tasks', 'contacts', 'documents']) {
-    const src = JS.find(({ file }) => file === `public/pages/${page}.js`)?.src ?? '';
-    assert.match(src, /<button type="button" class="select-circle[^"]*"/, `${page}.js waehlt per Auswahlkreis`);
-  }
-});
-
 // ---------------------------------------------------------------------------
-// Die Rueckfrage der Sammelaktions-Pille (utils/bulk-pill.js) als Programm
+// Die Rueckfrage der Sammelaktions-Pille (utils/bulk-pill.ts) als Programm
 //
 // ANLASS (R11, 2026-09-27): die Dokumente-Auswahl zog in die Pille, und dabei
 // ging der Satz verloren, der vor dem Sammel-Loeschen stand - einen Papierkorb
@@ -2486,7 +2480,7 @@ async function withPillDom(run) {
     createElement: (tag) => new PillEl(tag),
   };
   try {
-    const { setBulkPill } = await import('../public/utils/bulk-pill.js');
+    const { setBulkPill } = await import('../public/utils/bulk-pill.ts');
     await run({ setBulkPill, layer });
   } finally {
     globalThis.document = saved;
@@ -2536,442 +2530,24 @@ test('Pillen-Rueckfrage: ohne confirm.detail bleibt die Pille, wie sie war', asy
   });
 });
 
-test('Pillen-Rueckfrage: die Detailzeile nimmt eine ganze Zeile und bricht innen um', () => {
-  // Die Frage bricht nicht innen um (sie schiebt die Wahl in die naechste
-  // Zeile, test:frontend-audit) - die Detailzeile schon: sie ist in manchen
-  // Sprachen laenger als die Pille breit ist. Ohne `white-space: normal` erbte
-  // sie nichts Kappendes, aber auch nichts, das sie haelt; ohne die volle Basis
-  // stuende sie neben der Wahl und quetschte das Paar.
-  const layout = readFileSync(join(PUBLIC, 'styles/layout.css'), 'utf8');
-  const rule = [...eachRule(layout)].find((r) => r.selector.trim() === '.list-bulkbar__detail' && !r.at.length);
-  assert.ok(rule, '.list-bulkbar__detail braucht eine Basisregel in layout.css (Shell-Schicht)');
-  assert.match(rule.body, /flex:\s*1\s+0\s+100%|flex-basis:\s*100%/, 'eine eigene Zeile');
-  assert.match(rule.body, /white-space:\s*normal/, 'bricht innen um');
-  assert.match(rule.body, /font-size:\s*var\(--text-/, 'Schriftgroesse aus den Tokens');
-});
-
-// R23 D8 (Critique 2026-10-24 Q2): EIN Schalter in den Moduldialogen. Bis R23
-// standen drei Bauformen nebeneinander - die nackte `.toggle`-Bahn mit Text
-// rechts (ohne role=switch), `.rw-switch`/`.form-check` als System-Checkbox und
-// der Settings-Schalter. Jetzt: Moduldialoge bauen ihn mit formSwitchRowHtml
-// (settings/components.js, Label links, role=switch). Eine freistehende
-// `.toggle`-Bahn bleibt nur, wo eine Zeile ihren Namen schon traegt (Teilnehmer,
-// Overlay-Feld, Jahr unbekannt) - dann aber mit role=switch.
-test('D8: kein Moduldialog baut einen Schalter von Hand (role=switch, keine System-Checkbox als Schalter)', () => {
-  const files = ALL_FILES.map((path) => ({ path, rel: relative(REPO, path).split(sep).join('/') }))
-    .filter((f) => /^public\/(?:(?:pages|components|utils)\/.*|[^/]+)\.js$/.test(f.rel) && !f.rel.endsWith('.min.js'));
-  assert.ok(files.length > 50, 'die Suche sieht die Module');
-  const offenders = [];
-  for (const { path, rel } of files) {
-    const src = readFileSync(path, 'utf8');
-    for (const m of src.matchAll(/<label class="toggle\b[^"]*"[^>]*>\s*(?:'\s*\+\s*')?<input\b([^>]*)>/g)) {
-      if (!/role="switch"/.test(m[1])) offenders.push(`${rel}: .toggle ohne role=switch`);
-    }
-    for (const m of src.matchAll(/class="(form-check|rw-switch)\b/g)) offenders.push(`${rel}: ${m[1]}`);
-  }
-  assert.deepEqual(offenders, []);
-});
-
-// Critique R23 (N3): EIN Ziehbild. Der Platz an der Zielstelle war je Modul ein
-// 40-%-Abbild der Zeile und das mitgefuehrte Abbild SortableJS' 80 % - die Zeile
-// stand zweimal halb da, und die Nachbarn federten mit `--ease-glass`.
-test('N3: der Ziehplatz ist ein leerer Schlitz, das Ziehbild deckend, die Kurve ohne Feder', () => {
-  const cssFiles = ALL_FILES.filter((f) => f.endsWith('.css'));
-  const ghostRules = [];
-  for (const path of cssFiles) {
-    for (const rule of eachRule(readFileSync(path, 'utf8'))) {
-      if (/\.sortable-(?:ghost|drag)\b/.test(rule.selector) && /(?:^|;)\s*opacity\s*:/.test(rule.body)) {
-        ghostRules.push(`${relative(REPO, path).split(sep).join('/')}: ${rule.selector.trim()}`);
-      }
-    }
-  }
-  assert.deepEqual(ghostRules.sort(), ['public/styles/layout.css: .sortable-ghost'],
-    'die Deckung des Platzes steht EINMAL in layout.css, das Ziehbild traegt keine eigene');
-  const layout = [...eachRule(readFileSync(join(PUBLIC, 'styles/layout.css'), 'utf8'))];
-  const ghost = layout.find((r) => r.selector.trim() === '.sortable-ghost' && !r.at.length);
-  assert.match(ghost.body, /opacity:\s*1\b/);
-  assert.ok(layout.some((r) => r.selector.trim() === '.sortable-ghost > *' && /visibility:\s*hidden/.test(r.body)), 'der Inhalt des Platzes ist unsichtbar');
-  const sortable = readFileSync(join(PUBLIC, 'utils/sortable.js'), 'utf8');
-  assert.match(sortable, /onStart\(\) \{ liftDragImage\(\); \}/, 'die Inline-0.8 von SortableJS wird zurueckgenommen');
-  assert.match(sortable, /clone\.style\.opacity = ''/);
-  assert.match(sortable, /easing: easingToken\('--ease-out'/);
-  assert.doesNotMatch(sortable, /--ease-glass'/);
-});
-
-// Critique R23 (D10, G3/G4): ein Gruppentitel IN einer Liste ist Wort plus
-// Zaehlstand, ohne Zeichen. Einkauf, Vorrat und Inventar stellten das
-// Kategorie- bzw. Ort-Icon davor - gegen den Kanon "Ueberschrift ueber Inhalt"
-// (DESIGN.md, Icon vor dem Titel). Das Icon bleibt im Kategorie-Verwalter und in
-// den Auswahlen. Gelesen wird je Fundstelle von `list-group__title` bis zum
-// Zaehlstand; nur der Auf/Zu-Winkel darf darin stehen.
-test('D10: kein Gruppentitel einer Liste traegt ein Zeichen (nur der Auf/Zu-Winkel)', () => {
-  const files = ALL_FILES.filter((f) => /\/pages\/[^/]+\.js$/.test(f.split(sep).join('/')));
-  const offenders = [];
-  let sites = 0;
-  for (const path of files) {
-    const src = readFileSync(path, 'utf8');
-    for (const m of src.matchAll(/list-group__title/g)) {
-      const rest = src.slice(m.index, m.index + 700);
-      const end = rest.indexOf('list-group__count');
-      if (end < 0) continue;
-      sites += 1;
-      for (const icon of rest.slice(0, end).matchAll(/data-lucide="([^"]+)"/g)) {
-        if (icon[1] !== 'chevron-down') offenders.push(`${relative(REPO, path).split(sep).join('/')}: ${icon[1]}`);
-      }
-    }
-  }
-  assert.ok(sites >= 5, `Vorbedingung: der Scanner sieht die Gruppentitel (${sites})`);
-  assert.deepEqual(offenders, []);
-});
-
-// Critique R23 (G4 "Kategoriebalken drei Bauformen"): die Abo-Aufteilung baute
-// ihren Balken selbst (8px-Literal, --color-surface-3, <i> mit width-Prozent im
-// Modulton, Name abgeschnitten). Jetzt teilt sie Bahn und Fuellung mit der
-// Kategoriezeile von Uebersicht und Statistik.
-test('Kategoriebalken: die Abo-Aufteilung nimmt Bahn und Fuellung der Kategoriezeile (R23)', () => {
-  const subsJs = readFileSync(join(PUBLIC, 'pages/subscriptions.js'), 'utf8');
-  assert.match(subsJs, /class="subscriptions-chart-row__track" aria-hidden="true"><span class="budget-bar-row__fill budget-bar-row__fill--expenses" style="--bar-scale:/);
-  assert.doesNotMatch(subsJs, /<i style="width:/, 'kein eigener Balken per width');
-  const budget = [...eachRule(readFileSync(join(PUBLIC, 'styles/budget.css'), 'utf8'))];
-  const track = budget.find((r) => !r.at.length && /\.budget-bar-row__track\b/.test(r.selector) && /\.subscriptions-chart-row__track\b/.test(r.selector));
-  assert.ok(track, 'eine Regel fuer beide Bahnen');
-  assert.match(track.body, /background-color:\s*var\(--color-fill-well\)/);
-  const subs = [...eachRule(readFileSync(join(PUBLIC, 'styles/subscriptions.css'), 'utf8'))];
-  const own = subs.filter((r) => /\.subscriptions-chart-row__track\b/.test(r.selector) && /(?:height|background)\s*:/.test(r.body));
-  assert.deepEqual(own.map((r) => r.selector.trim()), [], 'keine zweite Bahn in subscriptions.css');
-  const label = subs.find((r) => r.selector.trim() === '.subscriptions-chart-row__label');
-  assert.doesNotMatch(label?.body ?? 'nowrap', /nowrap|ellipsis/, 'der Name bricht um, wie in der Kategoriezeile');
-});
-
-// --------------------------------------------------------------------------
-// R23 S8 (D13, Layout): die Regeln, die eine Breite, eine Spalte oder ein
-// Wechsel einhalten muss. Gemessen im Browser (handoff-8), hier als Form
-// gepinnt, damit sie nicht still zurueckfallen.
-// --------------------------------------------------------------------------
-const readPub = (rel) => readFileSync(join(PUBLIC, rel), 'utf8');
-const rulesOf = (rel) => [...eachRule(readPub(rel))];
-const fnBody = (src, start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start) + start.length));
-
-test('R23 D13: Kanban-Wechsel ohne Zwischenbild - alte Ansicht bleibt, Kopf und Koerper tauschen zusammen', () => {
-  const tasks = readPub('pages/tasks.js');
-  const set = fnBody(tasks, 'function setViewMode(', '\n}\n');
-  assert.doesNotMatch(set, /style\.opacity\s*=\s*'0\.4'/, 'kein Dimmen der alten Ansicht (blasses Zwischenbild, Critique G2)');
-  assert.doesNotMatch(set, /requestAnimationFrame/, 'kein Aufbau ein Bild spaeter');
-  const syncBeforeSwap = set.indexOf('syncViewChrome(container)');
-  assert.ok(syncBeforeSwap > set.indexOf('const swap = '), 'syncViewChrome laeuft nur im Tausch, nicht vor dem Laden');
-  assert.match(set, /syncViewToggle\(container\)/, 'das Segment antwortet sofort');
-  assert.match(set, /loadHistory\(container, \{ beforeRender: swap \}\)/, 'der Verlauf tauscht im selben Task, in dem er zeichnet');
-  assert.match(set, /if \(!swap\(\)\) return;\s*renderTaskList\(container\)/, 'Liste und Brett zeichnen direkt nach dem Tausch');
-});
-
-test('R23 D13 / R24: der Kopf der Aufgaben behaelt seine Form - der Filter haelt im Verlauf nur seinen Platz, angedockter FAB unsichtbar statt weg', () => {
-  const chrome = fnBody(readPub('pages/tasks.js'), 'function syncViewChrome(', '\n}\n');
-  assert.doesNotMatch(chrome, /filterBtn\.hidden\s*=\s*isHistory/, 'der Filterknopf verschwand im Verlauf und schob Segment und Menue');
-  // R24 (G2-Aufgaben-P3-3): nicht mehr ausgegraut (ein totes Werkzeug ohne
-  // Grund), sondern unsichtbar mit gehaltenem Platz.
-  assert.doesNotMatch(chrome, /filterBtn\.disabled\s*=\s*isHistory/, 'ausgegraut stand ein Werkzeug da, das nichts tut');
-  assert.match(chrome, /filterBtn\.classList\.toggle\('is-vacant',\s*isHistory\)/);
-  const vacant = rulesOf('styles/tasks.css').find((r) => r.selector.trim() === '.tasks-toolbar .is-vacant');
-  assert.ok(vacant, 'Regel fuer den gehaltenen Platz fehlt');
-  assert.match(vacant.body, /visibility:\s*hidden/, 'visibility haelt den Platz und nimmt Zeiger, Tab-Folge und Baum');
-  const docked = rulesOf('styles/layout.css').find((r) => r.selector.includes('.is-selecting) .page-fab.page-fab--docked'));
-  assert.ok(docked, 'Regel fuer den angedockten FAB im Auswahlmodus fehlt');
-  assert.ok(docked.at.some((a) => /min-width:\s*1024px/.test(a)), 'nur dort, wo er angedockt ist');
-  assert.match(docked.body, /visibility:\s*hidden/);
-  assert.match(docked.body, /display:\s*inline-flex/, 'er behaelt seinen Platz in der Zeile');
-});
-
-test('R23 D13: ab 1024px gibt die Suche nach, die Aktionen schrumpfen nicht (1024: "+ Aufgabe" ragte 24px hinaus)', () => {
-  const r = rulesOf('styles/layout.css').find((x) => x.selector.trim() === '.page-toolbar__actions'
-    && x.at.some((a) => /min-width:\s*1024px/.test(a)) && /flex-shrink/.test(x.body));
-  assert.ok(r, '.page-toolbar__actions { flex-shrink: 0 } ab 1024px fehlt');
-  assert.match(r.body, /flex-shrink:\s*0/);
-});
-
-test('R23 D13: der Kalender bleibt ab 1600px auf der Inhaltsspalte (Titelkante wie jedes Modul)', () => {
-  const cal = rulesOf('styles/calendar.css').filter((r) => r.at.some((a) => /cal-page \(min-width: 86\.25rem\)/.test(a)));
-  assert.ok(cal.length, 'die Seitenleisten-Abfrage fehlt - der Test liest calendar.css nicht mehr');
-  assert.ok(!cal.some((r) => /--page-inline-pad:\s*var\(--page-gutter\)/.test(r.body)),
-    'Kopf und Rahmen rueckten auf den Seitenrand: Titel bei 1920 auf x 252 statt 430');
-});
-
-test('R23 D13: Einkauf - die Spaltenzuordnung friert beim Laden ein und folgt beim Abhaken nicht dem Ausgleich', () => {
-  const css = rulesOf('styles/shopping.css').find((r) => r.selector.includes('.items-lanes.is-frozen > .list-group[data-lane-break]'));
-  assert.ok(css && /break-before:\s*column/.test(css.body), 'der eingefrorene Umbruch fehlt');
-  assert.ok(css.at.some((a) => /shopping-surface \(min-width: 60rem\)/.test(a)), 'nur in den Spalten');
-  const js = readPub('pages/shopping.js');
-  const mount = fnBody(js, 'function mountItems(', '\n}\n');
-  assert.match(mount, /applyLaneFreeze\(lanes\)/, 'jeder Neubau setzt den gemerkten Umbruch wieder');
-  assert.match(mount, /afterNextPaint\(\)\.then\(\(\) => \{[\s\S]*freezeLanes\(lanes\)/, 'gemessen wird nach dem ersten Bild');
-  assert.match(fnBody(js, 'function syncGroupChrome(', '\n}\n'), /applyLaneFreeze\(/, 'eine geleerte Kategorie gibt den Umbruch weiter');
-  assert.match(fnBody(js, 'async function switchList(', '\n}\n'), /laneBreak = \{ listId: null, key: null \}/, 'Listenwechsel verteilt neu');
-  assert.match(fnBody(js, 'export async function render(', '\n}\n'), /laneBreak = \{ listId: null, key: null \}/, 'Seitenaufbau verteilt neu');
-});
-
-test('R23 D13: am Finger steht der Griff nur im Sortiermodus (Aufgaben, Einkauf)', () => {
-  const r = rulesOf('styles/list-row.css').find((x) => /:is\(\.tasks-page, \.shopping-page\):not\(\.is-sorting\) \.list-row__drag/.test(x.selector));
-  assert.ok(r, 'die Sortiermodus-Regel fehlt');
-  assert.ok(r.at.some((a) => /hover:\s*none/.test(a)), 'nur ohne schwebenden Zeiger');
-  assert.match(r.body, /display:\s*none/);
-  const item = rulesOf('styles/layout.css').find((x) => x.selector.includes('[data-action="sort-mode"]'));
-  assert.ok(item && item.at.some((a) => /hover:\s*hover/.test(a)), 'am Zeiger hat der Menueeintrag keine Wirkung und fehlt');
-  assert.match(readPub('pages/tasks.js'), /action: 'sort-mode'/);
-  assert.match(readPub('pages/shopping.js'), /action: 'sort-mode'/);
-  assert.match(readPub('pages/shopping.js'), /action === 'sort-mode'/);
-  assert.match(readPub('pages/tasks.js'), /case 'sort-mode':/);
-});
-
-test('R23 D13: Wochenplan - Rezepte als Leiste unter dem Plan, unter 72rem der Typ als Zeilenkopf und sieben Tage ab 128px', () => {
-  const rules = rulesOf('styles/meals.css');
-  const layout = rules.find((r) => r.selector.trim() === '.meals-layout' && /container:\s*meals-board/.test(r.body));
-  assert.ok(layout, '.meals-layout misst sich nicht als Flaeche');
-  assert.match(layout.body, /grid-template-columns:\s*minmax\(0, 1fr\)/, 'keine Spalte rechts mehr');
-  // R24 (Critique G3-Mahlzeiten-P2-1): die Leiste FOLGT dem Plan, statt mit
-  // `1fr` an den Fensterboden gedrueckt zu werden (145px leeres Band bei 1440).
-  assert.match(layout.body, /grid-template-rows:\s*minmax\(0, max-content\) auto/, 'die Leiste hat ihre eigene Zeile, direkt unter dem Plan');
-  assert.match(layout.body, /align-content:\s*start/, 'beide Zeilen stehen oben zusammen');
-  assert.doesNotMatch(layout.body, /minmax\(0, 1fr\) auto/, 'die Woche dehnt sich nicht auf die Resthoehe');
-  const narrow = rules.filter((r) => r.at.some((a) => /meals-board \(width < 72rem\)/.test(a)));
-  const grid = narrow.find((r) => r.selector.trim() === '.week-grid');
-  assert.ok(grid && /repeat\(7, minmax\(128px, 1fr\)\)/.test(grid.body), 'sieben Tage mit mindestens 128px');
-  assert.ok(narrow.some((r) => r.selector.trim() === '.week-gutter-label' && /grid-column:\s*1 \/ -1/.test(r.body)), 'der Typ steht ueber seiner Reihe');
-  assert.ok(!rules.some((r) => r.selector.trim() === '.meals-layout' && /320px|272px/.test(r.body)), 'keine Rezeptspalte von 272/320px mehr');
-  const meals = readPub('pages/meals.js');
-  assert.doesNotMatch(fnBody(meals, 'function wireRailToggle(', '\n}\n'), /grid\.scrollWidth > grid\.clientWidth/,
-    'die Leiste klappt nicht mehr von selbst ein - sie nimmt der Woche keine Breite');
-});
-
-test('R24 S13-F1: das Wochenraster ist so hoch wie sein Inhalt (1024x768 ohne Hochscrollen)', () => {
-  // Gemessen vorher bei 1024x768: Woche 684px in 611px Port, die Snack-Reihe
-  // unter der Falz. Hoehen, die nicht aus dem Inhalt kamen: 72px Slot,
-  // Aktionsleiste ohne Knopf (Abstand + Polster), 20px Typzeile, 16er-Polster
-  // in der 128px-Spalte, 32px Seitenpolster unter dem eigenen Scrollport.
-  const rules = rulesOf('styles/meals.css');
-  const board = rules.filter((r) => r.at.length === 1 && /min-width:\s*1024px/.test(r.at[0]));
-  const narrow = rules.filter((r) => r.at.some((a) => /meals-board \(width < 72rem\)/.test(a)));
-  const one = (list, sel) => list.filter((r) => r.selector.trim() === sel).map((r) => r.body).join('\n');
-  assert.match(one(board, '.week-grid .meal-slot'), /min-height:\s*var\(--target-lg\)/, 'am Board traegt der Slot nur die Hoehe seines Plus');
-  assert.match(one(board, '.week-grid .meal-card__open'), /padding:\s*var\(--space-3\) var\(--space-3\) 0/);
-  assert.match(one(board, '.week-grid .meal-card__actions'), /padding:\s*0 var\(--space-3\) var\(--space-3\)/);
-  assert.match(one(board, '.week-grid .meal-card__actions:not(:has(*))'), /margin-top:\s*0/, 'eine Leiste ohne Knopf haelt keinen Abstand');
-  assert.match(one(board, '.meals-layout--rail-hidden'), /padding-block-end:\s*var\(--space-4\)/);
-  assert.doesNotMatch(one(narrow, '.week-gutter-label'), /min-block-size/, 'die Typzeile ist so hoch wie ihr Wort');
-  assert.match(one(narrow, '.week-grid .meal-slot'), /margin-block-start:\s*var\(--space-5\)/);
-  assert.match(one(narrow, '.week-grid .day-header'), /padding-block-start:\s*var\(--space-2\)/);
-});
-
-test('R23 D13: Mahlzeit aus einem Rezept zeigt dessen Zutaten zum Lesen, "Anpassen" macht eigene Zeilen daraus', () => {
-  const meals = readPub('pages/meals.js');
-  const of = fnBody(meals, 'function recipeIngredientsOf(', '\n}\n');
-  assert.match(of, /if \(!meal\?\.recipe_id \|\| meal\.ingredients\?\.length\) return \[\]/, 'nur ohne eigene Zutaten - die Regel des Servers');
-  const build = fnBody(meals, 'function buildModalContent(', '\n}\n');
-  assert.match(build, /recipeIngredientsOf\(isEdit \? meal : null\)/);
-  assert.match(build, /meal-recipe-ingredients__list/);
-  assert.match(build, /id="meal-own-ingredients" hidden/, 'die eigenen Zeilen stehen bereit, verborgen');
-  assert.match(meals, /#meal-recipe-ingredients-edit'\)\?\.addEventListener\('click'/, '"Anpassen" ist verdrahtet');
-  assert.match(fnBody(meals, 'function mealReadHtml(', '\n}\n'), /recipeIngredientsOf\(meal\)/, 'auch die Leseansicht nennt sie');
-});
-
-test('R23 D13: Aufteilung mobil - die offene Gruppensuche nimmt die zweite Zeile, der Mehr-Knopf bleibt beim Titel', () => {
-  const rules = rulesOf('styles/split-expenses.css').filter((r) => r.at.length === 0
-    && r.selector.includes('.split-panel-head.section-toolbar > label.split-search:'));
-  assert.ok(rules.some((r) => r.selector.includes(':focus-within')), 'mit Fokus');
-  assert.ok(rules.some((r) => r.selector.includes(':has(input:not(:placeholder-shown))')), 'mit Begriff');
-  for (const r of rules) assert.match(r.body, /flex:\s*1 0 100%/);
-});
-
-test('R23 D13: Einkauf - Quick-Add meldet einen Artikel ausserhalb des Bilds, die Listenleiste traegt den Anriss', () => {
-  const js = readPub('pages/shopping.js');
-  assert.match(fnBody(js, 'function announceAddedOutOfSight(', '\n}\n'), /if \(inSight\) return;/, 'kein Toast je Artikel, wenn die Zeile im Bild steht');
-  assert.match(js, /announceAddedOutOfSight\(container, data\.data\)/);
-  assert.match(fnBody(js, 'function renderTabs(', '\n}\n'), /wireScrollFade\(bar\)/);
-});
-
-/*
- * R23 D14 (Kanon D5): "Ein Leerzustand neben dem FAB hat keine zweite
- * Primaeraktion." Der Kanon stand seit 2026-10-16 in DESIGN.md, ein Guard fehlte -
- * die Critique vom 24.10. fand den Primaerknopf trotzdem in Einkauf, Dokumente,
- * Aufgaben, Notizen, Kontakten, Budget, Rezepten. Gescannt wird jeder Aufruf von
- * emptyStateHTML/emptyStateEl/mountEmptyState in einer Seite mit FAB, dessen
- * Aktion als Objekt-Literal mit `label:` im Aufruf steht: die Aktion traegt
- * `tone: 'secondary'`. Ausgenommen sind Fehler/kein Treffer (eigener Ton) und
- * Stellen, deren Kommentar im Aufruf sagt, dass dort KEIN FAB steht.
- */
-function emptyStateCallsWithPrimary(src) {
-  const out = [];
-  const re = /(?:emptyState(?:HTML|El)|mountEmptyState)\((?:[^,()]*,\s*)?\{/g;
-  let m;
-  while ((m = re.exec(src))) {
-    let depth = 0;
-    let j = m.index + m[0].length - 1;
-    for (; j < src.length; j++) {
-      if (src[j] === '{') depth++;
-      else if (src[j] === '}' && --depth === 0) break;
-    }
-    const call = src.slice(m.index, j + 1);
-    if (/variant:\s*'(?:error|no-results)'/.test(call)) continue;
-    const action = /\baction:\s*[^{}]*?\{\s*label:/.exec(call);
-    if (!action) continue;
-    if (/kein FAB/.test(call)) continue;
-    const body = call.slice(action.index, call.indexOf('}', action.index) + 1);
-    if (!/tone:\s*'secondary'/.test(body)) out.push(src.slice(0, m.index).split('\n').length);
-  }
-  return out;
-}
-
-test('R23 D14: ein Leerzustand neben dem FAB hat keine zweite Primaeraktion', () => {
-  // Proben: positiv und negativ, damit ein blinder Scanner nicht gruen ist.
-  assert.deepEqual(emptyStateCallsWithPrimary("emptyStateHTML({ title: 'x', action: { label: 'y', icon: 'plus' } })"), [1]);
-  assert.deepEqual(emptyStateCallsWithPrimary("emptyStateHTML({ title: 'x', action: { label: 'y', tone: 'secondary' } })"), []);
-  assert.deepEqual(emptyStateCallsWithPrimary("mountEmptyState(el, { title: 'x', action: ro ? null : {\n label: 'y' } })"), [1]);
-  assert.deepEqual(emptyStateCallsWithPrimary("emptyStateHTML({ variant: 'error', action: { label: 'y' } })"), []);
-  const pagesDir = fileURLToPath(new URL('../public/pages/', import.meta.url));
-  const offenders = [];
-  for (const file of readdirSync(pagesDir).filter((f) => f.endsWith('.js'))) {
-    const src = readFileSync(join(pagesDir, file), 'utf8');
-    if (!/createPageFab|pageFabHtml|setPageFabAction|class="page-fab"/.test(src)) continue;
-    for (const line of emptyStateCallsWithPrimary(src)) offenders.push(`${file}:${line}`);
-  }
-  assert.deepEqual(offenders, [], 'Leerzustand mit Primaeraktion neben einem FAB - tone: \'secondary\', oder im Aufruf begruenden, dass dort kein FAB steht');
-  // Die Dokumente bauen ihre Aktionen als Liste mit `variant` (emptyStateFor).
-  const docs = readFileSync(join(pagesDir, 'documents.js'), 'utf8');
-  const empty = docs.slice(docs.indexOf('function emptyStateFor()'), docs.indexOf('function renderEmptyState('));
-  assert.doesNotMatch(empty, /variant: 'primary'/, 'Dokumente: kein Primaerknopf im Leerzustand');
-  assert.match(empty, /t\('documents\.emptyFolderTitle', \{ name: folder\.name \}\)/, 'ein leerer Ordner ist ein Ort, kein Filter ohne Treffer');
-});
-
-// ---------------------------------------------------------------------------
-// R24 S6: Knoepfe, Zeilen, Auswahl (Critique 2026-10-26)
-// ---------------------------------------------------------------------------
-const cssOf = (name) => CSS.find(({ file }) => file === `public/styles/${name}`).src;
-const jsOf = (name) => JS.find(({ file }) => file === name).src;
-const ruleOf = (css, selector, at = null) => [...eachRule(css)]
-  .filter((r) => r.selector.replace(/\/\*[\s\S]*?\*\//g, '').trim() === selector && (at === null || r.at.some((a) => at.test(a))));
-
-test('R24 G0-Shell-P3-2: am Zeiger misst jedes Kopf- und Abschnittswerkzeug 40px, nicht 44 oder 48', () => {
-  const pointer = /min-width:\s*1024px\)\s*and\s*\(hover:\s*hover/;
-  // Der kleine Icon-Knopf (Abschnittskopf Punktestaende/Ausgleich) wie `.btn--sm`.
-  const small = ruleOf(cssOf('layout.css'), '.btn--icon.btn--sm', pointer);
-  assert.equal(small.length, 1, '`.btn--icon.btn--sm` hat am Zeiger eine eigene Hoehe');
-  assert.match(small[0].body, /min-height:\s*var\(--target-md\)/);
-  assert.match(small[0].body, /min-width:\s*var\(--target-md\)/);
-  // Die Personenwahl im Gesundheitskopf.
-  const person = ruleOf(cssOf('health.css'), '.health-toolbar__person .health-person-switcher__trigger', pointer);
-  assert.equal(person.length, 1, 'Personenwahl im Kopf: eigene Zeiger-Hoehe');
-  assert.match(person[0].body, /min-height:\s*var\(--target-md\)/);
-  // "Auschecken" der Haushaltshilfe nimmt die Hoehe von `.btn`, keine eigene.
-  const check = ruleOf(cssOf('housekeeping.css'), '.housekeeping-check-small');
-  assert.ok(check.length && check.every((r) => !/min-height/.test(r.body)), 'kein fester --target-lg am Auschecken-Knopf');
-  // Personen vergleichen im Schichtplan: kein Polster ueber der Untergrenze.
-  const people = ruleOf(cssOf('schedule.css'), '.schedule-overview__people', /hover:\s*hover/);
-  assert.match(people[0]?.body ?? '', /padding-block:\s*0/);
-});
-
-test('R24 G2-Aufgaben-P2-3 / G3-Einkauf-P3-2: die Kapseln der Sammel-Pille messen --target-md, die Pille bleibt', () => {
-  const layout = cssOf('layout.css');
-  const action = ruleOf(layout, '.list-bulkbar__action');
-  assert.equal(action.length, 1);
-  assert.match(action[0].body, /min-height:\s*var\(--target-md\)/);
-  assert.match(action[0].body, /font-size:\s*var\(--text-sm\)/);
-  const pill = ruleOf(layout, '.list-bulkbar')[0];
-  assert.match(pill.body, /min-height:\s*var\(--bulk-pill-height\)/, 'die Pille haelt die Sicherheitszone');
-  assert.match(pill.body, /padding:\s*calc\(\(var\(--bulk-pill-height\) - var\(--target-md\)\) \/ 2 - var\(--space-px\)\)/,
-    'das senkrechte Polster ist der Rest bis zur Pillenhoehe (abzueglich der Glaskante)');
-});
-
-test('R24 G2-Belohnungen-P2-1: eine Anfrage traegt EINE sichtbare Handlung, nie gefuellt; Ablehnen steht im Mehr', () => {
-  const src = jsOf('public/pages/rewards.js');
-  const fn = src.slice(src.indexOf('const rows = state.redemptions.map('), src.indexOf('DER KOPF STEHT AUF DEM GRUND'));
-  assert.match(fn, /<button class="btn btn--secondary btn--sm" type="button" data-decide="fulfill"/);
-  assert.doesNotMatch(fn, /btn--primary/, 'kein Primaerknopf in der Zeile - der Primaer ist der FAB');
-  assert.match(fn, /rowMenuHtml\(\{[\s\S]*?attrs: \{ 'data-decide': 'reject'/, 'Ablehnen ist ein Eintrag im Zeilenmenue');
-  assert.doesNotMatch(fn, /<button class="btn btn--ghost btn--sm" type="button" data-decide="reject"/);
-});
-
-test('R24 G2-Entsorgung-P3-1: eine Vorlage ist ein kleiner Sekundaerknopf, ihre Farbe eine Variable', () => {
-  const src = jsOf('public/pages/waste.js');
-  const fn = src.slice(src.indexOf('function presetButtonHtml('), src.indexOf('function remainingPresetsHtml('));
-  assert.match(fn, /class="btn btn--secondary btn--sm waste-onboarding__preset"/);
-  assert.match(fn, /style="--waste-type-color:\$\{esc\(preset\.color\)\}"/);
-  assert.doesNotMatch(src, /filter-chip waste-onboarding__preset/, 'keine Filter-Optik fuer eine Anlegen-Handlung');
-  assert.doesNotMatch(fn, /style="color:/, 'keine Farbe als Inline-Stil am Zeichen');
-  assert.match(ruleOf(cssOf('waste.css'), '.waste-onboarding__preset svg')[0]?.body ?? '', /color:\s*var\(--waste-type-color/);
-});
-
-test('R24 G5-Kontakte-P3-2 / G3-Rezepte-P3-3: Seltenes steht im Mehr-Menue des Fusses, mit Wort', () => {
-  const view = jsOf('public/components/detail-view.js');
-  assert.match(view, /function footerMoreMenuEl\(actions, close\)/);
-  assert.match(view, /if \(action\.more && folds\)/, 'nur falten, wenn daneben noch etwas steht');
-  assert.match(jsOf('public/pages/contacts.js'), /id: 'contact-detail-export',[\s\S]{0,200}more: true/);
-  assert.match(jsOf('public/pages/recipes.js'), /id: 'recipe-detail-duplicate'[^}]*more: true/);
-});
-
-test('R24 G0-Inv-5 / G4-Notizen-P3-2: die Notizkarte hat den Kartenradius, ihr Checklisten-Ring 20px', () => {
-  const notes = cssOf('notes.css');
-  assert.match(ruleOf(notes, '.note-card')[0].body, /border-radius:\s*var\(--radius-lg\)/);
-  const ring = [...eachRule(notes)].find((r) => /\.note-card \.note-md-box/.test(r.selector));
-  assert.match(ring?.body ?? '', /font-size:\s*var\(--space-5\)/, 'der Ring misst 20px (Haken in em waechst mit)');
-});
-
-test('R24 G0-Shell-P3-3: EIN Etikett (`.tag`) fuer Aufgaben-Tags, Einkaufs-Etiketten, Notiz-Kategorien und Medikamenten-Abzeichen', () => {
-  const tag = ruleOf(cssOf('list-row.css'), '.tag');
-  assert.equal(tag.length, 1);
-  assert.match(tag[0].body, /background:\s*var\(--color-fill-well\)/);
-  assert.match(tag[0].body, /color:\s*var\(--color-text-secondary\)/);
-  assert.match(tag[0].body, /border-radius:\s*var\(--radius-full\)/);
-  const uses = [
-    ['public/pages/tasks.js', /class="tag task-tag task-tag--filter"/],
-    ['public/pages/shopping.js', /class="tag list-row__tag"/],
-    ['public/pages/notes.js', /class="tag note-category-badge/],
-    ['public/pages/dashboard.js', /class="tag note-item__category"/],
-    ['public/pages/health.js', /<span class="tag">/],
-  ];
-  for (const [file, re] of uses) assert.match(jsOf(file), re, file);
-  // Die Module tragen keine eigene Pillenform mehr.
-  for (const [css, sel] of [['tasks.css', '.task-tag'], ['list-row.css', '.list-row__tag'], ['health.css', '.health-med-badge']]) {
-    assert.deepEqual(ruleOf(cssOf(css), sel), [], `${sel}: keine eigene Pillenregel neben .tag`);
-  }
-});
-
-// --------------------------------------------------------------------------
-// R24 S9 Kueche (Critique 2026-10-26, G3): Plan, Karte, Rezepte, Einkauf
-// --------------------------------------------------------------------------
-test('R24 S9: die Rezeptkachel nennt ihre Zutaten, die Leiste beginnt in niedrigen Fenstern eingeklappt', () => {
-  const meals = readPub('pages/meals.js');
-  assert.match(meals, /title\.className = 'recipe-sidebar__title u-section-title'/, 'der Leistentitel ist ein Abschnittstitel (20/600)');
-  assert.match(meals, /meta\.className = 'recipe-sidebar__card-meta';\s*meta\.textContent = t\('meals\.ingredientCount', \{ count \}\)/, 'die Kachel nennt die Zutatenzahl');
-  assert.match(meals, /className: 'recipe-sidebar__thumb'/, 'und traegt ein Bild, wo es eins gibt');
-  assert.match(meals, /let hidden = window\.matchMedia\?\.\('\(max-height: 799px\)'\)\?\.matches \?\? false;/, 'unter 800px Hoehe startet die Leiste eingeklappt');
-});
-
-test('R24 S9: Karte am Board - Titel bis drei Zeilen, beide Zeichen in einem Ton, Tageskopf "Mi 28.10." mit ruhigem Plus', () => {
-  const rules = rulesOf('styles/meals.css');
-  const board = rules.find((r) => r.selector.trim() === '.meal-card__title-text' && r.at.some((a) => /min-width: 1024px/.test(a)) && /line-clamp/.test(r.body));
-  assert.match(board?.body ?? '', /-webkit-line-clamp:\s*3/, 'am Board drei Zeilen statt zwei');
-  const ton = rules.find((r) => r.selector.includes('.meal-card__action-btn--shopping') && r.selector.includes('.meal-card__action-btn--recipe') && !r.at.length);
-  assert.match(ton?.body ?? '', /color:\s*var\(--color-text-secondary\)/, 'Muetze und Wagen ruhen im selben Ton');
-  assert.ok(!rules.some((r) => r.selector.trim() === '.meal-card__action-btn--shopping' && /color:\s*var\(--module-accent\)/.test(r.body)),
-    'der Wagen traegt den Modulton nur unter dem Zeiger');
-  const add = rules.find((r) => r.selector.trim() === '.day-header > .day-add');
-  assert.match(add?.body ?? '', /margin-inline-start:\s*auto/, 'das Plus steht am Ende, Tag und Datum zusammen vorn');
-  assert.match(add?.body ?? '', /color:\s*var\(--color-text-secondary\)/, 'und ruhig, nicht orange');
-  assert.ok(!rules.some((r) => r.selector.trim() === '.day-header__date' && /margin-inline-start:\s*auto/.test(r.body)), 'das Datum rueckt nicht mehr an den Rand');
-});
-
-test('R24 S9: "Diese Woche geplant" steht nur, wenn nicht alle Rezepte geplant sind', () => {
-  const recipes = readPub('pages/recipes.js');
-  assert.match(recipes, /const allPlanned = listedRecipes\(\)\.every\(\(r\) => state\.plannedRecipeIds\.has\(r\.id\)\);/);
-  assert.match(recipes, /if \(state\.plannedRecipeIds\.has\(recipe\.id\) && !allPlanned\)/);
-});
-
-test('R24 S9: der Artikel-Dialog des Einkaufs faltet Preis, Laden, Link, Notiz und holt keine Tastatur', () => {
-  const shopping = readPub('pages/shopping.js');
-  const start = shopping.indexOf('function openItemDetails(');
-  const body = shopping.slice(start, shopping.indexOf('\nfunction ', start + 10));
-  assert.match(body, /initialFocus: 'edit'/, 'Bearbeiten holt am Finger keine Tastatur');
-  assert.match(body, /advancedSection\(itemMoreDetailsHtml\(item, linkPreview\), \{[\s\S]*?hint: t\('shopping\.moreDetailsHint'\)/, '"Weitere Angaben" nennt, was dahinter liegt');
-  assert.match(body, /open: item\.price_cents != null \|\| item\.store_id != null \|\| !!item\.url \|\| !!item\.notes/, 'offen, sobald eines einen Wert traegt');
-  assert.match(body, /class="form-pair form-pair--wide"/, 'die Kategorie steht am Telefon nicht in der halben Zeile');
-  assert.match(shopping, /<option value="\$\{PICK_PLACE\}" disabled selected>\$\{esc\(t\('shopping\.toPantryAllToPlaceholder'\)\)\}<\/option>/,
-    '"Alle nach" steht auf einem Platzhalter, bis jemand waehlt');
+test('Pillen-Rueckfrage: die Bestaetigung wartet laenger als ein Doppeltipp, Abbrechen nicht', async () => {
+  await withPillDom(async (/** @type {any} */ { setBulkPill, layer }) => {
+    setBulkPill({ label: '2 ausgewaehlt', actions: [
+      { label: 'Loeschen', danger: true, confirm: { question: '2 Aufgaben loeschen?' }, onClick() {} },
+    ] });
+    // Beide Kapseln liegen bei 390 und 414px auf derselben Stelle: der zweite Tipp traefe die Bestaetigung.
+    /** @type {[() => void, number][]} */
+    const waits = [];
+    const { setTimeout: later } = globalThis;
+    globalThis.setTimeout = /** @type {any} */ ((/** @type {any} */ fn, /** @type {any} */ ms) => { waits.push([fn, ms]); return 0; });
+    /** @type {any} */
+    let bar;
+    try { bar = openConfirm(layer); } finally { globalThis.setTimeout = later; }
+    const [cancel, confirm] = bar.querySelector('.list-bulkbar__choices').children;
+    assert.deepEqual([Boolean(cancel.disabled), confirm.disabled], [false, true]);
+    assert.equal(waits.length, 1);
+    assert.ok(waits[0][1] >= 250 && waits[0][1] <= 500, `zwischen Doppeltipp und gelesener Antwort: ${waits[0][1]}ms`);
+    waits[0][0]();
+    assert.equal(confirm.disabled, false);
+  });
 });

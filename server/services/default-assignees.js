@@ -1,6 +1,7 @@
 /**
  * Modul: Standard-Personen einer Sync-Quelle (#1897, #1221)
- * Zweck: Die EINE Lese- und Schreibstelle der Join-Tabellen aus Migration 265.
+ * Zweck: Die EINE Lese- und Schreibstelle der Join-Tabellen aus Migration 265
+ *        und 304 (ein eigener Kalender, dessen Personen das Formular vorwaehlt, #3793).
  *        Ein synchronisierter Kalender (Google, CalDAV, iCloud), ein ICS-Abo
  *        und eine CalDAV-Erinnerungsliste tragen je eine MENGE Personen, die
  *        neue Eintraege dieser Quelle bekommen. Die Reihenfolge ist die der
@@ -18,12 +19,14 @@
  */
 
 import { newNonMembers, nonMemberMessage } from './household-members.js';
+import { withTx } from '../db/tx.ts';
 
-// Die drei Quellen und ihre Tabellen. Feste Bezeichner, nie aus einer Anfrage.
+// Die vier Quellen und ihre Tabellen. Feste Bezeichner, nie aus einer Anfrage.
 const KINDS = Object.freeze({
   calendar:     { table: 'external_calendar_assignees', key: 'calendar_id' },
   subscription: { table: 'ics_subscription_assignees',  key: 'subscription_id' },
   reminderList: { table: 'caldav_reminder_assignees',   key: 'selection_id' },
+  localCalendar: { table: 'local_calendar_assignees',   key: 'calendar_id' },
 });
 
 function kindOf(kind) {
@@ -35,7 +38,7 @@ function kindOf(kind) {
 /**
  * Die Standard-Personen EINER Quelle, in der Reihenfolge der Wahl.
  * @param {object} d better-sqlite3 Datenbank-Handle
- * @param {'calendar'|'subscription'|'reminderList'} kind
+ * @param {'calendar'|'subscription'|'reminderList'|'localCalendar'} kind
  * @param {number|null} ownerId Zeile der Elterntabelle
  * @returns {number[]}
  */
@@ -53,7 +56,7 @@ export function readDefaultAssignees(d, kind, ownerId) {
  * je Zeile die Menge zeigen (Einstellungen, Ziel-Auswahl), statt einer Abfrage
  * je Zeile.
  * @param {object} d
- * @param {'calendar'|'subscription'|'reminderList'} kind
+ * @param {'calendar'|'subscription'|'reminderList'|'localCalendar'} kind
  * @returns {Map<number, number[]>} Eltern-Id -> Personen
  */
 export function readAllDefaultAssignees(d, kind) {
@@ -75,19 +78,19 @@ export function readAllDefaultAssignees(d, kind) {
  * Ersetzt die Standard-Personen einer Quelle. Die Aufrufer haben die Ids
  * geprueft (normalizeAssigneeIds, Haushaltsmitglieder); Doppelte fallen hier
  * heraus, die erste Nennung zaehlt.
- * @param {object} d
- * @param {'calendar'|'subscription'|'reminderList'} kind
+ * @param {import('../authorize/index.ts').Database & import('../db/tx.ts').TxDatabase} d
+ * @param {'calendar'|'subscription'|'reminderList'|'localCalendar'} kind
  * @param {number} ownerId
  * @param {number[]} userIds
  */
 export function writeDefaultAssignees(d, kind, ownerId, userIds) {
   const { table, key } = kindOf(kind);
   const ids = [...new Set((userIds ?? []).map(Number))];
-  d.transaction(() => {
+  withTx(d, () => {
     d.prepare(`DELETE FROM ${table} WHERE ${key} = ?`).run(ownerId);
     const ins = d.prepare(`INSERT INTO ${table} (${key}, user_id, position) VALUES (?, ?, ?)`);
     ids.forEach((uid, position) => ins.run(ownerId, uid, position));
-  })();
+  });
 }
 
 /**
@@ -190,7 +193,7 @@ export function validateAssigneeIds(d, body, { stored = [], listField, singleFie
   if (unknown.length) {
     return { present: true, error: `Unknown user ID: ${unknown.join(', ')}.`, reason: 'calendar_assignee_unknown' };
   }
-  const strangers = newNonMembers(parsed.ids, { stored, db: d });
+  const strangers = newNonMembers(d, parsed.ids, { stored });
   if (strangers.length) {
     return { present: true, error: nonMemberMessage(strangers), reason: 'calendar_assignee_not_member' };
   }

@@ -6,7 +6,7 @@
  *        Quick-Add und FAB, neue Liste und das ganze Listenmenue. Der Server
  *        antwortete 403, und das optimistische Abhaken sprang zurueck.
  *
- *        Die Regel (Kopf von public/utils/module-access.js):
+ *        Die Regel (Kopf von public/utils/module-access.ts):
  *          - Der Haken zeigt ZUSTAND und bleibt, als `span role="img"`, dessen
  *            Beschriftung den Zustand nennt - nicht als `disabled`-Knopf.
  *          - Handlungen verschwinden; Wischen und Ziehen haben kein Markup und
@@ -29,15 +29,24 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { eachRule } from './css-rules.js';
+import { sheet, elementOf } from './css-cascade.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
 
-const { installMiniDom, MiniElement } = await import('./mini-dom.js');
+const { installMiniDom, MiniElement, MiniText } = await import('./mini-dom.js');
+const { inLitDocument, litDocument, markupOf, mountedMarkup, nodesMarkup } = await import('./lit-markup.js');
 installMiniDom();
-// Der Einkauf ruft `window.yuvomi.showToast` ohne `?.`.
+// The page draws with lit-html (utils/lit-draw.ts): it renders into a fragment of
+// the target's ownerDocument and hands that fragment over. A mini-dom element
+// takes it as the markup it stands for, as it takes insertAdjacentHTML.
+Object.defineProperty(MiniElement.prototype, 'ownerDocument', { get: () => litDocument, configurable: true });
+const miniAppend = MiniElement.prototype.append;
+MiniElement.prototype.append = function append(/** @type {unknown[]} */ ...nodes) {
+  miniAppend.call(this, ...nodes.map((n) => (typeof n === 'string' || n instanceof MiniElement || n instanceof MiniText ? n : { outerHTML: nodesMarkup([n]) })));
+};
+// Der Einkauf importiert showToast aus utils/toast-show.ts; der Loader-Stub
+// (test-browser-loader.mjs) reicht den Aufruf an dieses window.yuvomi weiter.
 globalThis.window.yuvomi = { showToast() {}, ...globalThis.window.yuvomi };
 globalThis.window.innerWidth = 1280;
 // Ein Desktop-Fenster auch fuer die Medienabfrage: der Wisch-Hinweis fragt
@@ -48,7 +57,7 @@ globalThis.window.matchMedia = (query) => {
   return min ? { matches: globalThis.window.innerWidth >= Number(min[1]), addEventListener() {}, removeEventListener() {} } : matchMedia0(query);
 };
 
-// Die echte Sammel-Pille (utils/bulk-pill.js) setzt Klassen ueber `classList`;
+// Die echte Sammel-Pille (utils/bulk-pill.ts) setzt Klassen ueber `classList`;
 // der Mini-DOM kennt nur das Attribut. Ein duenner Aufsatz darauf, damit das
 // Markup, das sie baut, im `class`-Attribut ankommt und lesbar bleibt.
 Object.defineProperty(MiniElement.prototype, 'classList', {
@@ -70,9 +79,9 @@ Object.defineProperty(MiniElement.prototype, 'classList', {
 const pillenSchicht = Object.assign(new MiniElement('div'), { dataset: {} });
 globalThis.document.getElementById = (id) => (id === 'bulk-pill-layer' ? pillenSchicht : null);
 
-const { setPermissions, clearPermissions } = await import('../public/permissions.js');
-const { __test: shopping } = await import('../public/pages/shopping.js');
-const { __test: pantry } = await import('../public/pages/pantry.js');
+const { setPermissions, clearPermissions } = await import('../public/permissions.ts');
+const { __test: shopping } = await import('../public/pages/shopping/index.ts');
+const { __test: pantry } = await import('../public/pages/pantry/index.ts');
 
 async function withAccess(modules, fn) {
   setPermissions({ admin: false, modules, widgets: {}, capabilities: {} });
@@ -109,7 +118,8 @@ async function aufrufe(fn, antworten = {}) {
 function modalMitschnitt(fn) {
   const geoeffnet = [];
   const zuvor = globalThis.__openModal;
-  globalThis.__openModal = (opts) => { geoeffnet.push(opts); };
+  // Ein Dialog, der mit `mount` zeichnet (lit-html), liefert sein Markup als `content` mit.
+  globalThis.__openModal = (opts) => { geoeffnet.push({ ...opts, content: mountedMarkup(opts) }); };
   try {
     fn();
   } finally {
@@ -179,8 +189,9 @@ function klick({ aktion = null, id = 1, checked = 0, zeile = null } = {}) {
 
 test('Zeile bei `read`: der Haken bleibt als Zeichen, jede Handlung geht', async () => {
   zustand();
-  const html = await withAccess(LESEN, () => shopping.renderItem(artikel()));
-  assert.match(html, /<span class="item-check item-check--static\s*"\s+role="img"/);
+  const html = await withAccess(LESEN, () => markupOf(shopping.renderItem(artikel())));
+  // lit setzt gebundene Attribute hinter die festen: die Reihenfolge ist frei.
+  assert.match(html, /<span(?=[^>]*\bclass="item-check item-check--static\s*")(?=[^>]*\brole="img")[^>]*>/);
   assert.match(html, /aria-label="Milch: shopping\.itemStateOpen"/, 'die Beschriftung nennt den Zustand');
   for (const weg of ['data-action="toggle-item"', 'data-action="delete-item"', 'data-action="reorder-handle"',
     'swipe-reveal', 'shopping.markDoneLabel', 'data-lucide="pencil"']) {
@@ -192,7 +203,7 @@ test('Zeile bei `read`: der Haken bleibt als Zeichen, jede Handlung geht', async
 
 test('Zeile mit Schreibrecht (Gegenfall): Knopf, Griff, Bearbeiten, Loeschen, Wischflaechen', async () => {
   zustand();
-  const html = await withAccess(SCHREIBEN, () => shopping.renderItem(artikel()));
+  const html = await withAccess(SCHREIBEN, () => markupOf(shopping.renderItem(artikel())));
   for (const da of ['data-action="toggle-item"', 'data-action="delete-item"', 'data-action="reorder-handle"',
     'data-action="item-details"', 'swipe-reveal--done', 'swipe-reveal--delete']) {
     assert.ok(html.includes(da), `${da} fehlt - dann misst der Lesefall nichts`);
@@ -202,7 +213,7 @@ test('Zeile mit Schreibrecht (Gegenfall): Knopf, Griff, Bearbeiten, Loeschen, Wi
 
 test('Zeile bei `read`: ein abgehakter Artikel zeigt den Haken gesetzt und sagt es', async () => {
   zustand();
-  const html = await withAccess(LESEN, () => shopping.renderItem(artikel({ is_checked: 1 })));
+  const html = await withAccess(LESEN, () => markupOf(shopping.renderItem(artikel({ is_checked: 1 }))));
   assert.match(html, /item-check--static item-check--checked/);
   assert.match(html, /aria-label="Milch: shopping\.itemStateChecked"/);
 });
@@ -210,14 +221,14 @@ test('Zeile bei `read`: ein abgehakter Artikel zeigt den Haken gesetzt und sagt 
 test('Leseansicht-Knopf folgt dem Datensatz: nur, wo Preis, Laden, Link oder Notiz stehen', async () => {
   zustand();
   await withAccess(LESEN, () => {
-    assert.doesNotMatch(shopping.renderItem(artikel()), /data-action="item-details"/,
+    assert.doesNotMatch(markupOf(shopping.renderItem(artikel())), /data-action="item-details"/,
       'Name, Menge und Kategorie zeigt die Zeile selbst - der Knopf saehe nichts Neues');
     for (const feld of [{ notes: 'laktosefrei' }, { url: 'https://example.org' }, { price_cents: 129 }, { store_id: 9 }]) {
-      const html = shopping.renderItem(artikel(feld));
+      const html = markupOf(shopping.renderItem(artikel(feld)));
       assert.match(html, /data-action="item-details"/, `${Object.keys(feld)[0]} steht nur im Editor`);
       assert.match(html, /data-lucide="info"/, 'kein Stift: der Knopf oeffnet nichts zum Bearbeiten');
     }
-    assert.doesNotMatch(shopping.renderItem(artikel({ store_id: 404 })), /data-action="item-details"/,
+    assert.doesNotMatch(markupOf(shopping.renderItem(artikel({ store_id: 404 }))), /data-action="item-details"/,
       'ein Laden, den es nicht mehr gibt, ist kein Wert');
   });
 });
@@ -228,22 +239,37 @@ test('Leseansicht-Knopf folgt dem Datensatz: nur, wo Preis, Laden, Link oder Not
 
 test('Leseansicht zeigt alles, was der Editor zeigt, und keine Eingabe', () => {
   zustand();
-  const html = shopping.itemReadHtml(artikel({
+  const html = markupOf(shopping.itemReadMarkup(artikel({
     price_cents: 129, store_id: 9, url: 'https://example.org/milch', notes: 'laktosefrei',
-  }));
+  })));
   for (const wert of ['2 l', 'Sonstiges', 'Wochenmarkt', 'laktosefrei',
     'href="https://example.org/milch"', 'shopping.priceLabel']) {
     assert.ok(html.includes(wert), `${wert} fehlt in der Leseansicht`);
   }
   assert.doesNotMatch(html, /<(input|textarea|select|button|form)\b/, 'Leseansicht, kein gesperrtes Formular');
-  const leer = shopping.itemReadHtml(artikel({ quantity: null }));
+  const leer = markupOf(shopping.itemReadMarkup(artikel({ quantity: null })));
   assert.doesNotMatch(leer, /shopping\.itemQtyLabel|shopping\.priceLabel|shopping\.storeLabel|shopping\.urlLabel|shopping\.notesLabel/,
     'ein leeres Feld bekommt keine Zeile');
 });
 
+test('the read view draws the icon chosen for the category, and the default without one (#1991)', async () => {
+  const { state } = await import('../public/pages/shopping/state.ts');
+  const before = state.categories;
+  const icon = () => /data-lucide="([^"]+)"[^>]*><\/i>\s*<div[^>]*>\s*<span[^>]*>shopping\.categoryLabel/
+    .exec(markupOf(shopping.itemReadMarkup(artikel({ category: 'Camping' }))))?.[1];
+  try {
+    state.categories = [{ id: 1, name: 'Camping', icon: 'tent' }];
+    assert.equal(icon(), 'tent');
+    state.categories = [];
+    assert.equal(icon(), 'tag', 'an item whose category is gone');
+  } finally {
+    state.categories = before;
+  }
+});
+
 test('Leseansicht: ein Link ohne http(s) wird nicht zum Link', () => {
   zustand();
-  const html = shopping.itemReadHtml(artikel({ url: 'javascript:alert(1)' }));
+  const html = markupOf(shopping.itemReadMarkup(artikel({ url: 'javascript:alert(1)' })));
   assert.doesNotMatch(html, /href=/);
   assert.match(html, /javascript:alert\(1\)/, 'der Wert steht trotzdem da - als Text');
 });
@@ -605,7 +631,7 @@ const knapp = () => ({
 });
 
 test('Vorrat: der Warenkorb der Zeile nur mit Schreibrecht auf den Einkauf', async () => {
-  const zeile = (modules) => withAccess(modules, () => pantry.rowEl(knapp()).outerHTML);
+  const zeile = (modules) => withAccess(modules, () => inLitDocument(() => pantry.rowEl(knapp())).outerHTML);
   assert.match(await zeile({ pantry: 'write', shopping: 'write' }), /pantry-row__cart"/,
     'Gegenfall: ein knapper Artikel traegt den Warenkorb');
   const ohne = await zeile({ pantry: 'write', shopping: 'read' });
@@ -629,12 +655,12 @@ test('Vorrat: der Handler schickt ohne Einkaufsrecht nichts - nicht einmal die L
 /* PR #1673 Review: der Loesch-Wisch der Vorratszeile (R16 2b) kam ohne Frage
  * nach dem Recht. Mit `pantry: read` verschwand die Zeile optimistisch, das
  * DELETE endete im 403, und sie kam mit Fehler zurueck. Regel 3 in
- * utils/module-access.js: kein Panel, keine Verdrahtung. Gegen den Stand davor
+ * utils/module-access.ts: kein Panel, keine Verdrahtung. Gegen den Stand davor
  * rot gelaufen. */
 test('Vorrat: ohne Schreibrecht kein Loeschen-Panel und kein verdrahteter Wisch', async () => {
   const VORRAT_LESEN = { pantry: 'read', shopping: 'write' };
   const VORRAT_SCHREIBEN = { pantry: 'write', shopping: 'write' };
-  const zeile = (modules) => withAccess(modules, () => pantry.rowEl(knapp()));
+  const zeile = (modules) => withAccess(modules, () => inLitDocument(() => pantry.rowEl(knapp())));
 
   const lesend = await zeile(VORRAT_LESEN);
   assert.doesNotMatch(lesend.outerHTML, /swipe-reveal/, 'das Panel verspraeche ein DELETE, das im 403 endet');
@@ -672,7 +698,7 @@ test('Vorrat: ohne Schreibrecht kein Loeschen-Panel und kein verdrahteter Wisch'
  * Loesch-Wisch. Mit `pantry: read` blieben der Stepper, der Bearbeiten-Dialog
  * (aus Liste und Nebenpanel, samt Speichern und Loeschen), das Anlegen aus dem
  * Leerzustand und die Lagerort-Verwaltung stehen - jede Handlung endete im 403.
- * Regeln 2, 7 und 9 in utils/module-access.js. Gegen den Stand davor rot
+ * Regeln 2, 7 und 9 in utils/module-access.ts. Gegen den Stand davor rot
  * gelaufen (dort nur um die Testflaeche in `__test` ergaenzt). */
 const NUR_VORRAT_LESEN = { pantry: 'read', shopping: 'write' };
 const NUR_LESEN = { pantry: 'read', shopping: 'read' };
@@ -706,7 +732,7 @@ function aktionen(el) {
 }
 
 test('Vorrat bei `read`: die Zeile zeigt die Menge, traegt aber weder Stepper noch Bearbeiten', async () => {
-  const knoten = (modules) => withAccess(modules, () => pantry.rowEl(knapp()));
+  const knoten = (modules) => withAccess(modules, () => inLitDocument(() => pantry.rowEl(knapp())));
   const zeile = async (modules) => (await knoten(modules)).outerHTML;
 
   const lesend = await zeile(NUR_VORRAT_LESEN);
@@ -744,8 +770,8 @@ test('Vorrat bei `read`: ein stehen gebliebener Stepper-Knoten schickt keinen PA
     await new Promise((r) => setTimeout(r, 15));
   }, { 'PATCH /pantry/3': { data: { quantity: 2 } } }));
   try {
-    const perHandler = () => pantry.onListClick(listenKlick('increase', 3));
-    const direkt = () => pantry.adjustQuantity(pantry.state.items[0], +1, listenKlick('increase', 3).target.closest('[data-action]').closest('.pantry-row[data-id]'));
+    const perHandler = () => inLitDocument(() => pantry.onListClick(listenKlick('increase', 3)));
+    const direkt = () => inLitDocument(() => pantry.adjustQuantity(pantry.state.items[0], +1, listenKlick('increase', 3).target.closest('[data-action]').closest('.pantry-row[data-id]')));
 
     assert.deepEqual(await schritt(NUR_VORRAT_LESEN, perHandler), [], 'die Positivliste im Handler laesst `increase` nicht durch');
     assert.equal(pantry.intents.size, 0, 'und es entsteht keine optimistische Menge');
@@ -787,8 +813,59 @@ test('Vorrat bei `read`: die Liste oeffnet die Leseansicht, nie den Editor', asy
   }
 });
 
+test('Vorrat bei `read`: kein "Menge entnehmen" (#1891) - weder im Dialog noch als Weg darum herum', async () => {
+  const g = /** @type {any} */ (globalThis);
+  const vorrat = /** @type {any} */ (pantry);
+  const panel = () => {
+    /** @type {Record<string, any>} */
+    const felder = {};
+    return {
+      querySelector: (/** @type {string} */ sel) => { felder[sel] ??= { value: '30', dataset: {}, addEventListener() {} }; return felder[sel]; },
+      querySelectorAll: () => [],
+    };
+  };
+  const zuvor = { open: g.__openModal, close: g.__closeModal };
+  /** @type {any[]} */
+  const dialoge = [];
+  /** @type {string[]} */
+  const geschlossen = [];
+  g.__openModal = (/** @type {any} */ opts) => { dialoge.push(opts); };
+  g.__closeModal = () => { geschlossen.push('close'); return true; };
+  // Der eigene Griff des Entnehmen-Dialogs (openModal, #3059): auch ueber ihn kein Schliessen.
+  const griff = { signal: new AbortController().signal, isOpen: () => true, close: async () => { geschlossen.push('griff'); return true; } };
+  try {
+    vorratZustand([reichlich()]);
+    // Die Leseansicht hat keinen Knopf, also kein Entnehmen.
+    await withAccess(NUR_VORRAT_LESEN, () => pantry.onListClick(listenKlick('details', 7)));
+    assert.match(mountedMarkup(dialoge[0]), /data-view="read"/);
+    assert.doesNotMatch(mountedMarkup(dialoge[0]), /pantry-take/);
+    dialoge.length = 0;
+    // Die zweiten Linien: kein Dialog, kein Schliessen, kein POST.
+    for (const [name, weg] of Object.entries({
+      switchToTake: () => vorrat.switchToTake(vorrat.state.items[0]),
+      openTakeModal: () => vorrat.openTakeModal(vorrat.state.items[0]),
+      submitTake: () => vorrat.submitTake(panel(), vorrat.state.items[0], undefined, griff),
+    })) {
+      const gesendet = await withAccess(NUR_VORRAT_LESEN, () => aufrufe(weg));
+      assert.deepEqual(gesendet, [], `${name}: nichts gesendet`);
+      assert.deepEqual(dialoge, [], `${name}: kein Dialog`);
+    }
+    assert.deepEqual(geschlossen, [], 'auch kein Schliessen eines Dialogs');
+    // Gegenfall: mit Schreibrecht traegt der Editor den Knopf, und das Entnehmen geht raus.
+    await withAccess(VORRAT_VOLL, () => pantry.onListClick(listenKlick('edit', 7)));
+    assert.match(mountedMarkup(dialoge[0]), /id="pantry-take"/);
+    const gesendet = await withAccess(VORRAT_VOLL, () => aufrufe(() => vorrat.submitTake(panel(), vorrat.state.items[0]),
+      { 'POST /pantry/7/take': { data: { data: { ...reichlich(), quantity: 0 }, taken: 3 }, replayed: false } }));
+    assert.deepEqual(gesendet, ['POST /pantry/7/take']);
+  } finally {
+    g.__openModal = zuvor.open;
+    g.__closeModal = zuvor.close;
+    vorratZustand([]);
+  }
+});
+
 test('Vorrat bei `read`: die Leseansicht zeigt alles, was der Editor zeigt', async () => {
-  const html = await withAccess(NUR_VORRAT_LESEN, () => pantry.itemReadHtml(reichlich()));
+  const html = await withAccess(NUR_VORRAT_LESEN, () => markupOf(pantry.itemReadMarkup(reichlich())));
   for (const label of ['quantityLabel', 'locationLabel', 'categoryLabel', 'expiresLabel', 'minQuantityLabel', 'notesLabel']) {
     assert.match(html, new RegExp(`pantry\\.${label}`), `das Feld ${label} fehlt`);
   }
@@ -799,13 +876,13 @@ test('Vorrat bei `read`: die Leseansicht zeigt alles, was der Editor zeigt', asy
   assert.equal((html.match(/class="detail-row[ "]/g) ?? []).length, 6);
 
   // Ohne Wert keine Zeile; der Lagerort nennt „ohne Ort" wie die Auswahl im Editor.
-  const karg = await withAccess(NUR_VORRAT_LESEN, () => pantry.itemReadHtml(knapp()));
+  const karg = await withAccess(NUR_VORRAT_LESEN, () => markupOf(pantry.itemReadMarkup(knapp())));
   assert.doesNotMatch(karg, /pantry\.(expiresLabel|notesLabel)/);
   assert.match(karg, /pantry\.unlocated/);
 
   // Nutzerdaten laufen durch esc().
   const boese = await withAccess(NUR_VORRAT_LESEN,
-    () => pantry.itemReadHtml({ ...reichlich(), notes: '<img src=x onerror=alert(1)>', location_name: '<b>Keller</b>' }));
+    () => markupOf(pantry.itemReadMarkup({ ...reichlich(), notes: '<img src=x onerror=alert(1)>', location_name: '<b>Keller</b>' })));
   assert.doesNotMatch(boese, /<img|<b>/);
 });
 
@@ -822,7 +899,7 @@ test('Vorrat bei `read`: kein Anlegen, kein einladender Leerzustand, keine Lager
     'Knopf, Beschreibung und Hinweis laden zu einer Handlung ein');
   assert.match(await leer(VORRAT_VOLL), /pantry\.emptyAction/, 'Gegenfall');
 
-  // Der Verwalter: als Programm (kein Dialog) und am Ausloeser im Kopf.
+  // Der Verwalter als Programm (kein Dialog); sein Ausloeser im Kopf: test:pantry-page.
   const verwalter = async (modules) => {
     const geoeffnet = [];
     const zuvor = globalThis.__openModal;
@@ -836,58 +913,17 @@ test('Vorrat bei `read`: kein Anlegen, kein einladender Leerzustand, keine Lager
   };
   assert.equal(await verwalter(NUR_VORRAT_LESEN), 0, 'jede Handlung im Verwalter endete im 403');
   assert.equal(await verwalter(VORRAT_VOLL), 1, 'Gegenfall');
-
-  const quelle = readFileSync(new URL('../public/pages/pantry.js', import.meta.url), 'utf8')
-    .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.match(quelle, /\$\{readOnly\(\) \? '' : `<div class="page-toolbar__actions">\s*\$\{pageToolsMenuHtml\(/,
-    'der Ausloeser der Lagerort-Verwaltung steht nur mit Schreibrecht im Kopf (Regel 7)');
-});
-
-test('Vorrat: die Sammel-Pille fragt denselben Riegel wie der Warenkorb', () => {
-  // renderBulkBar() zeichnet in die Shell-Schicht und liest den Seitenzustand;
-  // als Fallback die kommentarfreie Quelle (siehe den Kopf von
-  // test-module-readonly-ui.js), damit die Begruendung den Test nicht haelt.
-  const quelle = readFileSync(new URL('../public/pages/pantry.js', import.meta.url), 'utf8')
-    .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  const koerper = quelle.slice(quelle.indexOf('function renderBulkBar()'), quelle.indexOf('function renderList()'));
-  assert.match(koerper, /if \([^{]*!mayTransferPantryToShopping\(\)\) \{\s*clearBulkPill\(\);\s*return;/,
-    'ohne Einkaufsrecht muss die Pille VOR setBulkPill() verschwinden');
 });
 
 // -------------------------------------------------------------------------
-// Kaskade: das Zeichen lockt nicht
+// Kaskade: das Zeichen lockt nicht (der Haken selbst: test:shopping-page)
 // -------------------------------------------------------------------------
-
-const css = (datei) => [...eachRule(readFileSync(new URL(`../public/styles/${datei}`, import.meta.url), 'utf8'))];
-
-test('CSS: der Hover-Rahmen nimmt das Zeichen aus, Zeiger und Pop sind neutral', () => {
-  const regeln = css('shopping.css');
-  const hover = regeln.filter(({ selector }) => /\.item-check[^,]*:hover::before/.test(selector));
-  assert.ok(hover.length > 0, 'die Hover-Regel des Hakens fehlt');
-  for (const { selector } of hover) {
-    assert.match(selector, /\.item-check:not\(\.item-check--static\):hover::before/,
-      `${selector} traefe auch das Zeichen`);
-  }
-  const statisch = regeln.find(({ selector, at }) => !at.length && selector === '.item-check.item-check--static');
-  assert.ok(statisch, 'die Regel fuer das Zeichen fehlt - (0,2,0), damit sie `.item-check--checked` schlaegt');
-  assert.match(statisch.body, /cursor:\s*default/);
-  // R18: der Pop haengt gar nicht mehr an `.item-check--checked` - die Quittung
-  // startet der Handler (acknowledgeCheck), und das Zeichen hat keinen. Eine
-  // Gegenregel waere tot; dass die Zustandsklasse keine Animation traegt,
-  // haelt test:motion fuer alle Blaetter.
-  assert.ok(!regeln.some(({ selector, body }) => /\.item-check/.test(selector) && /animation(?:-name)?\s*:\s*(?!none)/.test(body)),
-    'kein Haken animiert aus dem Stylesheet heraus');
-  const zeile = regeln.find(({ selector, at }) => !at.length && selector === '.shopping-item.shopping-item--static');
-  assert.match(zeile?.body ?? '', /cursor:\s*default/, 'die Zeile verspraeche sonst ein Antippen');
-});
 
 test('CSS: eine Zeile ohne Geste zeigt keinen Wisch-Chevron', () => {
-  const regeln = css('layout.css');
-  const basis = regeln.findIndex(({ selector, at }) => !at.length && selector === '.swipe-row::after');
-  const statisch = regeln.findIndex(({ selector, at }) => !at.length && selector === '.swipe-row--static::after');
-  assert.ok(basis >= 0 && statisch >= 0);
-  assert.ok(statisch > basis, 'gleiche Spezifitaet - die Ausnahme muss NACH der Basisregel stehen');
-  assert.match(regeln[statisch].body, /content:\s*none/);
+  const zeichen = (/** @type {string} */ klasse) => sheet('layout.css')
+    .value(elementOf(`<li class="${klasse}"></li>`, 'li'), 'content', { pseudo: 'after' });
+  assert.equal(zeichen('swipe-row swipe-row--static'), 'none');
+  assert.ok(![null, 'none'].includes(zeichen('swipe-row')), 'Gegenfall: mit Geste steht er da');
 });
 
 // -------------------------------------------------------------------------
@@ -897,7 +933,7 @@ test('CSS: eine Zeile ohne Geste zeigt keinen Wisch-Chevron', () => {
 /**
  * `render()` als Programm: ein Container, der sein Markup sammelt und die
  * Knoten liefert, nach denen die Seite fragt, dazu die Antworten der Ladewege.
- * Der FAB wird ueber `document.getElementById` gesucht (utils/fab.js) - er ist
+ * Der FAB wird ueber `document.getElementById` gesucht (utils/fab.ts) - er ist
  * nur da, wenn render() ihn wirklich gezeichnet hat, wie im echten DOM.
  */
 async function seite(modules, { search = '', items = [artikel()], lists = [LISTE], closest = () => null } = {}) {
@@ -914,7 +950,10 @@ async function seite(modules, { search = '', items = [artikel()], lists = [LISTE
     '.shopping-item[data-item-id="1"]': treffer, '[data-action="new-list"]': neueListe,
   };
   const c = {
-    replaceChildren() { html = ''; },
+    // The page draws its frame with lit-html into a fragment (utils/lit-draw.ts).
+    ownerDocument: litDocument,
+    replaceChildren(/** @type {unknown[]} */ ...n) { html = nodesMarkup(n); },
+    append(/** @type {unknown[]} */ ...n) { html += nodesMarkup(n); },
     // Nach den Daten raeumt render() alles ausser der Kuechen-Leiste einzeln
     // ab (die Leiste bleibt fuer die View Transition eingehaengt); das
     // Skelett traegt keinen FAB, das gesammelte Markup bleibt aussagekraeftig.
@@ -1023,7 +1062,7 @@ test('Deep-Link ?highlight=: ein abgehakter Treffer klappt den Abschnitt "Abgeha
 
 test('Leseansicht: die Notiz geht durch esc()', () => {
   zustand();
-  const html = shopping.itemReadHtml(artikel({ notes: '<img src=x onerror=alert(1)>' }));
+  const html = markupOf(shopping.itemReadMarkup(artikel({ notes: '<img src=x onerror=alert(1)>' })));
   assert.doesNotMatch(html, /<img/);
   assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
 });
@@ -1038,7 +1077,7 @@ async function inDenVorrat(offen, bestaetigt, ausgang = 'frist') {
   zustand({ items: [artikel({ is_checked: 1 })] });
   let opts;
   const zuvor = globalThis.__openModal;
-  globalThis.__openModal = (o) => { opts = o; };
+  globalThis.__openModal = (o) => { opts = { ...o, content: mountedMarkup(o) }; };
   try {
     await withAccess(offen, () => aufrufe(() => shopping.openPantryTransfer(container())));
   } finally {
@@ -1146,4 +1185,33 @@ test('„In den Vorrat": Rueckgaengig raeumt den Vorrat zurueck und laesst die L
   const ohne = await inDenVorrat(LESEN, LESEN, 'undo');
   assert.deepEqual(ohne.calls, ['POST /pantry/import-shopping', 'POST /pantry/import-shopping/undo'],
     'auch ohne Abraeumen steht das Rueckgaengig');
+});
+
+// -------------------------------------------------------------------------
+// Zeichen in Sicht-Reihenfolge (R22 D22) nach #3319
+// -------------------------------------------------------------------------
+// Hier, weil diese Suite die echte Liste ueber mountItems() zeichnet. draw()
+// materialisiert seit #3319 die Zeichen dessen, was es zeichnet; die
+// Einkaufsliste muss ihre Platzhalter trotzdem behalten, sonst stuenden alle
+// Zeichen wieder im Frame des Wechsels (259 Artikel, 100 ms bei 4x CPU) und
+// drawItemIcons faende kein `i[data-lucide]` mehr.
+
+test('R22 nach #3319: der Neubau der Liste laesst die Zeichen der Zeilen fuer drawItemIcons stehen', async () => {
+  const g = /** @type {any} */ (globalThis);
+  /** @type {unknown[]} */
+  const gescopt = [];
+  // Die gescopte Fassung aus lucide-scope.js; hier nur mitschreiben.
+  g.lucide = { createIcons: Object.assign((/** @type {any} */ opts) => { gescopt.push(opts?.el); }, { scoped: true }) };
+  try {
+    const markup = await withAccess(SCHREIBEN, () => {
+      zustand({ items: [artikel(), artikel({ id: 2, name: 'Brot', sort_order: 1 })] });
+      const ziel = new MiniElement('div');
+      shopping.mountItems(ziel, container());
+      return ziel.innerHTML;
+    });
+    assert.match(markup, /<i [^>]*data-lucide=/, 'die Zeilen tragen ihre Platzhalter');
+    assert.equal(gescopt.length, 0, 'kein createIcons im Neubau - die Zeichen kommen ueber drawItemIcons in Sicht-Reihenfolge');
+  } finally {
+    delete g.lucide;
+  }
 });

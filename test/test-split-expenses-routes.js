@@ -17,7 +17,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 
 const dbmod = await import('../server/db.js');
-const { default: splitRouter } = await import('../server/routes/split-expenses.js');
+const { default: splitRouter } = await import('../server/routes/split-expenses/index.ts');
 const { defaultEmptyBody } = await import('../server/middleware/empty-body.js');
 const { createErrorHandler } = await import('../server/middleware/error-handler.js');
 const db = dbmod.get();
@@ -51,6 +51,9 @@ app.use((req, _res, next) => {
   // unbeschraenkt, damit die uebrigen Faelle unveraendert laufen.
   req.sessionModuleAccess = actor.moduleAccess ?? null;
   req.authScopes = actor.scopes ?? null;
+  // Runs right after the first synchronous part of the route, while a password is hashed.
+  const { meanwhile } = /** @type {any} */ (actor);
+  if (meanwhile) setImmediate(meanwhile);
   next();
 });
 // Der echte Praefix aus server/index.js samt zentralem Fehlerhandler: validateRequest()
@@ -1277,7 +1280,7 @@ test('Buchungslauf: eine faellige Serie bucht dieselben Ledger-Zeilen wie POST /
     assert.equal(e.status, 201, fall.title);
   }
 
-  assert.deepEqual(processDueRecurringExpenses('2026-01-31'), { generated: faelle.length, paused: 0, failed: 0 });
+  assert.deepEqual(processDueRecurringExpenses(db, '2026-01-31'), { generated: faelle.length, paused: 0, failed: 0 });
 
   const zeilen = (where) => db.prepare(`
     SELECT e.title, l.group_id, l.source_type, l.user_id, l.counterparty_id, l.amount_minor, l.currency, l.memo, l.created_by
@@ -1297,7 +1300,7 @@ test('Buchungslauf: eine faellige Serie bucht dieselben Ledger-Zeilen wie POST /
   assert.deepEqual(anteile('e.recurring_rule_id IS NOT NULL'), anteile('e.recurring_rule_id IS NULL'));
 
   // Der Lauf hat den Termin weitergestellt und bucht denselben Tag nicht zweimal.
-  assert.deepEqual(processDueRecurringExpenses('2026-01-31'), { generated: 0, paused: 0, failed: 0 });
+  assert.deepEqual(processDueRecurringExpenses(db, '2026-01-31'), { generated: 0, paused: 0, failed: 0 });
 });
 
 // --------------------------------------------------------------------------
@@ -1343,7 +1346,7 @@ test('Buchungslauf: eine unbuchbare Bestandsserie pausiert sich, die gesunde dan
   const gesund = await serieIn(gid, { title: 'Gesund' });
 
   let ergebnis;
-  assert.doesNotThrow(() => { ergebnis = serienLauf('2026-03-10'); });
+  assert.doesNotThrow(() => { ergebnis = serienLauf(db, '2026-03-10'); });
   assert.deepEqual(ergebnis, { generated: 1, paused: 2, failed: 0 });
   assert.equal(gebucht(gesund), 1);
   assert.equal(serienStand(gesund).next_run_date, '2026-04-10');
@@ -1360,7 +1363,7 @@ test('Buchungslauf: eine unbuchbare Bestandsserie pausiert sich, die gesunde dan
   assert.equal(verlauf.body.data.filter((a) => a.type === 'recurring_auto_paused').length, 2);
 
   // Zweiter Lauf: nichts mehr faellig ausser nichts - er wirft nicht und schreibt keinen zweiten Eintrag.
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 0, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 0, paused: 0, failed: 0 });
   assert.equal(autoPausen(kaputt).length, 1);
 });
 
@@ -1372,7 +1375,7 @@ test('Buchungslauf: wer die Gruppe verlassen hat, wird nicht mehr gebucht - die 
   assert.equal((await call('DELETE', `/groups/${gid}/members/${MGR}`, { actor: { id: OWNER, role: 'member' } })).status, 200);
   const ledgerVorher = db.prepare('SELECT COUNT(*) AS n FROM expense_ledger_entries WHERE group_id = ?').get(gid).n;
 
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 2, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 2, failed: 0 });
   assert.equal(gebucht(bleibt), 1);
   for (const [id, title] of [[beteiligt, 'Beteiligter geht'], [zahlt, 'Zahler geht']]) {
     assert.equal(gebucht(id), 0, title);
@@ -1387,7 +1390,7 @@ test('Buchungslauf: wer die Gruppe verlassen hat, wird nicht mehr gebucht - die 
   // `missed: 'book'`: der Termin vom 10.03. liegt fuer die echte Uhr in der
   // Vergangenheit, und ohne die Angabe ueberspringt Fortsetzen ihn (#1647).
   assert.equal((await call('POST', `/recurring/${beteiligt}/pause`, { actor: { id: OWNER, role: 'member' }, body: { missed: 'book' } })).body.data.paused_at, null);
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(gebucht(beteiligt), 1);
 });
 
@@ -1399,11 +1402,39 @@ test('Buchungslauf: das Konto eines Beteiligten ist geloescht - die Serie pausie
   const ohneIhn = await serieIn(gid, { title: 'Ohne', participants: [OWNER, MEM] });
   db.prepare('DELETE FROM users WHERE id = ?').run(weg);
 
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 1, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 1, failed: 0 });
   assert.equal(gebucht(ohneIhn), 1);
   assert.equal(gebucht(mitIhm), 0);
   assert.ok(serienStand(mitIhm).paused_at);
   assert.deepEqual(autoPausen(mitIhm), [{ actor_id: null, title: 'Mit geloeschtem Konto', reason: 'not_a_member' }]);
+});
+
+test('#3783: a deactivated account gets no new shares - the series pauses and says why, the balances stay', async () => {
+  const gid = await serienGruppe('Lauf-Ehemalig');
+  const former = mkUser('ehemalig3783');
+  assert.equal((await call('POST', `/groups/${gid}/members`, { actor: { id: OWNER, role: 'member' }, body: { user_id: former, role: 'guest' } })).status, 201);
+  const shares = await serieIn(gid, { title: 'Shares', participants: [OWNER, former] });
+  const pays = await serieIn(gid, { title: 'Pays', payer_id: former, participants: [OWNER] });
+  const without = await serieIn(gid, { title: 'Without', participants: [OWNER, MEM] });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 3, paused: 0, failed: 0 });
+  const balance = () => db.prepare('SELECT COUNT(*) AS n, SUM(amount_minor) AS sum FROM expense_ledger_entries WHERE group_id = ? AND user_id = ?').get(gid, former);
+  const before = balance();
+  assert.ok(before.n > 0);
+
+  // What deactivating leaves: the row in the group stays (#1381).
+  db.prepare("UPDATE users SET deactivated_at = '2026-03-20T00:00:00Z' WHERE id = ?").run(former);
+  const reasons = Object.fromEntries((await serienListe(gid)).map((/** @type {any} */ row) => [row.title, row.blocked_reason]));
+  assert.deepEqual(reasons, { Shares: 'former_member', Pays: 'former_member', Without: null });
+
+  assert.deepEqual(serienLauf(db, '2026-04-10'), { generated: 1, paused: 2, failed: 0 });
+  assert.deepEqual([shares, pays, without].map(gebucht), [1, 1, 2]);
+  for (const [id, title] of [[shares, 'Shares'], [pays, 'Pays']]) assert.deepEqual(autoPausen(id), [{ actor_id: null, title, reason: 'former_member' }]);
+  assert.deepEqual(balance(), before);
+
+  // Taking the person out of the split books it again.
+  const actor = { id: OWNER, role: 'member' };
+  assert.equal((await call('PUT', `/recurring/${shares}`, { actor, body: { participants: [OWNER, MEM] } })).status, 200);
+  assert.equal((await serienListe(gid)).find((/** @type {any} */ row) => row.id === shares).blocked_reason, null);
 });
 
 // Die Gegenrichtung: pausiert wird nur, was die SERIE unbuchbar macht. Ein
@@ -1419,13 +1450,13 @@ test('Buchungslauf: ein Programmierfehler pausiert keine Serie und haelt die nae
     return generateRecurringExpense(database, recurring);
   };
 
-  assert.deepEqual(serienLauf('2026-03-10', mitFehler), { generated: 1, paused: 0, failed: 1 });
+  assert.deepEqual(serienLauf(db, '2026-03-10', mitFehler), { generated: 1, paused: 0, failed: 1 });
   assert.equal(gebucht(danach), 1);
   assert.equal(gebucht(trifft), 0);
   assert.deepEqual(serienStand(trifft), { next_run_date: '2026-03-01', paused_at: null }, 'unpausiert, Termin unveraendert');
   assert.deepEqual(autoPausen(trifft), []);
   // Ohne den Fehler holt der naechste Lauf sie nach.
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(gebucht(trifft), 1);
 });
 
@@ -1461,7 +1492,7 @@ const pausiert = async (gid, extra) => {
 const setzeFort = (id, body) => call('POST', `/recurring/${id}/pause`, { actor: { id: OWNER, role: 'member' }, body });
 const fortgesetzt = (id) => db.prepare("SELECT metadata FROM expense_activity WHERE type = 'recurring_resumed' AND entity_id = ? ORDER BY id").all(id).map((r) => JSON.parse(r.metadata));
 // Der Lauf, wie der Scheduler ihn faehrt: ohne Argument, "heute" aus der Zone.
-const stuendlich = (mal) => { let n = 0; for (let i = 0; i < mal; i += 1) n += serienLauf().generated; return n; };
+const stuendlich = (mal) => { let n = 0; for (let i = 0; i < mal; i += 1) n += serienLauf(db).generated; return n; };
 
 test('Fortsetzen: sechs versaeumte Monate werden uebersprungen, kein Lauf bucht die Vergangenheit', async (t) => {
   const gid = await serienGruppe('Fortsetzen-Sechs');
@@ -1550,7 +1581,7 @@ test('Fortsetzen: eine Monatsserie am 31. landet dort, wo der Lauf sie hingezaeh
       // Der Zwilling bucht alles bis gestern; sein naechster Termin ist der
       // erste, der nicht vergangen ist.
       let runden = 0;
-      while (serienLauf(gestern).generated) runden += 1;
+      while (serienLauf(db, gestern).generated) runden += 1;
       const r = await setzeFort(id);
       assert.equal(r.body.data.next_run_date, serienStand(zwilling).next_run_date, `${frequency} ab ${start}`);
       assert.ok(r.body.data.next_run_date >= haushaltsTag(db), `${frequency} ab ${start}: nicht vergangen`);
@@ -1660,7 +1691,7 @@ test('PUT /recurring/:id weist ab, was POST abweist - und laesst die Serie, wie 
 test('PUT /recurring/:id speichert die gepruefte Fassung; gebuchte Ausgaben bleiben, die naechste traegt die neuen Werte', async () => {
   const gid = await serienGruppe('Bearbeiten-Wirkung');
   const id = await serieIn(gid);
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 0, failed: 0 });
   const gebuchteVorher = db.prepare('SELECT id, title, amount_minor, payer_id, updated_at FROM expenses WHERE recurring_rule_id = ?').all(id);
   const ledgerVorher = db.prepare('SELECT * FROM expense_ledger_entries WHERE group_id = ? ORDER BY id').all(gid);
 
@@ -1691,7 +1722,7 @@ test('PUT /recurring/:id speichert die gepruefte Fassung; gebuchte Ausgaben blei
   assert.equal(verlauf.actor_id, OWNER);
   assert.deepEqual(verlauf.metadata, { title: 'Strom und Gas', amount_minor: 3000, currency: 'EUR', amount: '30.00' });
 
-  assert.deepEqual(serienLauf('2026-04-10'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-04-10'), { generated: 1, paused: 0, failed: 0 });
   const neu = db.prepare('SELECT id, title, amount_minor, payer_id, expense_date FROM expenses WHERE recurring_rule_id = ? ORDER BY id DESC LIMIT 1').get(id);
   assert.deepEqual({ ...neu, id: undefined }, { id: undefined, title: 'Strom und Gas', amount_minor: 3000, payer_id: MGR, expense_date: '2026-04-10' });
   assert.deepEqual(
@@ -1716,7 +1747,7 @@ test('PUT /recurring/:id: was fehlt, bleibt stehen - ein fehlendes Datum faellt 
 test('PUT /recurring/:id: der Ankertag folgt dem Datum nur, wenn Datum oder Rhythmus wechseln', async () => {
   const gid = await serienGruppe('Bearbeiten-Anker');
   const id = await serieIn(gid, { next_run_date: '2026-01-31' });
-  assert.deepEqual(serienLauf('2026-01-31'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-01-31'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(serienZeile(id).next_run_date, '2026-02-28');
   assert.equal(serienZeile(id).anchor_day, 31);
 
@@ -1724,7 +1755,7 @@ test('PUT /recurring/:id: der Ankertag folgt dem Datum nur, wenn Datum oder Rhyt
   const nurTitel = await call('PUT', `/recurring/${id}`, { actor: alsOwner, body: { ...GUELTIG, title: 'Miete', next_run_date: '2026-02-28' } });
   assert.equal(nurTitel.status, 200);
   assert.equal(nurTitel.body.data.anchor_day, 31, 'Anker bleibt der 31.');
-  assert.deepEqual(serienLauf('2026-02-28'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-02-28'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(serienZeile(id).next_run_date, '2026-03-31', 'die Serie kehrt auf den 31. zurueck');
 
   const verlegt = await call('PUT', `/recurring/${id}`, { actor: alsOwner, body: { ...GUELTIG, title: 'Miete', next_run_date: '2026-04-15' } });
@@ -1774,7 +1805,7 @@ test('DELETE /recurring/:id: gebuchte Ausgaben, Ledger und Salden bleiben; kein 
   const gid = await serienGruppe('Serie-Loeschen');
   const id = await serieIn(gid);
   const bleibt = await serieIn(gid, { title: 'Bleibt' });
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 2, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 2, paused: 0, failed: 0 });
   const ausgaben = () => db.prepare('SELECT * FROM expenses WHERE group_id = ? ORDER BY id').all(gid);
   const ledger = () => db.prepare('SELECT * FROM expense_ledger_entries WHERE group_id = ? ORDER BY id').all(gid);
   const [ausgabenVorher, ledgerVorher, saldenVorher] = [ausgaben(), ledger(), [...(await netByUser(gid))]];
@@ -1795,7 +1826,7 @@ test('DELETE /recurring/:id: gebuchte Ausgaben, Ledger und Salden bleiben; kein 
   assert.deepEqual(verlauf.metadata, { title: 'Strom', amount_minor: 900, currency: 'EUR', amount: '9.00' });
 
   // Der naechste Termin der geloeschten Serie entsteht nicht mehr.
-  assert.deepEqual(serienLauf('2026-04-10'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-04-10'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(gebucht(id), 1);
   assert.equal((await call('DELETE', `/recurring/${id}`, { actor: alsOwner })).status, 404, 'zweites Loeschen');
 });
@@ -1811,7 +1842,7 @@ test('GET /groups/:id/recurring nennt, warum eine Serie nicht bucht - am heutige
   const grund = async () => Object.fromEntries((await serienListe(gid)).map((row) => [row.title, row.blocked_reason]));
   assert.deepEqual(await grund(), { Gesund: null, Austritt: 'not_a_member', Kaputt: 'split_invalid' });
   // Die Liste sagt dasselbe wie der Lauf.
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 2, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 2, failed: 0 });
   assert.deepEqual(autoPausen(austritt).map((a) => a.reason), ['not_a_member']);
   assert.deepEqual(autoPausen(kaputt).map((a) => a.reason), ['split_invalid']);
   const kaputteZeile = (await serienListe(gid)).find((row) => row.id === kaputt);
@@ -1825,7 +1856,7 @@ test('GET /groups/:id/recurring nennt, warum eine Serie nicht bucht - am heutige
     assert.ok(r.body.data.paused_at, 'Bearbeiten setzt nicht fort');
   }
   assert.equal((await call('POST', `/recurring/${austritt}/pause`, { actor: alsOwner, body: { missed: 'book' } })).body.data.paused_at, null);
-  assert.deepEqual(serienLauf('2026-03-10'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-03-10'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(gebucht(austritt), 1, 'die reparierte Serie bucht wieder');
   void gesund;
 });
@@ -1849,7 +1880,7 @@ test('GET /groups/:id/recurring: eine pausierte Serie nennt, was Fortsetzen uebe
 // --------------------------------------------------------------------------
 // Nacharbeit aus dem Review von #1744.
 // --------------------------------------------------------------------------
-const lauf = (bis) => serienLauf(bis);
+const lauf = (bis) => serienLauf(db, bis);
 const unveraendert = (zeile) => { const { updated_at, ...rest } = zeile; return rest; };
 
 test('PUT /recurring/:id: ein schon gebuchter Termin laesst sich nicht noch einmal ausloesen', async () => {
@@ -2042,7 +2073,9 @@ test('archivierte Gruppe: jede Schreibroute antwortet 409 group_archived und aen
   for (const [wer, actor] of [['Owner', OWNER_ACTOR], ['Manager', MGR_ACTOR], ['Mitglied', MEM_ACTOR], ['Token', TOKEN_ACTOR]]) {
     for (const [name, method, path, body, regel] of routen(actor)) {
       const r = await call(method, path, { actor, body });
-      const erwartet = actor.id === MEM && regel === 'manage' ? 403 : 409;
+      // Ein eingeschraenktes Token legt kein Gastkonto an, in keiner Gruppe.
+      const verwehrt = (actor.id === MEM && regel === 'manage') || (actor === TOKEN_ACTOR && name === 'POST guests');
+      const erwartet = verwehrt ? 403 : 409;
       assert.equal(r.status, erwartet, `${wer}: ${name} -> ${JSON.stringify(r.body)}`);
       if (erwartet === 409) {
         assert.equal(r.body.reason, 'group_archived', `${wer}: ${name}`);
@@ -2110,7 +2143,7 @@ test('Buchungslauf: eine archivierte Gruppe wird weder gebucht noch pausiert; Wi
 
   // Die Luecke: der Lauf sieht fuer die archivierte Gruppe nichts, auch nicht
   // die unbuchbare Serie, die er sonst pausierte; die aktive Gruppe laeuft.
-  assert.deepEqual(serienLauf('2026-06-15'), { generated: 1, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-06-15'), { generated: 1, paused: 0, failed: 0 });
   assert.equal(gebucht(daneben), 1);
   db.prepare('UPDATE recurring_expenses SET paused_at = ? WHERE id = ?').run('2026-06-15T00:00:00Z', daneben);
   for (const id of [serie, kaputt]) {
@@ -2118,7 +2151,7 @@ test('Buchungslauf: eine archivierte Gruppe wird weder gebucht noch pausiert; Wi
     assert.deepEqual(serienStand(id), { next_run_date: '2026-03-10', paused_at: null });
   }
   assert.deepEqual(autoPausen(kaputt), []);
-  assert.deepEqual(serienLauf('2026-06-15'), { generated: 0, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-06-15'), { generated: 0, paused: 0, failed: 0 });
 
   // Wiederherstellen am 15.06.: jede unpausierte Serie steht auf dem ersten
   // Termin ab heute, die pausierte bleibt, wie sie ist.
@@ -2132,13 +2165,13 @@ test('Buchungslauf: eine archivierte Gruppe wird weder gebucht noch pausiert; Wi
   assert.deepEqual(JSON.parse(eintrag.metadata), { skipped: 8 }, 'je Serie vier uebersprungene Termine (Maerz bis Juni)');
 
   // Die Luecke wird nie gebucht: am Tag davor nichts, am 10.07. genau ein Termin.
-  assert.deepEqual(serienLauf('2026-07-09'), { generated: 0, paused: 0, failed: 0 });
+  assert.deepEqual(serienLauf(db, '2026-07-09'), { generated: 0, paused: 0, failed: 0 });
   assert.equal(gebucht(serie), 0);
-  assert.deepEqual(serienLauf('2026-07-10'), { generated: 1, paused: 1, failed: 0 }, 'ein Termin der gesunden Serie, die kaputte pausiert erst jetzt');
+  assert.deepEqual(serienLauf(db, '2026-07-10'), { generated: 1, paused: 1, failed: 0 }, 'ein Termin der gesunden Serie, die kaputte pausiert erst jetzt');
   assert.equal(gebucht(serie), 1);
   assert.equal(db.prepare('SELECT expense_date FROM expenses WHERE recurring_rule_id = ?').get(serie).expense_date, '2026-07-10');
   assert.equal(serienStand(serie).next_run_date, '2026-08-10');
-  assert.equal(serienLauf('2026-07-10').generated, 0, 'kein zweiter Termin aus der Luecke');
+  assert.equal(serienLauf(db, '2026-07-10').generated, 0, 'kein zweiter Termin aus der Luecke');
 });
 
 test('POST /unarchive auf einer aktiven Gruppe: 200, Serien bleiben, wie sie sind', async (t) => {
@@ -2516,6 +2549,260 @@ test('POST expense: a database error is a 500 with a fixed sentence, never a 400
   } finally {
     db.exec('DROP TRIGGER IF EXISTS h_guard_broken');
   }
+});
+
+// Share weights have an upper bound in the schema, and the allocation knows no
+// intermediate value that is not finite: a weight near the end of the number
+// range turned a share into Infinity, and every list of the group failed on it.
+test('shares: the schema bounds the weight on every way that takes one', async () => {
+  const OWNER_A = { id: OWNER, role: 'member' };
+  const gid = (await call('POST', '/groups', { actor: OWNER_A, body: { name: 'Weights', default_currency: 'EUR' } })).body.data.id;
+  await call('POST', `/groups/${gid}/members`, { actor: OWNER_A, body: { user_id: MGR, role: 'guest' } });
+  const count = () => db.prepare('SELECT COUNT(*) AS n FROM expenses').get().n;
+  const before = count();
+  const base = { title: 'Weight', amount: '1.00', currency: 'EUR', split_method: 'shares', payer_id: OWNER, participants: [MGR] };
+  const ok = await call('POST', `/groups/${gid}/expenses`, { actor: OWNER_A, body: { ...base, splits: [{ user_id: MGR, shares: 1_000_000 }] } });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  for (const shares of [1_000_001, 1e308]) {
+    const splits = [{ user_id: MGR, shares }];
+    const refused = {
+      'POST expense': await call('POST', `/groups/${gid}/expenses`, { actor: OWNER_A, body: { ...base, splits } }),
+      'PUT expense': await call('PUT', `/expenses/${ok.body.data.id}`, { actor: OWNER_A, body: whole({ ...base, splits }) }),
+      'POST recurring': await call('POST', `/groups/${gid}/recurring`, { actor: OWNER_A, body: { ...base, frequency: 'monthly', splits } }),
+      'PATCH group': await call('PATCH', `/groups/${gid}`, { actor: OWNER_A, body: { default_split_method: 'shares', default_split_config: splits } }),
+    };
+    for (const [way, r] of Object.entries(refused)) {
+      assert.equal(r.status, 400, `${way} with ${shares}: ${JSON.stringify(r.body)}`);
+      assert.equal(r.body.fields?.[0]?.rule, 'maximum', way);
+    }
+  }
+  assert.equal(count(), before + 1, 'only the allowed one is stored');
+  await call('DELETE', `/expenses/${ok.body.data.id}`, { actor: OWNER_A });
+});
+
+test('a stored share that is not a number of cents leaves the lists of the group readable, and editing repairs it', async () => {
+  const OWNER_A = { id: OWNER, role: 'member' };
+  const group = await call('POST', '/groups', { actor: OWNER_A, body: { name: 'Stored', default_currency: 'EUR' } });
+  const gid = group.body.data.id;
+  await call('POST', `/groups/${gid}/members`, { actor: OWNER_A, body: { user_id: MGR, role: 'guest' } });
+  /** @param {string} title @param {string} amount */
+  const book = async (title, amount) => (await call('POST', `/groups/${gid}/expenses`, {
+    actor: OWNER_A, body: { title, amount, payer_id: OWNER, participants: [MGR] },
+  })).body.data.id;
+  await book('Good', '10.00');
+  const bad = await book('Bad', '1.00');
+  // What the allocation stored before the bound existed.
+  const damage = () => {
+    db.prepare('UPDATE expense_splits SET amount_minor = ? WHERE expense_id = ?').run(Infinity, bad);
+    db.prepare("UPDATE expense_ledger_entries SET amount_minor = ? WHERE source_type = 'expense' AND source_id = ? AND user_id = ?").run(-Infinity, bad, MGR);
+  };
+  damage();
+  /** @param {any[]} a @param {any[]} b */
+  const byUser = (a, b) => a[0] - b[0];
+  const net = async () => {
+    const r = await call('GET', `/groups/${gid}/balances`, { actor: OWNER_A });
+    assert.equal(r.status, 200, `balances: ${JSON.stringify(r.body)}`);
+    return r.body.data;
+  };
+  const list = await call('GET', `/groups/${gid}/expenses`, { actor: OWNER_A });
+  assert.equal(list.status, 200, `list: ${JSON.stringify(list.body)}`);
+  const row = list.body.data.find((/** @type {any} */ e) => e.id === bad);
+  assert.deepEqual([row.amount, row.splits[0].amount_minor, row.splits[0].amount], ['1.00', 0, '0.00']);
+  const dashboard = await call('GET', '/dashboard', { actor: { id: MGR, role: 'member' } });
+  assert.equal(dashboard.status, 200, `dashboard: ${JSON.stringify(dashboard.body)}`);
+  // The expense counts for nobody until it is corrected, so the group stays balanced.
+  const damaged = await net();
+  assert.deepEqual(damaged.balances.map((/** @type {any} */ b) => [b.user_id, b.net]).sort(byUser), [[OWNER, '10.00'], [MGR, '-10.00']]);
+  assert.deepEqual(damaged.member_totals.map((/** @type {any} */ t) => [t.user_id, t.paid, t.share]).sort(byUser), [[OWNER, '10.00', '0.00'], [MGR, '0.00', '10.00']]);
+  const { openBalancesForUser } = await import('../server/services/split-expenses.js');
+  assert.equal(openBalancesForUser(db, MGR).positions.find((/** @type {any} */ p) => p.groupId === gid)?.amount, '10.00');
+
+  const edited = await call('PUT', `/expenses/${bad}`, { actor: OWNER_A, body: whole({ title: 'Bad', amount: '1.00', currency: 'EUR', payer_id: OWNER, participants: [MGR] }) });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  assert.deepEqual((await net()).balances.map((/** @type {any} */ b) => b.net).sort(), ['-11.00', '11.00']);
+
+  damage();
+  const removed = await call('DELETE', `/expenses/${bad}`, { actor: OWNER_A });
+  assert.ok(removed.status < 300, JSON.stringify(removed.body));
+  assert.deepEqual((await net()).balances.map((/** @type {any} */ b) => b.net).sort(), ['-10.00', '10.00']);
+});
+
+test('a group whose bookings add up past 2^63 still answers with its balances', async () => {
+  const OWNER_A = { id: OWNER, role: 'member' };
+  const created = await call('POST', '/groups', { actor: OWNER_A, body: { name: 'Huge', type: 'household', default_currency: 'EUR' } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const groupId = created.body.data.id;
+  const joined = await call('POST', `/groups/${groupId}/members`, { actor: OWNER_A, body: { user_id: MEM } });
+  assert.ok(joined.status < 300, JSON.stringify(joined.body));
+  const max = '90071992547409.91';
+  const one = await call('POST', `/groups/${groupId}/expenses`, {
+    actor: OWNER_A, body: { title: 'Max', amount: max, payer_id: OWNER, participants: [MEM], split_method: 'equal' },
+  });
+  assert.equal(one.status, 201, JSON.stringify(one.body));
+  // The same expense 1 100 times: each amount is allowed, the sum leaves the 64-bit range.
+  const copies = 1_099;
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+    INSERT INTO expense_ledger_entries (group_id, source_type, source_id, user_id, counterparty_id, amount_minor, currency, memo, created_by)
+    SELECT group_id, source_type, source_id, user_id, counterparty_id, amount_minor, currency, memo, created_by
+    FROM expense_ledger_entries, n WHERE group_id = ?`).run(copies, groupId);
+  const cols = db.prepare("SELECT name FROM pragma_table_info('expenses') WHERE name <> 'id'").all().map((/** @type {any} */ c) => c.name).join(', ');
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+    INSERT INTO expenses (${cols}) SELECT ${cols} FROM expenses, n WHERE id = ?`).run(copies, one.body.data.id);
+  // Each copy with the share of the first: the shares add up past the range as well.
+  const splitCols = db.prepare("SELECT name FROM pragma_table_info('expense_splits') WHERE name NOT IN ('id', 'expense_id')").all().map((/** @type {any} */ c) => c.name).join(', ');
+  db.prepare(`INSERT INTO expense_splits (expense_id, ${splitCols})
+    SELECT e.id, ${splitCols.split(', ').map((/** @type {string} */ name) => `s.${name}`).join(', ')} FROM expenses e JOIN expense_splits s ON s.expense_id = @first
+    WHERE e.group_id = @groupId AND e.id <> @first`).run({ first: one.body.data.id, groupId });
+
+  const balances = await call('GET', `/groups/${groupId}/balances`, { actor: OWNER_A });
+  assert.equal(balances.status, 200, JSON.stringify(balances.body));
+  const net = new Map(balances.body.data.balances.map((/** @type {any} */ b) => [b.user_id, b.net_minor]));
+  const expected = 1_100 * Number.MAX_SAFE_INTEGER;
+  assert.ok(Math.abs(net.get(OWNER) - expected) < expected / 1e12, String(net.get(OWNER)));
+  assert.equal(net.get(OWNER), -net.get(MEM));
+  assert.equal(balances.body.data.simplified_debts.length, 1);
+  assert.equal(balances.body.data.category_totals.length, 1);
+  const totals = new Map(balances.body.data.member_totals.map((/** @type {any} */ t) => [t.user_id, t]));
+  assert.ok(Math.abs(totals.get(OWNER).paid_minor - expected) < expected / 1e12, String(totals.get(OWNER).paid_minor));
+  assert.ok(Math.abs(totals.get(MEM).share_minor - expected) < expected / 1e12, String(totals.get(MEM).share_minor));
+  const dashboard = await call('GET', '/dashboard', { actor: OWNER_A });
+  assert.equal(dashboard.status, 200, JSON.stringify(dashboard.body));
+  db.prepare('DELETE FROM expense_groups WHERE id = ?').run(groupId);
+});
+
+// --------------------------------------------------------------------------
+// What an account of a group may set, and for how long its right counts
+// --------------------------------------------------------------------------
+/** A group of OWNER with MGR as its admin and MEM as a member. @param {string} name */
+async function sharedGroup(name) {
+  const owner = { id: OWNER, role: 'member' };
+  const g = await call('POST', '/groups', { actor: owner, body: { name, type: 'household', default_currency: 'EUR' } });
+  assert.equal(g.status, 201);
+  const gid = g.body.data.id;
+  for (const [uid, role] of [[MGR, 'admin'], [MEM, 'guest']]) {
+    assert.equal((await call('POST', `/groups/${gid}/members`, { actor: owner, body: { user_id: uid, role } })).status, 201);
+  }
+  return gid;
+}
+const roleIn = (/** @type {number} */ gid, /** @type {number} */ uid) => /** @type {any} */ (db.prepare('SELECT role FROM expense_group_members WHERE group_id = ? AND user_id = ?').get(gid, uid))?.role;
+
+test('adding the owner of a group again keeps the owner', async () => {
+  const gid = await sharedGroup('Owner stays');
+  const manager = { id: MGR, role: 'member' };
+  const again = await call('POST', `/groups/${gid}/members`, { actor: manager, body: { user_id: OWNER, role: 'guest' } });
+  assert.deepEqual([again.status, again.body.data?.role], [201, 'owner']);
+  assert.equal(roleIn(gid, OWNER), 'owner');
+  assert.equal((await call('DELETE', `/groups/${gid}/members/${OWNER}`, { actor: manager })).status, 400);
+  assert.equal((await call('POST', `/groups/${gid}/members`, { actor: manager, body: { user_id: MEM, role: 'admin' } })).body.data.role, 'admin', 'every other role still changes');
+  assert.equal(roleIn(gid, MEM), 'admin');
+});
+
+test('a guest account neither links a document nor sees one on an expense', async () => {
+  const gid = await sharedGroup('Guest and documents');
+  const guest = mkUser('guest-documents');
+  db.prepare("INSERT INTO expense_group_members (group_id, user_id, role) VALUES (?, ?, 'guest')").run(gid, guest);
+  db.prepare('INSERT INTO split_expense_guest_users (user_id, group_id, created_by) VALUES (?, ?, ?)').run(guest, gid, OWNER);
+  const doc = db.prepare(`
+    INSERT INTO family_documents (name, category, visibility, original_name, mime_type, file_size, content_data, created_by)
+    VALUES ('Contract', 'finance', 'family', 'contract.pdf', 'application/pdf', 999, 'data:application/pdf;base64,AA==', ?)
+  `).run(OWNER).lastInsertRowid;
+  const asGuest = { id: guest, role: 'member' };
+  const body = { title: 'Taxi', amount: '10.00', currency: 'EUR', participants: [guest, OWNER] };
+
+  const linked = await call('POST', `/groups/${gid}/expenses`, { actor: asGuest, body: { ...body, attachment_document_ids: [doc] } });
+  assert.deepEqual([linked.status, linked.body.reason], [403, 'cross_module_access'], JSON.stringify(linked.body));
+  const plain = await call('POST', `/groups/${gid}/expenses`, { actor: asGuest, body });
+  assert.equal(plain.status, 201);
+  const edit = await call('PUT', `/expenses/${plain.body.data.id}`, { actor: asGuest, body: whole({ ...body, attachment_document_ids: [doc] }) });
+  assert.equal(edit.status, 403);
+  const paid = await call('POST', `/groups/${gid}/settlements`, { actor: asGuest, body: { payer_id: guest, payee_id: OWNER, amount: '1.00', currency: 'EUR', proof_document_id: doc } });
+  assert.ok(paid.status === 403 || (paid.body.data && paid.body.data.proof_document_id == null), JSON.stringify(paid.body));
+
+  const own = await call('POST', `/groups/${gid}/expenses`, { actor: { id: OWNER, role: 'member' }, body: { ...body, title: 'With receipt', attachment_document_ids: [doc] } });
+  assert.equal(own.body.data.attachments[0].name, 'Contract', 'a member links as before');
+  for (const path of [`/groups/${gid}/expenses`, `/groups/${gid}`, '/search?q=receipt']) {
+    assert.doesNotMatch(JSON.stringify((await call('GET', path, { actor: asGuest })).body), /Contract|contract\.pdf/, path);
+  }
+  const list = await call('GET', `/groups/${gid}/expenses`, { actor: asGuest });
+  assert.equal(list.body.data.find((/** @type {any} */ e) => e.title === 'With receipt').attachments, null, 'not said, as without the right to documents');
+});
+
+test('the exchange data of an expense are small, a stored larger one can still be saved again', async () => {
+  const gid = await sharedGroup('Exchange data');
+  const actorOwner = { id: OWNER, role: 'member' };
+  const body = { title: 'Taxi', amount: '10.00', currency: 'EUR', participants: [OWNER, MEM] };
+  const large = { rate: '0.9', note: 'x'.repeat(5000) };
+  assert.equal((await call('POST', `/groups/${gid}/expenses`, { actor: actorOwner, body: { ...body, exchange_snapshot: large } })).status, 400);
+  const small = { rate: '0.9', source: { name: 'manual', date: '2026-12-22' } };
+  const made = await call('POST', `/groups/${gid}/expenses`, { actor: actorOwner, body: { ...body, exchange_snapshot: small } });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const id = made.body.data.id;
+  assert.equal((await call('PUT', `/expenses/${id}`, { actor: actorOwner, body: whole({ ...body, exchange_snapshot: large }) })).status, 400);
+  db.prepare('UPDATE expenses SET exchange_snapshot = ? WHERE id = ?').run(JSON.stringify(large), id);
+  assert.equal((await call('PUT', `/expenses/${id}`, { actor: actorOwner, body: whole({ ...body, title: 'Taxi home', exchange_snapshot: large }) })).status, 200);
+});
+
+test('a series starts in this century', async () => {
+  const gid = await sharedGroup('Start of a series');
+  const actorOwner = { id: OWNER, role: 'member' };
+  const body = { title: 'Rent', amount: '10.00', frequency: 'weekly' };
+  for (const date of ['1000-01-01', '0001-01-01', '1999-12-31']) {
+    assert.equal((await call('POST', `/groups/${gid}/recurring`, { actor: actorOwner, body: { ...body, next_run_date: date } })).status, 400, date);
+  }
+  const made = await call('POST', `/groups/${gid}/recurring`, { actor: actorOwner, body: { ...body, next_run_date: '2000-01-01', missed: 'skip' } });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.equal((await call('PUT', `/recurring/${made.body.data.id}`, { actor: actorOwner, body: { next_run_date: '1000-01-01' } })).status, 400);
+});
+
+test('a run books for everybody, however much one account has overdue', async () => {
+  const { processDueRecurringExpenses } = await import('../server/services/split-expenses-scheduler.js');
+  const shared = await sharedGroup('Backlog');
+  const other = await sharedGroup('Another group');
+  db.prepare('UPDATE recurring_expenses SET paused_at = ? WHERE paused_at IS NULL').run('2026-01-01T00:00:00Z');
+  const series = (/** @type {number} */ gid, /** @type {any} */ by, /** @type {string} */ title, /** @type {string} */ date) => db.prepare(`
+    INSERT INTO recurring_expenses (group_id, title, amount_minor, currency, payer_id, split_method, split_snapshot, frequency, next_run_date, anchor_day, created_by)
+    VALUES (?, ?, 100, 'EUR', ?, 'equal', ?, 'weekly', ?, 1, ?)
+  `).run(gid, title, by, JSON.stringify({ participants: [by], splits: [] }), date, by);
+  for (let i = 0; i < 120; i++) series(shared, MEM, `old ${i}`, '2020-01-01');
+  series(shared, OWNER, 'Rent', '2026-03-01');
+  series(other, OWNER, 'Power', '2026-03-01');
+  assert.equal(processDueRecurringExpenses(db, '2026-03-01').generated, 100);
+  const booked = db.prepare("SELECT title FROM expenses WHERE recurring_rule_id IS NOT NULL AND expense_date = '2026-03-01' AND group_id IN (?, ?) ORDER BY title").all(shared, other).map((/** @type {any} */ r) => r.title);
+  assert.deepEqual(booked, ['Power', 'Rent']);
+});
+
+test('a right taken while the password is hashed creates neither guest nor contact', async () => {
+  const gid = await sharedGroup('Right taken');
+  const count = () => /** @type {any} */ (db.prepare('SELECT COUNT(*) AS n FROM users').get()).n;
+  const access = (/** @type {any} */ id, /** @type {string} */ module) => db.prepare("INSERT INTO access_permissions (subject_type, subject_id, resource_type, resource_key, access) VALUES ('user', ?, 'module', ?, 'none')").run(String(id), module);
+  const contact = db.prepare("INSERT INTO contacts (name, category) VALUES ('Free contact', 'misc')").run().lastInsertRowid;
+  const guest = { display_name: 'New guest', password: 'guest-pass-123' };
+  const routes = /** @type {[string, object][]} */ ([[`/groups/${gid}/guests`, guest], [`/groups/${gid}/members`, { contact_id: contact }]]);
+
+  const cases = /** @type {[string, number, (id: any) => unknown][]} */ ([
+    ['deactivated', 401, (id) => db.prepare("UPDATE users SET deactivated_at = '2026-01-01T00:00:00Z' WHERE id = ?").run(id)],
+    ['budget taken', 403, (id) => access(id, 'budget')],
+  ]);
+  for (const [what, status, take] of cases) {
+    for (const [path, body] of routes) {
+      const manager = mkUser(`manager-${what.slice(0, 4)}-${path.slice(-4)}`);
+      db.prepare("INSERT INTO expense_group_members (group_id, user_id, role) VALUES (?, ?, 'admin')").run(gid, manager);
+      const before = count();
+      const res = await call('POST', path, { actor: { id: manager, role: 'member', meanwhile: () => take(manager) }, body });
+      assert.deepEqual([res.status, count()], [status, before], `${what} ${path} ${JSON.stringify(res.body)}`);
+    }
+  }
+  // The contact right counts for the contact only.
+  const manager = mkUser('manager-contacts');
+  db.prepare("INSERT INTO expense_group_members (group_id, user_id, role) VALUES (?, ?, 'admin')").run(gid, manager);
+  const res = await call('POST', `/groups/${gid}/members`, { actor: { id: manager, role: 'member', meanwhile: () => access(manager, 'contacts') }, body: { contact_id: contact } });
+  assert.equal(res.status, 403, JSON.stringify(res.body));
+  // An administrator of the household who is not in the group, demoted meanwhile.
+  const boss = mkUser('boss', 'admin');
+  const demoted = await call('POST', `/groups/${gid}/guests`, { actor: { id: boss, role: 'admin', meanwhile: () => db.prepare("UPDATE users SET role = 'member' WHERE id = ?").run(boss) }, body: guest });
+  assert.ok([403, 404].includes(demoted.status), JSON.stringify(demoted.body));
+  assert.equal(/** @type {any} */ (db.prepare('SELECT family_user_id FROM contacts WHERE id = ?').get(contact)).family_user_id, null);
+  as(OWNER);
 });
 
 test('teardown: Server schließen', async () => {

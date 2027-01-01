@@ -6,12 +6,12 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
 import { buildRouter } from '../server/routes/push.js';
 import { createPreferencesApp, PUSH_PREFIX } from './preferences-app.js';
 import { processDuePushes } from '../server/services/push-scheduler.js';
 import { MIGRATIONS } from '../server/db.js';
 import { fetchRetry } from './fetch-retry.js';
+import { routerSource } from './page-files.js';
 
 // --- Minimal-Schema -------------------------------------------------------
 function makeDb() {
@@ -38,7 +38,8 @@ function makeDb() {
     -- Schemas, damit eine Zeile ohne Angabe wie in Produktion fuer alle da ist.
     CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
       created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      visibility TEXT NOT NULL DEFAULT 'all');
+      visibility TEXT NOT NULL DEFAULT 'all', status TEXT NOT NULL DEFAULT 'open', archived_at TEXT,
+      parent_task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE);
     CREATE TABLE task_assignments (task_id INTEGER NOT NULL, user_id INTEGER NOT NULL);
     CREATE TABLE calendar_events (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
       created_by INTEGER, visibility TEXT NOT NULL DEFAULT 'all',
@@ -118,8 +119,11 @@ function makeDb() {
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
       -- D6-Betreuungs-Fan-out: processDueNotifications() selektiert
       -- r.assigned_from ungeachtet des entity_type, also muss die Spalte hier stehen.
-      assigned_from INTEGER REFERENCES users(id) ON DELETE SET NULL
+      assigned_from INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      note TEXT
     );
+    -- Die CASE-Zweige fuer 'meal' (#1702).
+    CREATE TABLE meals (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, date TEXT);
     -- Gleiche Bauart wie schedule_reminder_entries darueber: die
     -- CASE-Zweige fuer 'waste_pickup' in processDueNotifications() lesen beide
     -- Tabellen, also muessen beide hier stehen. Fehlten sie, brach der ganze
@@ -193,13 +197,14 @@ function withEnv(vars, fn) {
   }
 }
 
+const { createHash } = await import('node:crypto');
 const { createPushService } = await import('../server/services/push.js');
 
 test('generates and persists VAPID keys on first use', () => {
   const db = makeDb();
   const webpush = makeWebpushMock();
-  const svc = createPushService({ db, webpush });
-  const key = svc.getPublicKey();
+  const svc = createPushService({ webpush });
+  const key = svc.getPublicKey(db);
   assert.equal(key, 'PUB_GEN');
   assert.equal(db.prepare("SELECT value FROM sync_config WHERE key='push_vapid_public'").get().value, 'PUB_GEN');
   assert.equal(db.prepare("SELECT value FROM sync_config WHERE key='push_vapid_private'").get().value, 'PRIV_GEN');
@@ -209,8 +214,8 @@ test('reuses persisted VAPID keys (no regeneration)', () => {
   const db = makeDb();
   db.prepare("INSERT INTO sync_config (key,value) VALUES ('push_vapid_public','PUB_DB'),('push_vapid_private','PRIV_DB')").run();
   const webpush = makeWebpushMock();
-  const svc = createPushService({ db, webpush });
-  assert.equal(svc.getPublicKey(), 'PUB_DB');
+  const svc = createPushService({ webpush });
+  assert.equal(svc.getPublicKey(db), 'PUB_DB');
 });
 
 // --- VAPID-Subject --------------------------------------------------------
@@ -220,7 +225,7 @@ test('reuses persisted VAPID keys (no regeneration)', () => {
 function resolvedSubject(db, env = {}) {
   const webpush = makeWebpushMock();
   return withEnv({ VAPID_SUBJECT: undefined, BASE_URL: undefined, ...env }, () => {
-    createPushService({ db, webpush }).ensureVapid();
+    createPushService({ webpush }).ensureVapid(db);
     return webpush.subjects.at(-1);
   });
 }
@@ -284,8 +289,8 @@ test('sendPushToUser sends to all subs and reports count', async () => {
   const db = makeDb();
   const webpush = makeWebpushMock();
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://push/ok1','p','a'),(1,'https://push/ok2','p','a')").run();
-  const svc = createPushService({ db, webpush });
-  const sent = await svc.sendPushToUser(1, { title: 'T', body: 'B' });
+  const svc = createPushService({ webpush });
+  const sent = await svc.sendPushToUser(db, 1, { title: 'T', body: 'B' });
   assert.equal(sent, 2);
   assert.equal(webpush.calls.length, 2);
 });
@@ -294,8 +299,8 @@ test('sendPushToUser deletes gone subs but keeps others', async () => {
   const db = makeDb();
   const webpush = makeWebpushMock();
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://push/ok','p','a'),(1,'https://push/gone','p','a')").run();
-  const svc = createPushService({ db, webpush });
-  const sent = await svc.sendPushToUser(1, { title: 'T' });
+  const svc = createPushService({ webpush });
+  const sent = await svc.sendPushToUser(db, 1, { title: 'T' });
   assert.equal(sent, 1);
   const remaining = db.prepare('SELECT endpoint FROM push_subscriptions').all().map(r => r.endpoint);
   assert.deepEqual(remaining, ['https://push/ok']);
@@ -305,8 +310,8 @@ test('sendPushToUser keeps sub on transient (500) error', async () => {
   const db = makeDb();
   const webpush = makeWebpushMock();
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://push/boom','p','a')").run();
-  const svc = createPushService({ db, webpush });
-  const sent = await svc.sendPushToUser(1, { title: 'T' });
+  const svc = createPushService({ webpush });
+  const sent = await svc.sendPushToUser(db, 1, { title: 'T' });
   assert.equal(sent, 0);
   assert.equal(db.prepare('SELECT COUNT(*) c FROM push_subscriptions').get().c, 1);
 });
@@ -319,8 +324,8 @@ test('sendPushToUser skips wall-paused sub, delivers to others of the same user 
     INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, wall_paused_at)
     VALUES (1,'https://push/wall','p','a', datetime('now')),(1,'https://push/phone','p','a',NULL)
   `).run();
-  const svc = createPushService({ db, webpush });
-  const sent = await svc.sendPushToUser(1, { title: 'T' });
+  const svc = createPushService({ webpush });
+  const sent = await svc.sendPushToUser(db, 1, { title: 'T' });
   assert.equal(sent, 1, 'nur das nicht-pausierte Abo wird bedient');
   assert.equal(webpush.calls[0].endpoint, 'https://push/phone');
 });
@@ -332,8 +337,8 @@ test('sendPushToUser delivers after wall_paused_at expires (>12h ago) (#1904)', 
     INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, wall_paused_at)
     VALUES (1,'https://push/wall','p','a', datetime('now', '-13 hours'))
   `).run();
-  const svc = createPushService({ db, webpush });
-  const sent = await svc.sendPushToUser(1, { title: 'T' });
+  const svc = createPushService({ webpush });
+  const sent = await svc.sendPushToUser(db, 1, { title: 'T' });
   assert.equal(sent, 1, 'abgelaufene Pause wird ignoriert');
 });
 
@@ -385,7 +390,7 @@ test('PUT /wall-mode aendert nur das eigene Abo - nicht das eines anderen Nutzer
  */
 async function startApp(db, webpush, userId = 1, { viaSession = false } = {}) {
   const { createPushService } = await import('../server/services/push.js');
-  const pushService = createPushService({ db, webpush });
+  const pushService = createPushService({ webpush });
   // The push router at its real prefix (#2810, test/preferences-app.js), built
   // through its factory with this suite's push service and database.
   const app = await createPreferencesApp({
@@ -517,7 +522,7 @@ test('scheduler pushes only due, undismissed, unpushed reminders and marks them'
   const db = makeDb();
   const webpush = makeWebpushMock();
   const { createPushService } = await import('../server/services/push.js');
-  const pushService = createPushService({ db, webpush });
+  const pushService = createPushService({ webpush });
   db.prepare("INSERT INTO tasks (id,title,created_by) VALUES (1,'Müll rausbringen',1)").run();
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://push/ok','p','a')").run();
   // due + open  -> push
@@ -527,31 +532,64 @@ test('scheduler pushes only due, undismissed, unpushed reminders and marks them'
   // dismissed -> skip
   db.prepare("INSERT INTO reminders (entity_type,entity_id,remind_at,dismissed,created_by) VALUES ('task',1,?,1,1)").run(pastIso());
 
-  const r1 = await processDuePushes({ database: db, pushService });
+  const r1 = await processDuePushes(db, { pushService });
   assert.equal(r1.pushed, 1);
   assert.equal(webpush.calls.length, 1);
   assert.match(webpush.calls[0].payload, /Müll rausbringen/);
 
   // second run: nothing new (pushed_at set)
-  const r2 = await processDuePushes({ database: db, pushService });
+  const r2 = await processDuePushes(db, { pushService });
   assert.equal(r2.pushed, 0);
   assert.equal(webpush.calls.length, 1);
+});
+
+test('a scheduler tick while a run is still going does not start a second run (#2942)', async (t) => {
+  // Der Lauf wartet auf einen langsamen Push-Dienst laenger als ein Intervall;
+  // der naechste Tick findet ihn noch laufend und tut nichts.
+  const { startScheduler } = await import('../server/services/push-scheduler.js');
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  /** @type {Array<{ resolve: (value: unknown) => void, reject: (err: Error) => void }>} */
+  const pending = [];
+  const job = () => new Promise((resolve, reject) => { pending.push({ resolve, reject }); });
+  // Den Abschluss eines Laufs (catch, Riegel loesen) durchlaufen lassen.
+  const settle = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
+  startScheduler({ job });
+
+  t.mock.timers.tick(10_000);
+  assert.equal(pending.length, 1, 'the first tick starts a run');
+  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(60_000);
+  assert.equal(pending.length, 1, 'ticks during a run start nothing');
+
+  pending[0].resolve({ sent: 0 });
+  await settle();
+  t.mock.timers.tick(60_000);
+  assert.equal(pending.length, 2, 'the next tick after the run ends starts a new one');
+
+  // Ein Lauf, der scheitert, gibt den Scheduler ebenso wieder frei.
+  pending[1].reject(new Error('push service down'));
+  await settle();
+  t.mock.timers.tick(60_000);
+  assert.equal(pending.length, 3, 'a failed run does not block the next tick');
+  pending[2].resolve({ sent: 0 });
+  await settle();
+  t.mock.timers.reset();
 });
 
 test('scheduler marks pushed_at even when user has no subscriptions', async () => {
   const db = makeDb();
   const webpush = makeWebpushMock();
   const { createPushService } = await import('../server/services/push.js');
-  const pushService = createPushService({ db, webpush });
+  const pushService = createPushService({ webpush });
   db.prepare("INSERT INTO tasks (id,title,created_by) VALUES (1,'X',1)").run();
   db.prepare("INSERT INTO reminders (entity_type,entity_id,remind_at,created_by) VALUES ('task',1,?,1)").run(pastIso());
-  await processDuePushes({ database: db, pushService });
+  await processDuePushes(db, { pushService });
   assert.equal(db.prepare('SELECT pushed_at FROM reminders').get().pushed_at !== null, true);
 });
 
 // ---------------------------------------------------------------------------
 // Client-seitige Verdrahtung: wall-mode.js ruft den Hook nur bei Uebergaengen.
-// isWallActive() liefert den Zustand fuer den einmaligen Boot-Report in router.js.
+// isWallActive() liefert den Zustand fuer den einmaligen Boot-Report in shell/router/session-sync.ts.
 // wall-mode.js hat nur einen Browser-Import (timezone.js) - Stubs fuer document
 // und localStorage genuegen (#1904).
 // ---------------------------------------------------------------------------
@@ -569,13 +607,13 @@ test('wall-mode: syncWallMode ruft den Hook nur bei Uebergaengen, isWallActive m
   global.localStorage = { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) };
   global.window = { yuvomi: {} };
 
-  const { syncWallMode, onWallActiveChange, isWallActive, setWallModeEnabled } = await import('../public/utils/wall-mode.js');
+  const { syncWallMode, onWallActiveChange, isWallActive, setWallModeEnabled } = await import('../public/utils/wall-mode.ts');
   const calls = [];
   onWallActiveChange((v) => calls.push(v));
 
   // Kaltstart auf `/`: theme-init.js setzt data-wall-mode schon VOR syncWallMode.
   // Der Hook bleibt stumm (kein Uebergang), aber isWallActive() liefert true
-  // fuer den einmaligen Boot-Report in router.js (initPushAndReport).
+  // fuer den einmaligen Boot-Report in shell/router/session-sync.ts (initPushAndReport).
   setWallModeEnabled(true);
   root.toggleAttribute('data-wall-mode', true);
   syncWallMode('/');
@@ -605,14 +643,13 @@ test('wall-mode: syncWallMode ruft den Hook nur bei Uebergaengen, isWallActive m
 });
 
 // ---------------------------------------------------------------------------
-// Boot-time report (#1904): router.js laesst sich nicht importieren (es haengt
+// Boot-time report (#1904): router.ts laesst sich nicht importieren (es haengt
 // beim Laden Listener an `window` und zieht die halbe App nach). Gefahren wird
-// deshalb der ECHTE Quelltext der Verdrahtung: die Stuecke aus router.js laufen
+// deshalb der ECHTE Quelltext der Verdrahtung: die Stuecke aus router.ts laufen
 // in einem Bereich, in dem jeder freie Name eine Attrappe ist. Ein Textguard auf
 // den Koerper von initPushAndReport sah nicht, ob navigate() sie ueberhaupt
 // bekommt - `initPush: initPushAndReport` -> `initPush` blieb gruen.
 // ---------------------------------------------------------------------------
-const routerSource = () => readFileSync(new URL('../public/router.js', import.meta.url), 'utf8');
 
 /** Ab `start` bis zur Klammer, die die erste `open`-Klammer schliesst (Strings und Kommentare uebersprungen). */
 function balancedFrom(src, start, open) {
@@ -630,21 +667,21 @@ function balancedFrom(src, start, open) {
     }
     if (c === '(' || c === '{' || c === '[') stack.push(c === '[' ? ']' : close[c]);
     else if (c === ')' || c === '}' || c === ']') {
-      assert.equal(c, stack.pop(), 'Klammern in router.js passen nicht zusammen');
+      assert.equal(c, stack.pop(), 'Klammern in router.ts passen nicht zusammen');
       if (stack.length === 0) return src.slice(start, i + 1);
     }
   }
   assert.fail('keine schliessende Klammer');
 }
 
-/** Fuehrt Quelltext aus router.js aus; freie Namen kommen aus `stubs`, sonst ist es eine leere Funktion. */
+/** Fuehrt Quelltext aus router.ts aus; freie Namen kommen aus `stubs`, sonst ist es eine leere Funktion. */
 function runRouterSnippet(code, stubs) {
   const noop = () => {};
   const scope = new Proxy(stubs, {
     has: (target, key) => key in target || (typeof key === 'string' && !(key in globalThis)),
     get: (target, key) => (key === Symbol.unscopables ? undefined : key in target ? target[key] : noop),
   });
-  // `with` braucht den Sloppy-Mode einer Function; der Code ist der eigene Quelltext aus router.js.
+  // `with` braucht den Sloppy-Mode einer Function; der Code ist der eigene Quelltext aus router.ts.
   return new Function('scope', `with (scope) { return (async () => {\n${code}\n})(); }`)(scope);
 }
 
@@ -676,7 +713,7 @@ test('router.js: der visibilitychange-Listener meldet beim Aufwachen den Wandzus
   const src = routerSource();
   const snippets = [...src.matchAll(/document\.addEventListener\(\s*['"]visibilitychange['"]/g)]
     .map((m) => balancedFrom(src, m.index, '('));
-  assert.ok(snippets.length > 0, 'router.js haengt einen visibilitychange-Listener an');
+  assert.ok(snippets.length > 0, 'shell/router/session-sync.ts haengt einen visibilitychange-Listener an');
   const listeners = [];
   const reports = [];
   let wall = true;
@@ -739,10 +776,10 @@ test('POST /test ohne endpoint laesst alle Wand-Pausen unveraendert (#1904)', as
 test('router.js: onWallActiveChange(reportWallPauseState) und Lebendauer-Erneuerung sind verdrahtet (#1904)', () => {
   const src = routerSource();
   assert.match(src, /onWallActiveChange\s*\(\s*reportWallPauseState\s*\)/,
-    'onWallActiveChange(reportWallPauseState) muss in router.js stehen');
+    'onWallActiveChange(reportWallPauseState) muss in shell/router/session-sync.ts stehen');
   // Der visibilitychange-Listener laeuft als Verhalten im Test oben.
   assert.match(src, /setInterval\s*\(.*reportWallPauseState.*60\s*\*\s*60\s*\*\s*1000/s,
-    'stuendlicher setInterval fuer laufende Wand muss in router.js stehen');
+    'stuendlicher setInterval fuer laufende Wand muss in shell/router/session-sync.ts stehen');
 });
 
 test('POST /subscribe setzt wall_paused_at zurueck wenn ein anderer Nutzer dasselbe Endpoint uebernimmt (#1904)', async () => {
@@ -889,8 +926,8 @@ test('sendPushToUser sendet nie an eine Bestandszeile mit internem Endpoint und 
   const db = makeDb();
   const webpush = makeWebpushMock();
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://169.254.169.254/x','p','a'),(1,'https://push/ok','p','a')").run();
-  const svc = createPushService({ db, webpush });
-  const sent = await svc.sendPushToUser(1, { title: 't' });
+  const svc = createPushService({ webpush });
+  const sent = await svc.sendPushToUser(db, 1, { title: 't' });
   assert.equal(sent, 1);
   assert.deepEqual(webpush.calls.map((c) => c.endpoint), ['https://push/ok']);
   // Wie ein erloschenes Abo entfernt: zustellbar wird diese Zeile nie.
@@ -926,8 +963,8 @@ test('der Versand laeuft ueber einen Agent mit SSRF-Lookup und mit Timeout', asy
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://push.example.com/x','p','a')").run();
   // DNS-Antwort ohne Netz: der Name zeigt ins LAN.
   const dnsLookup = (host, opts, cb) => cb(null, [{ address: '10.0.0.5', family: 4 }]);
-  const svc = createPushService({ db, webpush, dnsLookup });
-  await svc.sendPushToUser(1, { title: 't' });
+  const svc = createPushService({ webpush, dnsLookup });
+  await svc.sendPushToUser(db, 1, { title: 't' });
   assert.equal(seen.length, 1);
   const options = seen[0];
   assert.ok(options && options.agent instanceof https.Agent, 'web-push bekommt einen eigenen https.Agent');
@@ -947,8 +984,8 @@ test('ein Name, der ins eigene Netz aufloest, erreicht den Listener mit echtem w
     db.prepare('INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,?,?,?)')
       .run(`https://push.invalid:${probe.port}/x`, keys.p256dh, keys.auth);
     const dnsLookup = (host, opts, cb) => cb(null, [{ address: '127.0.0.1', family: 4 }]);
-    const svc = createPushService({ db, webpush: realWebpush, dnsLookup });
-    const sent = await svc.sendPushToUser(1, { title: 't' });
+    const svc = createPushService({ webpush: realWebpush, dnsLookup });
+    const sent = await svc.sendPushToUser(db, 1, { title: 't' });
     assert.equal(sent, 0);
     assert.equal(probe.connections, 0);
   } finally {
@@ -960,9 +997,9 @@ test('ein schweigendes Ziel haelt den Versand nicht auf (Frist)', { timeout: 5_0
   const db = makeDb();
   const webpush = { ...makeWebpushMock(), sendNotification: () => new Promise(() => {}) };
   db.prepare("INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES (1,'https://push.example.com/hang','p','a')").run();
-  const svc = createPushService({ db, webpush, timeoutMs: 300 });
+  const svc = createPushService({ webpush, timeoutMs: 300 });
   const started = Date.now();
-  const sent = await svc.sendPushToUser(1, { title: 't' });
+  const sent = await svc.sendPushToUser(db, 1, { title: 't' });
   assert.equal(sent, 0);
   assert.ok(Date.now() - started < 3_000);
 });
@@ -971,4 +1008,48 @@ test('die Standardfrist des Versands ist endlich und knapp', async () => {
   const { PUSH_SEND_TIMEOUT_MS } = await import('../server/services/push.js');
   assert.equal(typeof PUSH_SEND_TIMEOUT_MS, 'number');
   assert.ok(PUSH_SEND_TIMEOUT_MS > 0 && PUSH_SEND_TIMEOUT_MS <= 30_000);
+});
+
+test('a private push skips the originating subscription and subscriptions moved to another account', async () => {
+  const db = makeDb();
+  const webpush = makeWebpushMock();
+  db.prepare(`INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth) VALUES
+    (1,'https://push/sender','p','a'),(1,'https://push/other','p','a'),
+    (1,'https://push/reassigned','p','a'),(2,'https://push/another-user','p','a')`).run();
+  const send = webpush.sendNotification;
+  webpush.sendNotification = async (...args) => {
+    const result = await send(...args);
+    db.prepare("UPDATE push_subscriptions SET user_id = 2 WHERE endpoint = 'https://push/reassigned'").run();
+    return result;
+  };
+  const origin = createHash('sha256').update('https://push/sender').digest('hex');
+  const service = createPushService({ webpush });
+  assert.equal(await service.sendPushToUser(db, 1, { title: 'Account change' }, { excludeFingerprint: origin }), 1);
+  assert.deepEqual(webpush.calls.map(call => call.endpoint), ['https://push/other']);
+});
+
+// Review zur Uebernahme von #3002: jede Route, die den Fingerabdruck des
+// ausloesenden Geraets liest, muss ihn auch bekommen - api.js haengt den
+// Header nur an Pfade aus SIGN_IN_CHANGE_PATH. Fehlt ein Pfad, faellt der
+// Server still auf "an alle" zurueck, und genau das Geraet, das die Aenderung
+// gemacht hat, bekommt seine eigene Meldung. Die Liste nennt jede Stelle in
+// server/auth/routes, die `X-Push-Subscription-Fingerprint` liest.
+test('#3002: der Client schickt den Fingerabdruck an jede Route, die ihn liest', async () => {
+  const { SIGN_IN_CHANGE_PATH } = await import('../public/utils/push-fingerprint.ts');
+  const readers = [
+    ['passkeys.ts', '/auth/passkeys/register/verify'],
+    ['passkeys.ts', '/auth/passkeys/12'],
+    ['two-factor.ts', '/auth/2fa/enable'],
+    ['two-factor.ts', '/auth/2fa/disable'],
+    ['two-factor.ts', '/auth/2fa/recovery-codes'],
+    ['profile.ts', '/auth/me/password'],
+    ['reset.ts', '/auth/reset-password'],
+    ['users.ts', '/auth/users/7'],
+    ['devices.ts', '/auth/users/7/devices/sign-out'],
+    ['oidc.ts', '/auth/oidc/link'],
+  ];
+  for (const [file, path] of readers) assert.match(path, SIGN_IN_CHANGE_PATH, `${file}: ${path}`);
+  for (const path of ['/auth/me', '/auth/2fa/status', '/auth/users', '/auth/users/7/devices', '/auth/oidc/link/extra']) {
+    assert.doesNotMatch(path, SIGN_IN_CHANGE_PATH, `kein Fingerabdruck an ${path}`);
+  }
 });

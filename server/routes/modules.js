@@ -15,7 +15,8 @@ import { requireAdmin } from '../auth.js';
 import { isAdminRequest } from '../middleware/require-admin.js';
 import { validateRequest } from '../api/validate-request.ts';
 import { createLogger } from '../logger.js';
-import { MODULES_DIR, listModules, resolveAssetPath, setModuleEnabled } from '../services/modules.js';
+import { get as getDb } from '../db.js';
+import { MODULES_DIR, listModules, normalizeCommitSha, resolveAssetPath, setModuleEnabled } from '../services/modules.js';
 import {
   InstallError,
   MAX_ZIP_MB,
@@ -204,10 +205,11 @@ router.get('/install/info', requireAdmin, validateRequest(), async (_req, res) =
 
 router.post('/install/zip', requireAdmin, requireWebInstall, requireBrowserSession, installAttemptLimiter, installLimiter, validateRequest(), parseZipBody, async (req, res) => {
   try {
+    const db = getDb();
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
       throw new InstallError('not_zip', 'Send the module ZIP file as the request body with Content-Type application/zip.');
     }
-    const result = await installFromZip(req.body, {
+    const result = await installFromZip(db, req.body, {
       overwrite: wantsOverwrite(req.query.overwrite),
       path: pathOption(req.query.path),
       userId: req.authUserId,
@@ -220,6 +222,7 @@ router.post('/install/zip', requireAdmin, requireWebInstall, requireBrowserSessi
 
 router.post('/install/github', requireAdmin, requireWebInstall, requireBrowserSession, installAttemptLimiter, installLimiter, validateRequest(), async (req, res) => {
   try {
+    const db = getDb();
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     if (typeof body.url !== 'string' || !body.url.trim()) {
       throw new InstallError('bad_url', 'Enter a GitHub repository URL such as https://github.com/owner/repo.');
@@ -230,10 +233,15 @@ router.post('/install/github', requireAdmin, requireWebInstall, requireBrowserSe
         path: pathOption(body.path),
       });
       const { files, comment } = unpackArchive(gh.buffer);
-      // GitHub writes the commit SHA as the zipball's archive comment. Optional:
-      // a missing or odd comment only means the details view shows no commit.
-      const commit = /^[0-9a-f]{40}$/i.test(comment.trim()) ? comment.trim().toLowerCase() : null;
-      return installFilesUnlocked(files, {
+      // GitHub writes the commit SHA as the zipball's archive comment (git
+      // archive stores the commit id there). Read from the archive itself, it
+      // names exactly the bytes being installed: resolving the ref through the
+      // API first could name a different commit if the branch moved before the
+      // download, and would cost a request against the rate limit (#2064).
+      // Optional: a missing or odd comment only means the details view shows
+      // no commit and a replace offers no compare link.
+      const commit = normalizeCommitSha(comment);
+      return installFilesUnlocked(db, files, {
         source: 'github',
         overwrite: wantsOverwrite(body.overwrite),
         // null = nobody named a folder: let the installer look for the module.
@@ -249,8 +257,9 @@ router.post('/install/github', requireAdmin, requireWebInstall, requireBrowserSe
 });
 
 router.get('/', validateRequest(), async (req, res) => {
+  const db = getDb();
   const admin = isAdminRequest(req) && req.query.admin === '1';
-  const modules = await listModules({ admin });
+  const modules = await listModules(db, { admin });
   res.json({ data: modules });
 });
 
@@ -263,7 +272,8 @@ router.patch('/:id', requireAdmin, validateRequest(), async (req, res) => {
     return sessionRefusal(res, 'Enabling a module');
   }
   try {
-    const module = await setModuleEnabled(req.params.id, req.body.enabled);
+    const db = getDb();
+    const module = await setModuleEnabled(db, req.params.id, req.body.enabled);
     res.json({ data: module });
   } catch (err) {
     const status = err.status || 500;
@@ -286,7 +296,8 @@ router.patch('/:id', requireAdmin, validateRequest(), async (req, res) => {
 
 router.delete('/:id', requireAdmin, requireWebInstall, requireBrowserSession, validateRequest(), async (req, res) => {
   try {
-    const result = await deleteModule(req.params.id, { userId: req.authUserId });
+    const db = getDb();
+    const result = await deleteModule(db, req.params.id, { userId: req.authUserId });
     res.json({ data: result });
   } catch (err) {
     sendInstallError(res, err);
@@ -295,10 +306,11 @@ router.delete('/:id', requireAdmin, requireWebInstall, requireBrowserSession, va
 
 router.get('/assets/:id/{*assetPath}', validateRequest(), async (req, res) => {
   try {
+    const db = getDb();
     const relPath = Array.isArray(req.params.assetPath)
       ? req.params.assetPath.join('/')
       : String(req.params.assetPath || '');
-    const assetPath = await resolveAssetPath(req.params.id, relPath);
+    const assetPath = await resolveAssetPath(db, req.params.id, relPath);
     const ext = path.extname(assetPath).toLowerCase();
     if (ext === '.js') res.type('text/javascript');
     else if (ext === '.css') res.type('text/css');

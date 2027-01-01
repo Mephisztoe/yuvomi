@@ -76,6 +76,10 @@ export function calendarSources(d, viewerId, { reader = null } = {}) {
     FROM calendar_events e
     ${SOURCE_CALENDAR_JOIN}
     WHERE src.id IS NOT NULL AND e.subscription_id IS NULL
+      -- Only these four can resolve to a source; most events have none, and
+      -- asking them first spares the three lookups of the join.
+      AND (e.outbound_move_to IS NOT NULL OR e.calendar_ref_id IS NOT NULL
+        OR e.target_google_calendar_id IS NOT NULL OR e.target_caldav_calendar_url IS NOT NULL)
       AND ${readerVisibleWhere(reader ?? personReader(viewerId), 'events', 'e', '@viewer')}
   `).all({ viewer: viewerId }).map((row) => ({ key: `cal:${row.id}`, name: row.name, color: row.color ?? null }));
   const subscriptions = d.prepare(`
@@ -89,6 +93,15 @@ export function calendarSources(d, viewerId, { reader = null } = {}) {
  * Die Auswahl aus der Anfrage, geprueft gegen den Katalog. Was es nicht (mehr)
  * gibt, faellt weg; bleibt nichts uebrig, ist das `null` - keine Auswahl heisst
  * "alle Kalender", nie eine leere Kachel.
+ *
+ * DIE ACHSE DER ANDEREN KALENDER-OPTIONEN der Uebersicht (`GET /dashboard`), nicht
+ * die der Einkaufs-Kachel: "nur meine" und die Geburtstage wirken auf die Termine
+ * der ganzen Uebersicht (Liste, Wochenstreifen, Heute-Blatt), und die Wand liest
+ * dieselbe Einstellung aus der Vorgabe des Haushalts. Eine Auswahl, die nur die
+ * Liste traefe, liesse den Streifen derselben Kachel Termine zeigen, die die Liste
+ * verschweigt. Die Familienkarte bleibt ungefiltert: sie ist eine eigene Kachel und
+ * zeigt je Mitglied, was ansteht. Ohne Zugang zum Kalender laeuft keiner der Leser,
+ * die Auswahl bleibt dann folgenlos.
  *
  * @param {object} d
  * @param {unknown} raw `req.query.events_calendar`

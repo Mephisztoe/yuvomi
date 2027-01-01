@@ -1,7 +1,6 @@
 /**
  * Tests: die Fehler der Gesundheit (#1909)
- * Module: server/routes/health/*.js, public/pages/health.js,
- *         public/settings/pages/modules-health.js
+ * Module: server/routes/health/*.js, public/pages/health.js
  *
  * Der Server nennt den Fall (`reason`), die Seite sagt den Satz der App - nie
  * den des Servers. Sagt der Grund, dass es das Ziel der Handlung nicht mehr
@@ -22,9 +21,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
 import { createHealthApp } from './health-app.js';
 import Database from 'better-sqlite3-multiple-ciphers';
+import { parseHtml, select } from './fake-dom.js';
+import { litDocument, markupOf, mountedMarkup, nodesMarkup } from './lit-markup.js';
 
 process.env.DB_PATH = ':memory:';
 
@@ -34,9 +34,8 @@ const toasts = [];
 globalThis.window.yuvomi = { ...globalThis.window.yuvomi, showToast: (text, kind) => { toasts.push([text, kind]); } };
 
 const { MIGRATIONS, _setTestDatabase } = await import('../server/db.js');
-const { __test: page } = await import('../public/pages/health.js');
-const { __test: settings } = await import('../public/settings/pages/modules-health.js');
-const { CASE_MESSAGES, GONE_REASONS } = await import('../public/utils/friendly-error.js');
+const { __test: page } = await import('../public/pages/health/index.ts');
+const { CASE_MESSAGES, GONE_REASONS } = await import('../public/utils/friendly-error.ts');
 
 // ---------------------------------------------------------------------------
 // Server
@@ -141,6 +140,12 @@ test('Server: was ein Import der Perioden-Historie erreicht, traegt Grund und Gr
   assert.deepEqual([r.status, r.body?.reason, r.body?.params], [400, 'health_cycle_import_too_many_rows', { limit: 500 }]);
 });
 
+test('Server: ein Rezept ohne Portionenzahl laesst sich nicht erfassen und nennt den Fall, Status 400', async () => {
+  const id = Number(db.prepare("INSERT INTO recipes (title, created_by) VALUES ('Suppe', ?)").run(admin).lastInsertRowid);
+  const r = await call('POST', '/nutrition/entries/from-recipe', { recipe_id: id, portions: 1, consumed_at: '2026-06-05T12:00' });
+  assert.deepEqual([r.status, r.body?.reason], [400, 'health_nutrition_recipe_no_servings']);
+});
+
 // Critique R19: unmoegliche Vitalwerte nennen ihren Fall (server/routes/health/vital-limits.js).
 test('Server: ein unmoeglicher Vitalwert nennt seinen Fall, Status 400', async () => {
   const at = '2026-06-05T08:00';
@@ -155,7 +160,7 @@ test('Server: ein unmoeglicher Vitalwert nennt seinen Fall, Status 400', async (
 test('Server: jeder Gesundheits-Grund hat einen Satz, und jeder "gibt es nicht mehr" laedt nach', () => {
   const reasons = new Set([...SERVER_GONE.map((c) => c[3]), 'health_prevention_selected_type_not_found',
     'health_cycle_import_too_large', 'health_cycle_import_no_rows', 'health_cycle_import_too_many_rows',
-    'health_vital_bp_order', 'health_vital_out_of_range', 'health_vital_unit_invalid']);
+    'health_vital_bp_order', 'health_vital_out_of_range', 'health_vital_unit_invalid', 'health_nutrition_recipe_no_servings']);
   for (const reason of reasons) {
     assert.ok(CASE_MESSAGES.has(reason), `${reason}: kein Satz`);
     assert.equal(GONE_REASONS.has(reason), reason.endsWith('_not_found'), reason);
@@ -211,10 +216,18 @@ async function mit(schreiben, lauf) {
  * Zuhoerer an einem Attrappen-Panel. `werte` belegt Felder. Liefert
  * `absenden(selector)` (der Submit-Handler des Formulars) und `element`.
  */
+/**
+ * @typedef {{ onSave: (panel: unknown) => void, content?: unknown, mount?: (body: unknown, lifecycle: { signal: AbortSignal }) => unknown }} DialogOpts
+ * @typedef {{
+ *   __openModal?: (o: DialogOpts) => void,
+ *   __reportFieldError?: (feld: unknown, text: string) => unknown,
+ *   __constraintErrors?: (form: unknown) => Array<[unknown, string]>,
+ * }} HealthErrorsGlobal
+ */
 async function dialog(oeffne, werte = {}) {
-  let opts = null;
-  globalThis.__openModal = (o) => { opts = o; };
-  try { await oeffne(); } finally { delete globalThis.__openModal; }
+  let opts = /** @type {DialogOpts | null} */ (null);
+  /** @type {HealthErrorsGlobal} */ (globalThis).__openModal = (o) => { opts = o; };
+  try { await oeffne(); } finally { delete /** @type {HealthErrorsGlobal} */ (globalThis).__openModal; }
   assert.ok(opts, 'der Dialog wurde geoeffnet');
   const handlers = new Map();
   const elements = new Map();
@@ -225,7 +238,9 @@ async function dialog(oeffne, werte = {}) {
         value: '', checked: false, hidden: false, disabled: false, dataset: {}, files: [], html: null, style: {},
         addEventListener(type, fn) { handlers.set(`${selector}:${type}`, fn); },
         focus() { fokus.push(selector); },
-        replaceChildren() { this.html = ''; },
+        // draw() (lit-html) zeichnet in das Dokument des Ziels und setzt den Baum ein.
+        ownerDocument: litDocument,
+        replaceChildren(/** @type {any[]} */ ...nodes) { this.html = nodesMarkup(nodes); },
         insertAdjacentHTML(_p, html) { this.html = (this.html ?? '') + html; },
         setAttribute() {}, removeAttribute() {}, classList: { add() {}, remove() {}, toggle() {} },
         querySelector: () => null, querySelectorAll: () => [],
@@ -240,7 +255,8 @@ async function dialog(oeffne, werte = {}) {
     addEventListener() {},
   });
   return {
-    element, fokus,
+    // Ein Dialog mit `mount` (lit-html) liefert seinen Rumpf wie vorher `content`.
+    element, fokus, content: mountedMarkup(/** @type {Parameters<typeof mountedMarkup>[0]} */ (opts)),
     absenden: (selector) => {
       const fn = handlers.get(`${selector}:submit`);
       assert.equal(typeof fn, 'function', `${selector} hat einen Submit-Handler`);
@@ -258,16 +274,26 @@ const assertNoServerText = () => {
   for (const [text] of toasts) assert.doesNotMatch(String(text), /Server sentence/, 'der Text des Servers im Toast');
 };
 
+// Der Griff eines offenen Dialogs, wie openModal() ihn liefert: close()
+// schliesst DIESEN Dialog, mit dem Kontext seines Oeffnens (#1997). Die
+// Loeschwege bekommen ihn vom Dialog, aus dem sie kommen.
+/** @returns {import('../public/components/modal/index.ts').DialogHandle} */
+const griff = () => {
+  const stubs = /** @type {{ __modalContextId?: () => string, __closeModal?: (opts: object) => boolean }} */ (/** @type {unknown} */ (globalThis));
+  const context = stubs.__modalContextId?.() ?? 'test-modal-context';
+  return { signal: new AbortController().signal, isOpen: () => true, close: async (o = {}) => Boolean(stubs.__closeModal?.({ ...o, context })) };
+};
+
 // Loeschen: die 404 der Gesundheit heisst "geloescht" ODER "Betreuung entzogen,
 // die Zeile steht noch" - deshalb nie ein Erfolg, sondern der Satz und frischer
 // Stand vom Server (Codex an #1971).
 const LOESCHEN = [
-  ['Medikament', () => page.deleteMed({ id: 3 }), '/health/medications/3', 'health_medication_not_found', 'health.errorMedicationGone', 'health.meds.deleteError', null],
-  ['Dosis-Eintrag', () => page.deleteMedLog({ id: 4 }), '/health/logs/4', 'health_dose_not_found', 'health.errorDoseGone', 'health.meds.log.saveError', null],
-  ['Befund', () => page.deleteLabReport({ id: 5 }), '/health/labs/5', 'health_lab_report_not_found', 'health.errorLabReportGone', 'health.labs.deleteError', '/health/labs'],
-  ['Aktivitaet', () => page.deleteActivity({ id: 6 }), '/health/activities/6', 'health_activity_not_found', 'health.errorActivityGone', 'health.activity.deleteError', '/health/activities'],
-  ['Periode', () => page.deletePeriod({ id: 7 }), '/health/cycle/periods/7', 'health_cycle_period_not_found', 'health.errorPeriodGone', 'health.cycle.deleteError', '/health/cycle/periods'],
-  ['Tageseintrag', () => page.deleteDayLog({ id: 8 }), '/health/cycle/logs/8', 'health_cycle_log_not_found', 'health.errorCycleDayGone', 'health.cycle.deleteError', '/health/cycle/logs'],
+  ['Medikament', () => page.deleteMed(/** @type {import('../public/pages/health/types.ts').MedicationRow} */ (/** @type {unknown} */ ({ id: 3 }))), '/health/medications/3', 'health_medication_not_found', 'health.errorMedicationGone', 'health.meds.deleteError', null],
+  ['Dosis-Eintrag', () => page.deleteMedLog({ id: 4 }, griff()), '/health/logs/4', 'health_dose_not_found', 'health.errorDoseGone', 'health.meds.log.saveError', null],
+  ['Befund', () => page.deleteLabReport(/** @type {import('../public/pages/health/types.ts').LabReportRow} */ (/** @type {unknown} */ ({ id: 5 }))), '/health/labs/5', 'health_lab_report_not_found', 'health.errorLabReportGone', 'health.labs.deleteError', '/health/labs'],
+  ['Aktivitaet', () => page.deleteActivity(/** @type {import('../public/pages/health/types.ts').ActivityRow} */ (/** @type {unknown} */ ({ id: 6 })), griff()), '/health/activities/6', 'health_activity_not_found', 'health.errorActivityGone', 'health.activity.deleteError', '/health/activities'],
+  ['Periode', () => page.deletePeriod(/** @type {import('../public/pages/health/types.ts').CyclePeriodRow} */ (/** @type {unknown} */ ({ id: 7 })), griff()), '/health/cycle/periods/7', 'health_cycle_period_not_found', 'health.errorPeriodGone', 'health.cycle.deleteError', '/health/cycle/periods'],
+  ['Tageseintrag', () => page.deleteDayLog(/** @type {import('../public/pages/health/types.ts').CycleDayLogRow} */ (/** @type {unknown} */ ({ id: 8 })), griff()), '/health/cycle/logs/8', 'health_cycle_log_not_found', 'health.errorCycleDayGone', 'health.cycle.deleteError', '/health/cycle/logs'],
 ];
 
 // Seit R23 (D6) gehen Dosis-Eintrag, Aktivitaet, Periode und Tageseintrag mit
@@ -343,7 +369,7 @@ test('Seite: ein Messwert mit Ruecknahme-Toast, dessen Loeschen "nicht gefunden"
       delete globalThis.__undoStub;
     }
     assert.ok(opts, 'der Ruecknahme-Weg wurde gestartet');
-    // Wie utils/ux.js nach Ablauf der Frist: commit, und scheitert er, restore(err).
+    // Wie utils/undo-delete.ts nach Ablauf der Frist: commit, und scheitert er, restore(err).
     const { calls, gets, closed } = await mit({ delete: async () => { throw err; } }, async () => {
       try { await opts.commit({ keepalive: false }); } catch (e) { opts.restore(e); }
     });
@@ -361,7 +387,7 @@ test('Seite: ein Messwert mit Ruecknahme-Toast, dessen Loeschen "nicht gefunden"
 test('Seite: das Medikament ist weg, waehrend der Dialog offen ist - sein Satz, der Dialog geht zu, die Seite laedt nach', async () => {
   // Ein anderer Fall des "gibt es nicht mehr" am Loeschweg: nicht das Ding selbst.
   const { closed } = await mit({ delete: async () => { throw fehler(404, 'health_dose_not_found'); } },
-    () => page.deleteMed({ id: 3 }));
+    () => page.deleteMed(/** @type {import('../public/pages/health/types.ts').MedicationRow} */ (/** @type {unknown} */ ({ id: 3 }))));
   assert.deepEqual(toasts, [['health.errorDoseGone', 'danger']]);
   assert.equal(closed.length, 1);
 });
@@ -433,6 +459,8 @@ test('Seite: ein Nachladen, das vor dem gelungenen Loeschen losging, bringt die 
   }
   let release;
   const held = new Promise((r) => { release = r; });
+  let begun = () => {};
+  const started = /** @type {Promise<void>} */ (new Promise((r) => { begun = r; }));
   await mit({ delete: async (path) => {
     if (path === '/health/vitals/31') throw fehler(404, 'health_vital_not_found');
     return {};
@@ -442,10 +470,13 @@ test('Seite: ein Nachladen, das vor dem gelungenen Loeschen losging, bringt die 
     // gelungen ist - sie traegt die Zeile 32 noch (Codex an #1971).
     globalThis.__apiStub.get = async (path) => {
       if (!path.startsWith('/health/vitals')) return get(path);
+      begun();
       await held;
       return { data: [b] };
     };
     try { await undo[0].commit({ keepalive: false }); } catch (e) { undo[0].restore(e); }
+    // Erst wenn die Anfrage draussen ist: restore() holt vorher die Betreuungen.
+    await started;
     await undo[1].commit({ keepalive: false });
     release();
   });
@@ -456,6 +487,27 @@ test('Seite: ein Nachladen, das vor dem gelungenen Loeschen losging, bringt die 
 const vorsorgeDialog = (row) => dialog(() => page.openPreventionModal(row), {
   '#prevention-type': { value: '12' }, '#prevention-name': { value: '' }, '#prevention-given-on': { value: '2026-01-05' },
   '#prevention-next-due': null,
+});
+
+test('Seite: das Intervall-Feld der Vorsorge ist ein festbreites Wertfeld, keine schrumpfende Flex-Zeile (#3088)', async () => {
+  // Wert und Einheit teilten sich eine Flex-Zeile (`flex: 1` / `flex: 0 0
+  // auto`): die Auswahl behielt ihre volle Breite, die Zahl schrumpfte darum
+  // bis zur Unlesbarkeit. Die geteilte `.form-composite`-Klasse (schon fuer
+  // Vitalwerte im selben Modul im Einsatz) gibt dem Wertfeld eine feste
+  // Breite, die 600 (50 Jahre) immer zeigt.
+  page.setViewStateForTest('prevention', { types: [{ id: 12, name: 'Tetanus' }], records: [] });
+  try {
+    const d = await vorsorgeDialog({ id: 30, type_id: 12, given_on: '2026-01-05', interval_months: 6 });
+    assert.match(d.content, /class="form-composite"/, 'die Wert-Einheit-Zeile nutzt die geteilte Composite-Klasse');
+    assert.match(
+      d.content,
+      /id="prevention-interval"[^>]*class="form-input form-composite__part form-composite__part--wide"|class="form-input form-composite__part form-composite__part--wide"[^>]*id="prevention-interval"/,
+      'das Wertfeld traegt eine feste Mindestbreite statt flex:1',
+    );
+    assert.doesNotMatch(d.content, /health-prevention-interval-row/, 'die alte schrumpfende Flex-Zeile ist weg');
+  } finally {
+    page.setViewStateForTest('prevention', { types: [], records: [] });
+  }
 });
 
 test('Seite: die gewaehlte Vorsorgeart geht als Zahl ueber die Leitung (#2810)', async () => {
@@ -544,26 +596,19 @@ test('Seite: der Import der Historie sagt die Grenze in der Sprache der App, nic
 });
 
 // Einstellungen: das Register der Vorsorgearten.
-test('Einstellungen: eine Vorsorgeart speichern, die ein anderer Admin geloescht hat - ihr Satz, der Dialog geht zu', async () => {
-  const d = await dialog(() => settings.openTypeModal({ id: 12, name: 'Tetanus', kind: 'vaccination', icon: 'syringe' }), {
-    '#hpt-name': { value: 'Tetanus' }, '#hpt-kind': { value: 'vaccination' }, '#hpt-interval': { value: '' },
-    '#hpt-interval-unit': { value: 'months' }, '#hpt-icon': { value: 'syringe' },
-  });
-  const { closed } = await mit({ patch: async () => { throw fehler(404, 'health_prevention_type_not_found'); } },
-    () => d.absenden('#health-prevention-type-form'));
-  assert.deepEqual(toasts, [['health.errorPreventionTypeGone', 'danger']]);
-  assert.equal(closed.length, 1);
-});
+// Einstellungen, die Vorsorgearten: der Satz zum Fall und das Schliessen nur des eigenen Dialogs
+// nach Anlegen, Aendern und Loeschen (#1909, #1997) - test:settings-module-sheets-browser.
 
 // #1997: die ERFOLGSWEGE. Kommt die Antwort erst, nachdem der Nutzer den
 // Dialog geschlossen und einen anderen geoeffnet hat, schliesst sie nur den
-// EIGENEN. Ob der Slot noch denselben Dialog haelt, entscheidet
-// closeModal({ context }) in components/modal.js (am echten Modul gemessen in
-// test-modal-dead-time.js); hier zaehlt die Verdrahtung: jeder Erfolgsweg der
-// Seite reicht den VOR der Anfrage gemerkten Kontext hinein. Ohne ihn traefe
-// das force-Schliessen den Dialog, der gerade offen ist, samt seinen Eingaben.
+// EIGENEN. Ob der Slot noch denselben Dialog haelt, entscheidet der Griff, den
+// openModal() in components/modal/ liefert (close() wie closeModal({ context }),
+// am echten Modul gemessen in test-modal-dead-time.js); hier zaehlt die
+// Verdrahtung: jeder Erfolgsweg der Seite schliesst ueber den Griff seines
+// Dialogs, also mit dem Kontext seines Oeffnens. Ein closeModal() ohne ihn
+// traefe den Dialog, der gerade offen ist, samt seinen Eingaben.
 const ERFOLGSWEGE = [
-  ['Messwert', () => dialog(() => page.openVitalModal({ type: 'weight' }), {
+  ['Messwert', () => dialog(() => page.openVitalModal(/** @type {import('../public/pages/health/dialogs/vital.ts').OpenVitalOptions} */ (/** @type {unknown} */ ({ type: 'weight' }))), {
     '#vital-measured-at': { value: '2026-01-05T08:00' }, '#vital-value': { value: '70' },
   }), '#vital-form'],
   ['Dosis-Eintrag', () => dialog(() => page.openMedLogModal(4), { '#medlog-status': { value: 'skipped' } }), '#medlog-form'],
@@ -588,7 +633,7 @@ test('Seite: Erfolg nach Dialogwechsel - jeder Erfolgsweg schliesst nur mit dem 
   page.setViewStateForTest('prevention', { types: [{ id: 12, name: 'Tetanus' }], records: [] });
   const wege = [
     ...ERFOLGSWEGE.map(([name, oeffne, form]) => [name, async () => { const d = await oeffne(); await d.absenden(form); }]),
-    ['Dosis-Eintrag loeschen', () => page.deleteMedLog({ id: 4 })],
+    ['Dosis-Eintrag loeschen', () => page.deleteMedLog({ id: 4 }, griff())],
   ];
   try {
     for (const [name, lauf] of wege) {
@@ -617,53 +662,6 @@ test('Seite: Erfolg nach Dialogwechsel - jeder Erfolgsweg schliesst nur mit dem 
   }
 });
 
-// #1997, Einstellungen: dieselbe Regel fuer das Register der Vorsorgearten.
-// Das Loeschen fragt vorher ueber confirmOverModal nach, die den Dialog parkt:
-// der Kontext wird VOR der Rueckfrage festgehalten, sonst gehoerte er ihr.
-test('Einstellungen: Erfolg nach Dialogwechsel - Vorsorgeart anlegen, aendern, loeschen schliessen nur mit dem Kontext von VOR Rueckfrage und Anfrage (#1997)', async () => {
-  const FELDER = {
-    '#hpt-name': { value: 'Tetanus' }, '#hpt-kind': { value: 'vaccination' }, '#hpt-interval': { value: '' },
-    '#hpt-interval-unit': { value: 'months' }, '#hpt-icon': { value: 'syringe' },
-  };
-  const ART = { id: 12, name: 'Tetanus', kind: 'vaccination', icon: 'syringe' };
-  // Die Seite einmal an einen Attrappen-Container haengen: das Loeschen laedt
-  // danach die Liste neu und zeichnet dorthin.
-  const healthSettings = await import('../public/settings/pages/modules-health.js');
-  globalThis.__apiStub = { get: async () => ({ data: [] }) };
-  try {
-    await healthSettings.render({ replaceChildren() {}, insertAdjacentHTML() {}, querySelector: () => null, querySelectorAll: () => [] });
-  } finally {
-    delete globalThis.__apiStub;
-  }
-  const wege = [
-    ['Vorsorgeart anlegen', false, async () => (await dialog(() => settings.openTypeModal(null), FELDER)).absenden('#health-prevention-type-form')],
-    ['Vorsorgeart aendern', false, async () => (await dialog(() => settings.openTypeModal(ART), FELDER)).absenden('#health-prevention-type-form')],
-    ['Vorsorgeart loeschen (mit Rueckfrage)', true, async () => (await dialog(() => settings.openTypeModal(ART), FELDER)).klicken('[data-action="delete"]')],
-  ];
-  for (const [name, mitRueckfrage, lauf] of wege) {
-    let kontext = 'eigener-dialog';
-    let gefragt = 0;
-    globalThis.__modalContextId = () => kontext;
-    globalThis.__confirmOverModal = async () => { gefragt += 1; kontext = 'die-rueckfrage'; return true; };
-    const wechsel = (antwort) => { kontext = 'ein-anderer-dialog'; return antwort; };
-    try {
-      const { closed, calls } = await mit({
-        post: () => wechsel({ data: { id: 13 } }), patch: () => wechsel({ data: {} }), delete: () => wechsel({}),
-      }, lauf);
-      assert.equal(gefragt, mitRueckfrage ? 1 : 0, `${name}: die Rueckfrage kam ${gefragt}-mal`);
-      assert.ok(calls.some(([verb]) => verb !== 'GET'), `${name}: der Weg schreibt`);
-      assert.equal(toasts.some(([, art]) => art === 'danger'), false, `${name}: der Erfolg ist kein Fehler (${JSON.stringify(toasts)})`);
-      assert.equal(closed.length, 1, `${name}: genau ein Schliessen`);
-      assert.equal(closed[0].force, true, `${name}: force wie bisher`);
-      assert.equal(closed[0].context, 'eigener-dialog',
-        `${name}: geschlossen wird mit ${JSON.stringify(closed[0].context)} statt mit dem Kontext von vor Rueckfrage und Anfrage`);
-    } finally {
-      delete globalThis.__modalContextId;
-      delete globalThis.__confirmOverModal;
-    }
-  }
-});
-
 // ---------------------------------------------------------------------------
 // KEINE BROWSER-BLASEN, KEINE ORTLOSEN TOASTS (Critique R21, a5)
 //
@@ -675,24 +673,37 @@ test('Einstellungen: Erfolg nach Dialogwechsel - Vorsorgeart anlegen, aendern, l
 // die Regeln des Markups (constraintErrors) und meldet am Feld.
 // ---------------------------------------------------------------------------
 
-test('Seite: jedes Gesundheitsformular traegt novalidate und fragt die Regeln seines Markups (Critique R21)', () => {
-  const src = readFileSync(new URL('../public/pages/health.js', import.meta.url), 'utf8');
-  const forms = [...src.matchAll(/<form id="([\w-]+)"([^>]*)>/g)];
-  assert.ok(forms.length >= 12, `Reichweite: ${forms.length} Formulare gefunden`);
-  const ohne = forms.filter(([, , attrs]) => !/\bnovalidate\b/.test(attrs)).map(([, id]) => id);
-  assert.deepEqual(ohne, [], 'ohne novalidate zeigt der Browser seine Blase');
-  for (const [, id] of forms) {
-    // Der Handler haengt am Formular per Selektor - oder, beim Messwert, an
-    // der Variablen `form` hinter dem Markup.
-    let at = src.indexOf(`'#${id}').addEventListener('submit'`);
-    if (at < 0) at = src.indexOf("form.addEventListener('submit'", src.indexOf(`<form id="${id}"`));
-    assert.ok(at > 0, `${id}: Submit-Handler gefunden`);
-    const handler = src.slice(at, at + 1600);
-    assert.match(handler, /reportFieldErrors\(\[?\s*(?:\.\.\.)?constraintErrors\(/, `${id}: der Handler meldet die Regeln des Markups am Feld`);
+test('Seite: jedes Gesundheitsformular traegt novalidate und fragt die Regeln seines Markups (Critique R21)', async () => {
+  // Gemessen an den zwoelf Dialogen selbst (ERFOLGSWEGE): das Markup, das
+  // openModal() bekommt, und der Submit-Handler, der daran haengt.
+  assert.equal(ERFOLGSWEGE.length, 12, 'Reichweite: zwoelf Gesundheitsformulare');
+  page.setViewStateForTest('meds', { list: [{ id: 3, name: 'Ibuprofen' }], logsByMed: { 3: [{ id: 4, status: 'taken', taken_at: '2026-01-05T08:00' }] } });
+  page.setViewStateForTest('prevention', { types: [{ id: 12, name: 'Tetanus' }], records: [] });
+  /** @type {Array<[unknown, string]>} */
+  const gemeldet = [];
+  /** @type {HealthErrorsGlobal} */ (globalThis).__reportFieldError = (feld, text) => gemeldet.push([feld, text]);
+  /** @type {HealthErrorsGlobal} */ (globalThis).__constraintErrors = (form) => [[form ?? 'feld', 'common.fieldMin{"min":"15"}']];
+  try {
+    for (const [name, oeffne, formSel] of /** @type {Array<[string, () => ReturnType<typeof dialog>, string]>} */ (/** @type {unknown} */ (ERFOLGSWEGE))) {
+      const d = await oeffne();
+      const forms = select(parseHtml(d.content), 'form');
+      assert.deepEqual(forms.map((f) => `#${f.getAttribute('id')}`), [formSel], `${name}: genau das eine Formular`);
+      assert.ok(forms[0].hasAttribute('novalidate'), `${name}: ohne novalidate zeigt der Browser seine Blase`);
+      gemeldet.length = 0;
+      const { calls } = await mit({}, () => d.absenden(formSel));
+      assert.deepEqual(gemeldet.map(([, text]) => text), ['common.fieldMin{"min":"15"}'],
+        `${name}: der Handler meldet die Regeln des Markups am Feld`);
+      assert.equal(calls.filter(([verb]) => verb !== 'GET').length, 0, `${name}: ein Feldfehler sendet nichts`);
+    }
+  } finally {
+    delete /** @type {HealthErrorsGlobal} */ (globalThis).__reportFieldError;
+    delete /** @type {HealthErrorsGlobal} */ (globalThis).__constraintErrors;
+    page.setViewStateForTest('meds', { list: [], logsByMed: {} });
+    page.setViewStateForTest('prevention', { types: [], records: [] });
   }
   // Ein Blutdruck ist nie ein Beispiel: "120 / 80" und "72" standen grau in
   // leeren Feldern und lasen sich wie eine eingetragene Messung.
-  const pair = page.valueFieldsMarkup('bp');
+  const pair = markupOf(page.valueFieldsMarkup('bp'));
   assert.match(pair, /id="vital-sys"/, 'Vorbedingung: das Blutdruck-Paar');
   assert.doesNotMatch(pair, /placeholder=/, 'keine Beispielwerte als Platzhalter');
 });
@@ -739,7 +750,7 @@ test('Seite: Import der Historie ohne Inhalt meldet am Einfuegefeld, Aktivitaet 
     // Handler an, bevor er etwas sendet (Messwert, Zyklus-Einstellungen).
     gemeldet.length = 0;
     globalThis.__constraintErrors = (form) => [[form ?? 'feld', 'common.fieldMin{"min":"15"}']];
-    const vital = await dialog(() => page.openVitalModal({ type: 'weight' }), {
+    const vital = await dialog(() => page.openVitalModal(/** @type {import('../public/pages/health/dialogs/vital.ts').OpenVitalOptions} */ (/** @type {unknown} */ ({ type: 'weight' }))), {
       '#vital-measured-at': { value: '2026-01-05T08:00' }, '#vital-value': { value: '70' },
     });
     const { calls } = await mit({}, () => vital.absenden('#vital-form'));
@@ -748,5 +759,55 @@ test('Seite: Import der Historie ohne Inhalt meldet am Einfuegefeld, Aktivitaet 
   } finally {
     delete globalThis.__reportFieldError;
     delete globalThis.__constraintErrors;
+  }
+});
+
+// Codex-Review zu #3232: der Dosis-Eintrag-Dialog entschied am SCHNAPPSCHUSS
+// beim Oeffnen, ob er `stock_deduct` oder `stock_credit` mitschickt. Aendert
+// ein anderer Tab den Eintrag, solange der Dialog offen ist, sieht der Server
+// einen echten Statuswechsel, bekommt aber keinen Betrag dazu - Eintrag und
+// Bestand laufen auseinander. Der Server bucht ohnehin nur den tatsaechlichen
+// Wechsel (am Stand der Zeile); der Dialog muss ihm den Betrag deshalb immer
+// nennen. Gemessen gegen den echten Server.
+test('Dosis-Eintrag: der Dialog bucht am Stand des Servers, nicht am Schnappschuss beim Oeffnen (#3176, Codex)', async () => {
+  const med = await call('POST', '/medications', { name: 'Schnappschuss', stock_qty: 10 });
+  assert.equal(med.status, 201, JSON.stringify(med.body));
+  const medId = med.body.data.id;
+  const stock = () => db.prepare('SELECT stock_qty FROM medications WHERE id = ?').get(medId).stock_qty;
+  const durchreichen = {
+    patch: async (/** @type {string} */ path, /** @type {object} */ body) => {
+      const res = await call('PATCH', path.replace(/^\/health/, ''), body);
+      if (res.status >= 400) throw Object.assign(new Error('PATCH'), { status: res.status, data: res.body });
+      return res.body;
+    },
+  };
+  const zeige = (/** @type {object} */ row) => page.setViewStateForTest('meds', { list: [{ id: medId, name: 'Schnappschuss' }], logsByMed: { [medId]: [row] } });
+  try {
+    // 1. Offen als "genommen", ein anderer Tab nimmt zurueck, hier wird "genommen" gespeichert.
+    const log = await call('POST', `/medications/${medId}/logs`, { status: 'taken', dose_qty: 1, stock_deduct: 1, taken_at: '2026-01-05T08:00' });
+    const logId = log.body.data.id;
+    assert.equal(stock(), 9);
+    zeige(log.body.data);
+    const genommen = await dialog(() => page.openMedLogModal(logId), {
+      '#medlog-status': { value: 'taken' }, '#medlog-date': { value: '2026-01-05' }, '#medlog-time': { value: '08:00' },
+    });
+    await call('PATCH', `/logs/${logId}`, { status: 'pending', stock_credit: 1 });
+    assert.equal(stock(), 10, 'der andere Tab hat gutgeschrieben');
+    await mit(durchreichen, () => genommen.absenden('#medlog-form'));
+    assert.equal(db.prepare('SELECT status FROM medication_logs WHERE id = ?').get(logId).status, 'taken');
+    assert.equal(stock(), 9, 'pending -> taken am Server: die Dosis geht ab, obwohl der Dialog "genommen" schon beim Oeffnen sah');
+
+    // 2. Offen als "steht aus", ein anderer Tab hakt ab, hier wird "uebersprungen" gespeichert.
+    await call('PATCH', `/logs/${logId}`, { status: 'pending', stock_credit: 1 });
+    assert.equal(stock(), 10);
+    zeige(db.prepare('SELECT * FROM medication_logs WHERE id = ?').get(logId));
+    const ausstehend = await dialog(() => page.openMedLogModal(logId), { '#medlog-status': { value: 'skipped' } });
+    await call('PATCH', `/logs/${logId}`, { status: 'taken', stock_deduct: 1 });
+    assert.equal(stock(), 9, 'der andere Tab hat abgezogen');
+    await mit(durchreichen, () => ausstehend.absenden('#medlog-form'));
+    assert.equal(db.prepare('SELECT status FROM medication_logs WHERE id = ?').get(logId).status, 'skipped');
+    assert.equal(stock(), 10, 'taken -> skipped am Server: die Dosis geht zurueck, obwohl der Dialog "steht aus" beim Oeffnen sah');
+  } finally {
+    page.setViewStateForTest('meds', { list: [], logsByMed: {} });
   }
 });

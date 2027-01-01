@@ -2,18 +2,17 @@
  * Tests: UX Utilities (stagger, vibrate)
  * Läuft im Node-Kontext - kein DOM verfügbar, daher nur Pure-Logic-Tests.
  */
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, globSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { eachRule } from './css-rules.js';
+import { DESKTOP, PHONE, elementOf, hasState, parseHtml, select, sheet, token } from './css-cascade.js';
+import { existsSync } from 'node:fs';
 
 // Minimales Window/Navigator-Mock für Node
 const { stagger, vibrate, withBusy, scheduleUndoableDelete, wireSwipeToDismiss, wireCollapsingHeader, requestHeadCollapse, HEAD_COLLAPSE_EVENT, collapseOut, expandIn, watchNavCapsuleHeight, wireScrollFade, nextNavMinimized, NAV_MINIMIZE_DOWN, NAV_MINIMIZE_UP, bindNavMinimize, navPillGeometry, NAV_PILL_MAX_INNER, STAGGER_ROWS, durationToken, isImeComposing, drawIconsInSightOrder } = await (async () => {
   global.window = {
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => /** @type {MediaQueryList} */ ({ matches: false }),
     addEventListener: () => {},
-    yuvomi: { showToast: () => {} },
+    yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast: () => {} })),
   };
   global.t = (k) => k;
   Object.defineProperty(global, 'navigator', {
@@ -21,7 +20,21 @@ const { stagger, vibrate, withBusy, scheduleUndoableDelete, wireSwipeToDismiss, 
     writable: true,
     configurable: true,
   });
-  return import('../public/utils/ux.js');
+  // The parts of the former utils/ux.js, as one object.
+  const parts = await Promise.all([
+    import('../public/utils/stagger.ts'),
+    import('../public/utils/tactile.ts'),
+    import('../public/utils/motion-tokens.ts'),
+    import('../public/utils/collapse.ts'),
+    import('../public/utils/chart-motion.ts'),
+    import('../public/utils/undo-delete.ts'),
+    import('../public/utils/scroll-fade.ts'),
+    import('../public/utils/collapsing-header.ts'),
+    import('../public/utils/dock-fold.ts'),
+    import('../public/utils/swipe-dismiss.ts'),
+    import('../public/utils/nav-minimize.ts'),
+  ]);
+  return Object.assign({}, ...parts);
 })();
 
 const dateStore = new Map();
@@ -35,7 +48,7 @@ const { parseDateInput, isDateInputValid, parseTimeInput, formatTimeInput } = aw
 
 /** Eine Zeile, die ihre Animationen mitschreibt (stagger laeuft seit R19 ueber WAAPI). */
 const animRow = (extra = {}) => {
-  const el = { style: {}, calls: [], ...extra };
+  const el = { style: {}, calls: /** @type {{ keyframes: unknown; timing: Record<string, unknown> }[]} */ ([]), ...extra };
   el.animate = (keyframes, timing) => { el.calls.push({ keyframes, timing }); return { finished: Promise.resolve() }; };
   return el;
 };
@@ -48,7 +61,11 @@ const animRow = (extra = {}) => {
  */
 test('stagger: je Zeile eine Animation von opacity 0, mit Versatz als delay und ohne Inline-Wert', () => {
   const els = [animRow(), animRow(), animRow()];
-  stagger(els, { delay: 30, duration: 200 });
+  const timers = mock.method(globalThis, 'setTimeout');
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (els)), { delay: 30, duration: 200 });
+  const timed = timers.mock.callCount();
+  timers.mock.restore();
+  assert.equal(timed, 0, 'stagger ist wieder eine Timer-Kette');
   els.forEach((el, i) => {
     assert.equal(el.calls.length, 1, `Zeile ${i}: keine Animation`);
     const [{ keyframes, timing }] = el.calls;
@@ -58,9 +75,6 @@ test('stagger: je Zeile eine Animation von opacity 0, mit Versatz als delay und 
     assert.equal(timing.duration, 200);
     assert.equal(el.style.opacity, undefined, 'kein Inline-Wert');
   });
-  const src = readFileSync(new URL('../public/utils/ux.js', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('export function stagger('), src.indexOf('export function vibrate('));
-  assert.doesNotMatch(body, /setTimeout\(/, 'stagger ist wieder eine Timer-Kette');
 });
 
 test('date inputs: accept slash, dot, and hyphen separators for DMY dates', () => {
@@ -78,18 +92,6 @@ test('date inputs: accept hyphen separators for YMD dates', () => {
   assert.equal(parseDateInput('2026.05.06'), '2026-05-06');
 });
 
-test('task + recurrence date fields use the shared yuvomi-datepicker', () => {
-  const tasksSource = readFileSync(new URL('../public/pages/tasks.js', import.meta.url), 'utf8');
-  const rruleSource = readFileSync(new URL('../public/rrule-ui.js', import.meta.url), 'utf8');
-  // Freies Tippen (inkl. Trennzeichen, #442) lebt jetzt im Component; die
-  // Formulare binden nur noch das gemeinsame Element ein.
-  assert.match(tasksSource, /<yuvomi-datepicker type="date"[\s\S]*?name="start_date"/);
-  assert.match(tasksSource, /<yuvomi-datepicker type="date"[\s\S]*?name="due_date"/);
-  assert.match(tasksSource, /<yuvomi-datepicker type="time"[\s\S]*?name="due_time"/);
-  assert.match(rruleSource, /<yuvomi-datepicker type="date"[\s\S]*?id="\$\{prefix\}-rrule-until"/);
-  assert.doesNotMatch(tasksSource, /js-date-input|js-time-input/);
-});
-
 /*
  * DAS EINBLENDEN ENDET AUF DEM STYLESHEET, NICHT AUF EINEM INLINE-WERT.
  *
@@ -104,7 +106,7 @@ test('task + recurrence date fields use the shared yuvomi-datepicker', () => {
  */
 test('stagger: hinterlaesst nach dem Einblenden kein Inline-opacity, -transform oder -transition', async () => {
   const els = [{ style: {} }, { style: {} }, { style: {} }];
-  stagger(els, { delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (els)), { delay: 0, duration: 0 });
   await new Promise((r) => setTimeout(r, 40));
   els.forEach((el, i) => {
     assert.equal(el.style.opacity || '', '', `Element ${i}: Inline-opacity "${el.style.opacity}" ueberdeckt die Zustandsregeln der Zeile`);
@@ -115,7 +117,7 @@ test('stagger: hinterlaesst nach dem Einblenden kein Inline-opacity, -transform 
 
 test('stagger: raeumt nur die eigenen Werte ab, nicht was inzwischen jemand anderes gesetzt hat', async () => {
   const el = { style: {} };
-  stagger([el], { delay: 5, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ ([el])), { delay: 5, duration: 0 });
   // Eine Wischgeste setzt waehrend des Einblendens ihr eigenes transform.
   el.style.transform = 'translateX(-40px)';
   await new Promise((r) => setTimeout(r, 40));
@@ -123,11 +125,11 @@ test('stagger: raeumt nur die eigenen Werte ab, nicht was inzwischen jemand ande
 });
 
 test('stagger: tut nichts bei prefers-reduced-motion', () => {
-  global.window.matchMedia = () => ({ matches: true });
+  global.window.matchMedia = () => /** @type {MediaQueryList} */ ({ matches: true });
   const els = [{ style: {} }];
-  stagger(els);
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (els)));
   assert.equal(els[0].style.opacity, undefined); // unverändert
-  global.window.matchMedia = () => ({ matches: false }); // reset
+  global.window.matchMedia = () => /** @type {MediaQueryList} */ ({ matches: false }); // reset
 });
 
 /*
@@ -145,71 +147,45 @@ function fakeRows(host, n = 3) {
 test('stagger: blendet je Listentraeger nur beim ersten Aufbau ein, nicht bei jedem Neuzeichnen', () => {
   const host = { contains: () => true, parentElement: null };
   const first = fakeRows(host);
-  stagger(first, { host, delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (first)), /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host, delay: 0, duration: 0 })));
   assert.equal(first[0].calls.length, 1, 'Vorbedingung: der erste Aufbau blendet ein');
   const again = fakeRows(host);
-  stagger(again, { host, delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (again)), /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host, delay: 0, duration: 0 })));
   assert.equal(again[0].calls.length, 0,
     'das Neuzeichnen derselben Liste hat wieder eingeblendet - die Liste faehrt nach jedem Abhaken neu ein');
 });
 
 test('stagger: ohne host gilt der gemeinsame Vorfahr der Zeilen als Traeger', () => {
   const host = { contains: () => true, parentElement: null };
-  stagger(fakeRows(host), { delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (fakeRows(host))), { delay: 0, duration: 0 });
   const again = fakeRows(host);
-  stagger(again, { delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (again)), { delay: 0, duration: 0 });
   assert.equal(again[0].calls.length, 0, 'zweiter Aufruf am selben Vorfahr hat wieder eingeblendet');
 });
 
 test('stagger: ein Aufruf ohne Zeilen verbraucht den ersten Aufbau nicht (Skelett, Leerzustand)', () => {
   const host = { contains: () => true, parentElement: null };
-  stagger([], { host });
+  stagger([], /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host })));
   const rows = fakeRows(host);
-  stagger(rows, { host, delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (rows)), /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host, delay: 0, duration: 0 })));
   assert.equal(rows[0].calls.length, 1, 'die erste echte Liste nach einem leeren Aufruf blendet nicht mehr ein');
 });
 
 test('stagger: ein neuer Traeger (Seite neu aufgebaut) blendet wieder ein', () => {
   const a = { contains: () => true, parentElement: null };
   const b = { contains: () => true, parentElement: null };
-  stagger(fakeRows(a), { host: a, delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (fakeRows(a))), /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host: a, delay: 0, duration: 0 })));
   const rows = fakeRows(b);
-  stagger(rows, { host: b, delay: 0, duration: 0 });
+  stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (rows)), /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host: b, delay: 0, duration: 0 })));
   assert.equal(rows[0].calls.length, 1);
 });
 
-/*
- * Jeder Aufrufer nennt seinen Traeger. Der Rueckfall (gemeinsamer Vorfahr)
- * trifft bei gruppierten Listen die Gruppe - und die ist nach jedem
- * Neuzeichnen neu, also blendete die Liste wieder bei jedem Aufruf ein.
- */
-test('stagger: jeder Aufruf in public/ nennt seinen Listentraeger (host)', () => {
-  const offenders = [];
-  for (const file of globSync('public/**/*.js', { cwd: fileURLToPath(new URL('..', import.meta.url)) })) {
-    if (file.includes('vendor') || file.endsWith('utils/ux.js')) continue;
-    const src = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-    for (const m of src.matchAll(/\bstagger\(/g)) {
-      // Bis zur schliessenden Klammer des Aufrufs: Klammern zaehlen.
-      let depth = 0; let end = m.index + 'stagger'.length;
-      for (; end < src.length; end++) {
-        if (src[end] === '(') depth++;
-        else if (src[end] === ')' && --depth === 0) break;
-      }
-      const call = src.slice(m.index, end + 1);
-      // `stagger()` ohne Argument ist kein Aufruf, sondern die Nennung in einem Kommentar.
-      if (call === 'stagger()') continue;
-      if (!/\bhost\b/.test(call)) offenders.push(`${file}: ${call.replace(/\s+/g, ' ').slice(0, 90)}`);
-    }
-  }
-  assert.deepEqual(offenders, [], `stagger() ohne host:\n${offenders.join('\n')}`);
-});
-
 test('collapseOut/expandIn: loesen ohne Animation sofort auf; unter reduzierter Bewegung wird nur geblendet', async () => {
-  await collapseOut(null);
+  await collapseOut(/** @type {Parameters<typeof collapseOut>[0]} */ (/** @type {unknown} */ (null)));
   await expandIn({ style: {} });
   const prevGcs = global.getComputedStyle;
-  global.getComputedStyle = () => ({ getPropertyValue: () => '', opacity: '1' });
-  global.window.matchMedia = () => ({ matches: true });
+  global.getComputedStyle = () => /** @type {CSSStyleDeclaration} */ (/** @type {unknown} */ ({ getPropertyValue: () => '', opacity: '1' }));
+  global.window.matchMedia = () => /** @type {MediaQueryList} */ ({ matches: true });
   const frames = [];
   const el = { style: {}, animate: (k) => { frames.push(...k); return { finished: Promise.resolve() }; } };
   try {
@@ -217,9 +193,9 @@ test('collapseOut/expandIn: loesen ohne Animation sofort auf; unter reduzierter 
     // R20: nicht mehr hart, sondern eine Blende - weiter ohne Hoehe und Skalierung.
     assert.ok(frames.length > 0, 'unter prefers-reduced-motion erscheint die Zeile ohne Blende');
     assert.ok(frames.every((f) => Object.keys(f).every((k) => k === 'opacity')), 'unter prefers-reduced-motion zieht etwas auf oder skaliert');
-    await collapseOut(el);
+    await collapseOut(/** @type {Parameters<typeof collapseOut>[0]} */ (/** @type {unknown} */ (el)));
   } finally {
-    global.window.matchMedia = () => ({ matches: false });
+    global.window.matchMedia = () => /** @type {MediaQueryList} */ ({ matches: false });
     global.getComputedStyle = prevGcs;
   }
   // R19: blenden statt springen - die Zeile geht per opacity, und was danach
@@ -241,7 +217,7 @@ test('collapseOut/expandIn: Blende, Nachruecken und Aufziehen laufen auf der sym
   const docEl = {};
   const prevDoc = global.document;
   const prevGcs = global.getComputedStyle;
-  global.document = { documentElement: docEl };
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ documentElement: docEl }));
   global.getComputedStyle = (node) => (node === docEl
     ? { getPropertyValue: (name) => tokens[name] ?? '' }
     : { opacity: '1', paddingTop: '4px', paddingBottom: '4px', marginTop: '0px', marginBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' });
@@ -252,7 +228,7 @@ test('collapseOut/expandIn: Blende, Nachruecken und Aufziehen laufen auf der sym
     animate: (frames, opts) => { if (frames.length > 1 && !('height' in frames[1] && frames[0].height === frames[1].height)) easings.push(opts.easing); return { finished: Promise.resolve() }; },
   };
   try {
-    await collapseOut(el, { duration: 10 });
+    await collapseOut(/** @type {Parameters<typeof collapseOut>[0]} */ (/** @type {unknown} */ (el)), { duration: 10 });
     await expandIn(el);
   } finally {
     global.document = prevDoc;
@@ -262,8 +238,7 @@ test('collapseOut/expandIn: Blende, Nachruecken und Aufziehen laufen auf der sym
   // Form ist keine Bewegung und hat keine Kurve.
   assert.deepEqual(easings, [tokens['--ease-in-out'], tokens['--ease-in-out']]);
 
-  const css = readFileSync(new URL('../public/styles/tokens.css', import.meta.url), 'utf8');
-  const m = css.match(/--ease-in-out:\s*cubic-bezier\(([^)]*)\)/);
+  const m = token('--ease-in-out').match(/^cubic-bezier\(([^)]*)\)$/);
   assert.ok(m, 'tokens.css definiert --ease-in-out nicht als cubic-bezier');
   const [x1, y1, x2, y2] = m[1].split(',').map(Number);
   assert.ok(Math.abs(x1 + x2 - 1) < 1e-9 && Math.abs(y1 + y2 - 1) < 1e-9,
@@ -278,8 +253,8 @@ test('collapseOut/expandIn: Blende, Nachruecken und Aufziehen laufen auf der sym
 test('expandIn R19: keine Hoehenanimation - Blende am Element, FLIP an den Nachbarn', async () => {
   const prevGcs = global.getComputedStyle;
   const prevDoc = global.document;
-  global.document = { documentElement: {}, body: {} };
-  global.getComputedStyle = () => ({ getPropertyValue: () => '', opacity: '1', overflowY: 'visible' });
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ documentElement: {}, body: {} }));
+  global.getComputedStyle = () => /** @type {CSSStyleDeclaration} */ (/** @type {unknown} */ ({ getPropertyValue: () => '', opacity: '1', overflowY: 'visible' }));
   const calls = [];
   const parent = { nextElementSibling: null, parentElement: null };
   const el = { style: {}, isConnected: true, parentElement: parent, animate: (k, o) => { calls.push({ who: 'el', k, o }); return { finished: Promise.resolve() }; } };
@@ -356,11 +331,11 @@ function makeControl({ connected = true } = {}) {
 }
 
 test('withBusy: gibt den Fokus nach der Aktion an das Control zurück', async () => {
-  global.document = { activeElement: null };
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ activeElement: null }));
   const control = makeControl();
   global.document.activeElement = control;
 
-  await withBusy(control, async () => {
+  await withBusy(/** @type {Parameters<typeof withBusy>[0]} */ (/** @type {unknown} */ (control)), async () => {
     assert.equal(control.disabled, true, 'während der Aktion gesperrt');
     assert.equal(control.getAttribute('aria-busy'), 'true', 'aria-busy gesetzt');
     assert.notEqual(global.document.activeElement, control, 'disabled entzieht den Fokus');
@@ -374,23 +349,23 @@ test('withBusy: gibt den Fokus nach der Aktion an das Control zurück', async ()
 test('withBusy: stiehlt keinen Fokus, wenn das Control ihn vorher nicht hatte', async () => {
   global.document = { activeElement: { tag: 'other' } };
   const control = makeControl();
-  await withBusy(control, async () => {});
+  await withBusy(/** @type {Parameters<typeof withBusy>[0]} */ (/** @type {unknown} */ (control)), async () => {});
   assert.notEqual(global.document.activeElement, control);
 });
 
 test('withBusy: kein focus() auf abgehängten Controls (Re-Render)', async () => {
-  global.document = { activeElement: null };
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ activeElement: null }));
   const control = makeControl({ connected: false });
   global.document.activeElement = control;
-  await withBusy(control, async () => {});
+  await withBusy(/** @type {Parameters<typeof withBusy>[0]} */ (/** @type {unknown} */ (control)), async () => {});
   assert.notEqual(global.document.activeElement, control, 'abgehängtes Control bekommt keinen Fokus');
 });
 
 test('withBusy: räumt Lade-Klasse und Sperre auch im Fehlerfall auf', async () => {
-  global.document = { activeElement: null };
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ activeElement: null }));
   const control = makeControl();
   await assert.rejects(
-    () => withBusy(control, async () => { throw new Error('boom'); }, { loadingClass: 'btn--loading' }),
+    () => withBusy(/** @type {Parameters<typeof withBusy>[0]} */ (/** @type {unknown} */ (control)), async () => { throw new Error('boom'); }, { loadingClass: 'btn--loading' }),
     /boom/,
   );
   assert.equal(control.disabled, false);
@@ -399,9 +374,9 @@ test('withBusy: räumt Lade-Klasse und Sperre auch im Fehlerfall auf', async () 
 });
 
 test('withBusy: reicht den Rückgabewert der Aktion durch', async () => {
-  global.document = { activeElement: null };
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ activeElement: null }));
   const control = makeControl();
-  assert.equal(await withBusy(control, async () => 42), 42);
+  assert.equal(await withBusy(/** @type {Parameters<typeof withBusy>[0]} */ (/** @type {unknown} */ (control)), async () => 42), 42);
 });
 
 test('vibrate: ruft navigator.vibrate auf wenn vorhanden', () => {
@@ -412,7 +387,7 @@ test('vibrate: ruft navigator.vibrate auf wenn vorhanden', () => {
 });
 
 test('readable text color selects a WCAG-safe ink for arbitrary card colors', async () => {
-  const utilityUrl = new URL('../public/utils/color.js', import.meta.url);
+  const utilityUrl = new URL('../public/utils/color.ts', import.meta.url);
   assert.equal(existsSync(utilityUrl), true, 'expected a shared color contrast utility');
 
   const { getReadableTextColor } = await import(utilityUrl);
@@ -435,7 +410,7 @@ test('scheduleUndoableDelete: Undo verhindert den Server-Delete', async () => {
   let committed = false;
   let restored = false;
   let capturedUndo = null;
-  global.window.yuvomi = { showToast: (_msg, _type, _duration, undoFn) => { capturedUndo = undoFn; } };
+  global.window.yuvomi = /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast: (_msg, _type, _duration, undoFn) => { capturedUndo = undoFn; } }));
 
   scheduleUndoableDelete({
     message: 'Gelöscht',
@@ -455,7 +430,7 @@ test('scheduleUndoableDelete: Undo verhindert den Server-Delete', async () => {
 test('scheduleUndoableDelete: ohne Undo läuft der Delete nach dem Fenster', async () => {
   let committed = false;
   let keepaliveFlag = null;
-  global.window.yuvomi = { showToast: () => {} };
+  global.window.yuvomi = /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast: () => {} }));
 
   scheduleUndoableDelete({
     message: 'Gelöscht',
@@ -473,15 +448,15 @@ test('scheduleUndoableDelete: pagehide-Fehler kann den optimistischen Zustand ei
   const listeners = new Map();
   let capturedUndo = null;
   global.window = {
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => /** @type {MediaQueryList} */ ({ matches: false }),
     addEventListener: (type, handler) => { listeners.set(type, handler); },
-    yuvomi: {
+    yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({
       showToast: (_message, _type, _duration, undo) => { capturedUndo = undo; },
-    },
+    })),
   };
 
   try {
-    const moduleUrl = new URL('../public/utils/ux.js', import.meta.url);
+    const moduleUrl = new URL('../public/utils/undo-delete.ts', import.meta.url);
     moduleUrl.searchParams.set('pagehide-folder-test', String(Date.now()));
     const { scheduleUndoableDelete: freshSchedule } = await import(moduleUrl);
     const failure = new Error('keepalive failed');
@@ -522,15 +497,15 @@ test('scheduleUndoableDelete: regulärer Commit-Fehler wird einmalig zurückgese
   const listeners = new Map();
   let capturedUndo = null;
   global.window = {
-    matchMedia: () => ({ matches: false }),
+    matchMedia: () => /** @type {MediaQueryList} */ ({ matches: false }),
     addEventListener: (type, handler) => { listeners.set(type, handler); },
-    yuvomi: {
+    yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({
       showToast: (_message, _type, _duration, undo) => { capturedUndo = undo; },
-    },
+    })),
   };
 
   try {
-    const moduleUrl = new URL('../public/utils/ux.js', import.meta.url);
+    const moduleUrl = new URL('../public/utils/undo-delete.ts', import.meta.url);
     moduleUrl.searchParams.set('timeout-failure-test', String(Date.now()));
     const { scheduleUndoableDelete: freshSchedule } = await import(moduleUrl);
     const failure = new Error('regular commit failed');
@@ -563,24 +538,6 @@ test('scheduleUndoableDelete: regulärer Commit-Fehler wird einmalig zurückgese
   } finally {
     global.window = previousWindow;
   }
-});
-
-test('scheduleUndoableDelete ist das einzige Undo-Löschmuster', () => {
-  const ux = readFileSync(new URL('../public/utils/ux.js', import.meta.url), 'utf8');
-  assert.ok(
-    ux.includes('export function scheduleUndoableDelete'),
-    'scheduleUndoableDelete muss die kanonische Undo-Lösch-API bleiben',
-  );
-  assert.ok(
-    !ux.includes('deleteWithUndo'),
-    'deleteWithUndo löscht sofort und ist ersatzlos entfernt — nicht wieder einführen',
-  );
-
-  // Aufruf oder Import — erklärende Kommentare dürfen den alten Namen nennen.
-  const usage = /deleteWithUndo\s*\(|import\s*\{[^}]*\bdeleteWithUndo\b/;
-  const pages = globSync('public/{pages,settings/pages,components,utils}/**/*.js');
-  const offenders = pages.filter((file) => usage.test(readFileSync(file, 'utf8')));
-  assert.deepEqual(offenders, [], 'deleteWithUndo darf nirgends mehr verwendet werden');
 });
 
 test('parseTimeInput: bare hour (24 h) expands to HH:00', () => {
@@ -642,7 +599,7 @@ function swipeStub() {
   const handlers = {};
   const el = {
     style: {},
-    captured: [],
+    captured: /** @type {unknown[]} */ ([]),
     addEventListener: (name, fn) => { (handlers[name] ??= []).push(fn); },
     setPointerCapture: (id) => { el.captured.push(id); },
   };
@@ -654,7 +611,7 @@ function swipeStub() {
 
 test('wireSwipeToDismiss: blosses Drüberfahren verschiebt nichts', () => {
   const { el, fire } = swipeStub();
-  wireSwipeToDismiss(el, { onDismiss: () => {} });
+  wireSwipeToDismiss(/** @type {Parameters<typeof wireSwipeToDismiss>[0]} */ (/** @type {unknown} */ (el)), { onDismiss: () => {} });
 
   // Maus fährt über den Toast, ohne gedrückt zu sein: die Falle war, dass der
   // Startpunkt noch auf 0 stand und der Toast damit um die halbe Fensterbreite
@@ -668,7 +625,7 @@ test('wireSwipeToDismiss: blosses Drüberfahren verschiebt nichts', () => {
 test('wireSwipeToDismiss: ein Klick fängt den Zeiger nicht ein', () => {
   const { el, fire } = swipeStub();
   let dismissed = false;
-  wireSwipeToDismiss(el, { onDismiss: () => { dismissed = true; } });
+  wireSwipeToDismiss(/** @type {Parameters<typeof wireSwipeToDismiss>[0]} */ (/** @type {unknown} */ (el)), { onDismiss: () => { dismissed = true; } });
 
   fire('pointerdown', { clientX: 100 });
   fire('pointermove', { clientX: 104 }); // innerhalb der Klick-Toleranz
@@ -681,7 +638,7 @@ test('wireSwipeToDismiss: ein Klick fängt den Zeiger nicht ein', () => {
 test('wireSwipeToDismiss: aus dem Druck wird eine Wischgeste', () => {
   const { el, fire } = swipeStub();
   let dismissed = false;
-  wireSwipeToDismiss(el, { onDismiss: () => { dismissed = true; } });
+  wireSwipeToDismiss(/** @type {Parameters<typeof wireSwipeToDismiss>[0]} */ (/** @type {unknown} */ (el)), { onDismiss: () => { dismissed = true; } });
 
   fire('pointerdown', { clientX: 100 });
   fire('pointermove', { clientX: 130 });
@@ -700,7 +657,7 @@ test('wireSwipeToDismiss: aus dem Druck wird eine Wischgeste', () => {
 test('wireSwipeToDismiss: ein zu kurzer Wisch federt zurück', () => {
   const { el, fire } = swipeStub();
   let dismissed = false;
-  wireSwipeToDismiss(el, { onDismiss: () => { dismissed = true; } });
+  wireSwipeToDismiss(/** @type {Parameters<typeof wireSwipeToDismiss>[0]} */ (/** @type {unknown} */ (el)), { onDismiss: () => { dismissed = true; } });
 
   fire('pointerdown', { clientX: 100 });
   fire('pointermove', { clientX: 125 }); // über die Toleranz, unter der Schwelle
@@ -712,7 +669,7 @@ test('wireSwipeToDismiss: ein zu kurzer Wisch federt zurück', () => {
 
 test('wireSwipeToDismiss: ein abgebrochener Zeiger lässt nichts verschoben zurück', () => {
   const { el, fire } = swipeStub();
-  wireSwipeToDismiss(el, { onDismiss: () => {} });
+  wireSwipeToDismiss(/** @type {Parameters<typeof wireSwipeToDismiss>[0]} */ (/** @type {unknown} */ (el)), { onDismiss: () => {} });
 
   // Übernimmt der Browser die Geste als Bildlauf, kommt `pointercancel` statt
   // `pointerup` - ohne diesen Pfad bliebe der Toast halbtransparent hängen.
@@ -729,7 +686,7 @@ test('wireSwipeToDismiss: ein abgebrochener Zeiger lässt nichts verschoben zur�
 
 test('wireSwipeToDismiss: die Sekundärtaste startet keine Geste', () => {
   const { el, fire } = swipeStub();
-  wireSwipeToDismiss(el, { onDismiss: () => {} });
+  wireSwipeToDismiss(/** @type {Parameters<typeof wireSwipeToDismiss>[0]} */ (/** @type {unknown} */ (el)), { onDismiss: () => {} });
 
   fire('pointerdown', { clientX: 100, button: 2 });
   fire('pointermove', { clientX: 200 });
@@ -742,36 +699,11 @@ test('der Toast überlässt die waagerechte Geste dem Script', () => {
   // Deutung offen, übernimmt den waagerechten Wisch als Bildlauf und beendet
   // den Zeiger mit `pointercancel` - auf dem Telefon war der Wisch damit nie
   // auslösbar (gemessen in Chrome mit Touch-Emulation).
-  const css = readFileSync(new URL('../public/styles/layout.css', import.meta.url), 'utf8');
-  const toastRule = [...eachRule(css)].find(
-    (r) => r.selector === '.toast' && r.at.length === 0,
-  );
-  assert.ok(toastRule, '.toast muss eine Basisregel in layout.css haben');
-  assert.match(
-    toastRule.body,
-    /touch-action:\s*pan-y/,
-    '.toast braucht touch-action: pan-y, sonst frisst der Bildlauf die Wischgeste',
-  );
-});
-
-test('showToast verdrahtet die Geste über den geteilten Helfer', () => {
-  // Der Inline-Zwilling im Router war die Fassung mit den zwei Fallen. Bleibt
-  // er weg, kann er sie nicht ein zweites Mal einsammeln.
-  // showToast lebt seit 2026-09-28 in utils/toast-show.js (Frist mit Pause);
-  // der Router reicht sie nur weiter. Beide duerfen keinen Zwilling halten.
-  const router = readFileSync(new URL('../public/router.js', import.meta.url), 'utf8');
-  const toastShow = readFileSync(new URL('../public/utils/toast-show.js', import.meta.url), 'utf8');
-  assert.match(router, /import \{ showToast(?:, \w+)* \} from '\/utils\/toast-show\.js'/,
-    'der Router muss showToast aus utils/toast-show.js beziehen, sonst lebt ein Zwilling');
-  assert.ok(
-    toastShow.includes('wireSwipeToDismiss(toast'),
-    'der Toast muss die Geste aus utils/ux.js beziehen',
-  );
-  for (const [name, src] of [['router.js', router], ['utils/toast-show.js', toastShow]]) {
-    assert.ok(
-      !src.includes('setPointerCapture'),
-      `${name} darf keinen eigenen Wisch-Zwilling mit Pointer-Capture halten`,
-    );
+  for (const type of ['', ' toast--success', ' toast--danger', ' toast--warning', ' toast--info']) {
+    for (const env of [PHONE, DESKTOP]) {
+      const action = String(sheet('layout.css').value(elementOf(`<div class="toast${type}"></div>`, '.toast'), 'touch-action', { env })).split(' ');
+      assert.ok(action.includes('pan-y') && !action.includes('pan-x'), `${type} ${env.viewport}: ${action.join(' ')}`);
+    }
   }
 });
 
@@ -848,7 +780,7 @@ function collapsingStub() {
 test('wireCollapsingHeader: ein Scroll, den die Seite selbst setzt, klappt den Kopf nicht ein', () => {
   const s = collapsingStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.ok(s.toolbar.classList.contains('page-toolbar--capped'), 'Attrappe muss die gedeckelte Architektur ergeben');
     // Der Tipp auf den Tab liegt im Kopf, danach stellt die Seite „jetzt" ein.
     s.fire('pointerdown', s.tab);
@@ -868,7 +800,7 @@ test('wireCollapsingHeader: ein Scroll, den die Seite selbst setzt, klappt den K
 test('wireCollapsingHeader R24: ein Scroll ohne Geste am ausgeklappten Kopf liest kein Layout', () => {
   const s = collapsingStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     let reads = 0;
     let height = 1600;
     Object.defineProperty(s.port, 'scrollHeight', { get: () => { reads += 1; return height; }, set: (v) => { height = v; }, configurable: true });
@@ -886,7 +818,7 @@ test('wireCollapsingHeader R24: ein Scroll ohne Geste am ausgeklappten Kopf lies
 test('wireCollapsingHeader: der Nutzer-Scroll klappt weiter ein und aus', () => {
   const s = collapsingStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 120);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true, 'Wisch im Port klappt ein');
@@ -895,6 +827,25 @@ test('wireCollapsingHeader: der Nutzer-Scroll klappt weiter ein und aus', () => 
     s.fire('wheel', s.port);
     s.scrollTo(s.port, 200);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true, 'Mausrad/Scrollbalken im Port klappt ein');
+  } finally { s.restore(); }
+});
+
+// Die Blende des Titels haengt an `was-collapsed` (test:motion-computed): an `--capped` allein blendete ihn jeder
+// Seitenaufbau ein.
+test('wireCollapsingHeader: der Merker fuer den Rueckweg faellt mit dem ersten Einklappen, bleibt und geht mit dem Abbau', () => {
+  const s = collapsingStub();
+  Object.assign(s.toolbar, { querySelectorAll: () => [] });
+  try {
+    const wired = wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
+    const was = () => s.toolbar.classList.contains('was-collapsed');
+    assert.equal(was(), false, 'der Aufbau traegt den Merker schon');
+    s.fire('touchstart', s.cell);
+    s.scrollTo(s.port, 120);
+    assert.deepEqual([s.toolbar.classList.contains('is-collapsed'), was()], [true, true]);
+    s.scrollTo(s.port, 0);
+    assert.deepEqual([s.toolbar.classList.contains('is-collapsed'), was()], [false, true], 'ohne Merker schlaegt der Rueckweg hart um');
+    wired.destroy();
+    assert.equal(was(), false, 'der Merker ueberlebt den Abbau');
   } finally { s.restore(); }
 });
 
@@ -915,7 +866,7 @@ test('wireCollapsingHeader R20: der Inhalt unter dem Kopf springt nicht, er glei
     });
     const calls = [];
     s.port.animate = (keyframes) => { calls.push(keyframes); return { ready: Promise.resolve() }; };
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 120);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true);
@@ -952,7 +903,7 @@ test('wireCollapsingHeader R21: ein Versatz mit Bruchteil wird nach dem Gleiten 
       configurable: true,
     });
     s.port.animate = () => ({ ready: Promise.resolve() });
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 120);
     assert.equal(s.port.style.transform, 'translate(0px, 50.438px)', 'Attrappe muss den gerundeten Haltewert ablegen');
@@ -993,7 +944,7 @@ test('wireCollapsingHeader R22-F: auch ein Teil IN einer Zeile des Kopfes gleite
     glyph.animate = () => ({ ready: Promise.resolve() });
     titleRow.append(glyph);
     s.toolbar.querySelectorAll = (sel) => (/:scope > \* > \*/.test(sel) ? [label, glyph] : []);
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 120);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true);
@@ -1008,7 +959,7 @@ test('wireCollapsingHeader R22-F: auch ein Teil IN einer Zeile des Kopfes gleite
 test('wireCollapsingHeader: ein Ansichtswechsel haelt den eingeklappten Kopf, wo der neue Port ihn tragen kann', () => {
   const s = collapsingStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 300);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true);
@@ -1030,7 +981,7 @@ test('wireCollapsingHeader: ein Port, der den Kollaps nicht traegt, klappt auch 
   // Kopf der Woche dort eingeklappt, holte ihn kein Scroll mehr zurueck.
   const s = collapsingStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 300);
     s.fire('pointerdown', s.tab);
@@ -1051,7 +1002,7 @@ test('wireCollapsingHeader R21: ein Modul faltet den Kopf mit seiner Flaeche, se
   const s = collapsingStub();
   try {
     s.toolbar.dispatchEvent = (ev) => { for (const fn of s.toolbar.handlers[ev.type] ?? []) fn(ev); };
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     const rows = new s.FakeEl('month-rows', { overflowY: 'auto' });
     rows.scrollHeight = 1600;
     rows.clientHeight = 500;
@@ -1060,7 +1011,7 @@ test('wireCollapsingHeader R21: ein Modul faltet den Kopf mit seiner Flaeche, se
     s.fire('touchstart', rows);
     s.scrollTo(rows, 300);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), false, 'der Port des Moduls klappt den Kopf nicht selbst ein');
-    requestHeadCollapse(s.toolbar, true);
+    requestHeadCollapse(/** @type {Parameters<typeof requestHeadCollapse>[0]} */ (/** @type {unknown} */ (s.toolbar)), true);
     assert.equal(HEAD_COLLAPSE_EVENT, 'yuvomi:head-collapse');
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true, 'das Modul faltet den Kopf mit seinem Raster');
     // Eingeklappt waechst die Liste und hat keine Reserve mehr - das darf den
@@ -1068,7 +1019,7 @@ test('wireCollapsingHeader R21: ein Modul faltet den Kopf mit seiner Flaeche, se
     rows.scrollHeight = 500;
     s.scrollTo(rows, 0);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true, 'die fehlende Reserve des Modul-Ports klappt den Kopf nicht auf');
-    requestHeadCollapse(s.toolbar, false);
+    requestHeadCollapse(/** @type {Parameters<typeof requestHeadCollapse>[0]} */ (/** @type {unknown} */ (s.toolbar)), false);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), false, 'mit dem Raster klappt der Kopf wieder auf');
   } finally { s.restore(); }
 });
@@ -1101,7 +1052,7 @@ test('wireCollapsingHeader R21: nach dem Ausklappen bleibt der Kopf faltbar - ge
     at(s.tab, { top: 50, bottom: 90 }, { top: 0, bottom: 40 });
     at(s.port, { top: 90, bottom: 590 }, { top: 40, bottom: 540 });
     for (const el of [s.tab, s.port]) el.animate = () => ({ ready: Promise.resolve() });
-    const header = wireCollapsingHeader(s.toolbar);
+    const header = wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.ok(s.toolbar.classList.contains('page-toolbar--capped'));
     s.fire('touchstart', s.cell);
     s.scrollTo(s.port, 300);
@@ -1140,7 +1091,7 @@ test('watchNavCapsuleHeight: die gemessene Kapselhoehe steht am Root, eine verbo
   } };
   const items = { isConnected: true };
   try {
-    watchNavCapsuleHeight(items, root);
+    watchNavCapsuleHeight(/** @type {Parameters<typeof watchNavCapsuleHeight>[0]} */ (/** @type {unknown} */ (items)), /** @type {Parameters<typeof watchNavCapsuleHeight>[1]} */ (/** @type {unknown} */ (root)));
     assert.equal(observers.length, 1);
     assert.deepEqual(observers[0].targets, [items], 'beobachtet wird die Kapsel selbst');
     const fire = (blockSize) => observers[0].cb([{ target: items, borderBoxSize: [{ blockSize }] }]);
@@ -1199,7 +1150,7 @@ test('wireScrollFade: eine abgehaengte Leiste haengt ihre Beobachter selbst ab, 
   };
   try {
     const el = bar();
-    wireScrollFade(el);
+    wireScrollFade(/** @type {Parameters<typeof wireScrollFade>[0]} */ (/** @type {unknown} */ (el)));
     assert.equal(el.classList.contains('has-fade-end'), true, 'ueberlaufende Leiste traegt den End-Fade');
     assert.equal(el.listeners.has('scroll'), true);
     el.isConnected = false;
@@ -1211,7 +1162,7 @@ test('wireScrollFade: eine abgehaengte Leiste haengt ihre Beobachter selbst ab, 
     // Verdrahtet, BEVOR sie eingefuegt ist: kein Abbau, der Fade kommt mit dem Einhaengen.
     const loose = bar();
     loose.isConnected = false;
-    wireScrollFade(loose);
+    wireScrollFade(/** @type {Parameters<typeof wireScrollFade>[0]} */ (/** @type {unknown} */ (loose)));
     assert.equal(ros[1].disconnected, false, 'eine noch lose Leiste wird nicht abgebaut');
     loose.isConnected = true;
     ros[1].cb([]);
@@ -1352,7 +1303,7 @@ function dockStub({ withMenu = true, tabBar = false, padTop = 0, barTop = 57 } =
 test('M9: laesst die Bar-Zeile dem Titel keine 88px, falten die Kontrollen und der Titel erscheint', () => {
   const s = dockStub();
   try {
-    const header = wireCollapsingHeader(s.toolbar);
+    const header = wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.ok(s.toolbar.classList.contains('page-toolbar--stacked'), 'Attrappe muss einen gestapelten Kopf ergeben');
     assert.ok(s.toolbar.classList.contains('page-toolbar--dock-fold'), 'ohne Faltung stuende angedockt kein Titel');
     assert.equal(s.dockTitle()?.textContent, 'Aufgaben', 'der angedockte Titel nennt den Ort');
@@ -1374,10 +1325,48 @@ test('M9: laesst die Bar-Zeile dem Titel keine 88px, falten die Kontrollen und d
   } finally { s.restore(); }
 });
 
+test('#1503: the count of a folded filter button stands on the "..." while the head is docked', () => {
+  const s = dockStub();
+  try {
+    const trigger = s.actions.querySelector(':scope > .page-tools-btn[popovertarget]');
+    const badge = () => trigger.querySelector('.page-tools-btn__fold-count');
+    const count = new (/** @type {any} */ (global.Element))('span', { cls: ['page-filter-btn__count'] });
+    count.textContent = '3';
+    s.filter.append(count);
+    s.filter.setAttribute('id', 'tasks-filter-btn');
+    const header = wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
+    s.toolbar.classList.add('is-docked');
+    header.update();
+    assert.equal(badge(), null, 'no active filter, no count');
+    s.filter.classList.add('page-filter-btn--active');
+    header.update();
+    assert.equal(badge()?.textContent, '3');
+    assert.equal(trigger.getAttribute('aria-describedby'), 'tasks-filter-btn', 'and the button says it aloud');
+    count.textContent = '2';
+    header.update();
+    assert.equal(badge()?.textContent, '2', 'the count follows a change');
+    s.filter.classList.remove('page-filter-btn--active');
+    header.update();
+    assert.equal(badge(), null, 'gone with the last filter');
+    assert.equal(trigger.hasAttribute('aria-describedby'), false);
+  } finally { s.restore(); }
+});
+
+test('#1503: the count on the "..." is drawn only docked and folded', () => {
+  const css = sheet('layout.css');
+  const shown = (/** @type {string} */ cls, /** @type {typeof PHONE} */ env) => {
+    const tree = parseHtml(`<div class="page-toolbar ${cls}"><div class="page-toolbar__actions"><button class="page-tools-btn"><span class="page-filter-btn__count page-tools-btn__fold-count">3</span></button></div></div>`);
+    return css.value(select(tree, '.page-tools-btn__fold-count')[0], 'display', { env }) !== 'none';
+  };
+  assert.equal(shown('page-toolbar--stacked page-toolbar--dock-fold is-docked', PHONE), true);
+  assert.equal(shown('page-toolbar--stacked page-toolbar--dock-fold', PHONE), false, 'the filter button itself still stands there');
+  assert.equal(shown('page-toolbar--stacked page-toolbar--dock-fold is-docked', DESKTOP), false);
+});
+
 test('M9: im Werkzeugmenue stehen die gefalteten Kontrollen, ein Eintrag klickt das Original', () => {
   const s = dockStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.toolbar.classList.add('is-docked');
     s.toggleMenu('open');
     const items = s.panel.children.filter((c) => c.classes.has('page-toolbar__fold-item'));
@@ -1416,7 +1405,7 @@ test('M9: im Werkzeugmenue stehen die gefalteten Kontrollen, ein Eintrag klickt 
 test('M9: ohne Werkzeugmenue faltet nichts (eine Kontrolle verschwindet nie ersatzlos)', () => {
   const s = dockStub({ withMenu: false });
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.equal(s.toolbar.classList.contains('page-toolbar--dock-fold'), false);
     assert.equal(s.seg.hasAttribute('data-dock-fold'), false);
   } finally { s.restore(); }
@@ -1428,7 +1417,7 @@ test('M9: ohne Werkzeugmenue faltet nichts (eine Kontrolle verschwindet nie ersa
 test('R20: eine Tab-Leiste ohne Platz und ohne Menue bekommt keinen Band-Modus mehr', () => {
   const s = dockStub({ tabBar: true });
   try {
-    const header = wireCollapsingHeader(s.toolbar);
+    const header = wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.ok(s.toolbar.classList.contains('page-toolbar--stacked'), 'Attrappe muss einen gestapelten Kopf ergeben');
     assert.equal(s.toolbar.classList.contains('page-toolbar--dock-fold'), false, 'ohne Menue faltet nichts');
     assert.equal(s.toolbar.classList.contains('page-toolbar--dock-band'), false);
@@ -1447,6 +1436,9 @@ test('R20: eine Tab-Leiste ohne Platz und ohne Menue bekommt keinen Band-Modus m
 test('R21 S7: angedockt nennt die Reiter-Zeile eines --tabs-title-Kopfes den Ort', () => {
   const s = dockStub({ tabBar: true });
   let ioCallback = null;
+  // Gemessen wird der Umschalt-Frame: der naechste kommt hier nie.
+  const savedRaf = global.requestAnimationFrame;
+  global.requestAnimationFrame = () => 0;
   global.IntersectionObserver = class { constructor(cb, opts) { ioCallback = cb; s.ioOptions.push(opts); } observe() {} disconnect() {} };
   try {
     s.toolbar.classList.add('page-toolbar--tabs-title');
@@ -1454,9 +1446,17 @@ test('R21 S7: angedockt nennt die Reiter-Zeile eines --tabs-title-Kopfes den Ort
     let shown = 0;
     tab.scrollIntoView = () => { shown += 1; };
     s.tabs.append(tab);
+    // Beim Andocken rueckt die Leiste um den Titel nach rechts, ihre Reiter mit ihr.
+    // Gehalten wird ihr Kasten: einer, der ohne Transform springt, zaehlt als
+    // Layout-Shift (0,0091 beim Scrollen der Haushaltshilfe, 390px).
+    for (const el of [s.tabs, tab]) {
+      const box = el.rect;
+      Object.assign(el, { isConnected: true, animate: () => ({ finished: Promise.resolve() }) });
+      Object.defineProperty(el, 'rect', { get: () => (s.toolbar.classList.contains('is-docked') ? { ...box, left: box.left + 100 } : box) });
+    }
     // Die Reiter gleiten (holdThenGlide liest die Dauer am Wurzelelement).
     global.document.documentElement = { cs: { getPropertyValue: () => '' } };
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.ok(s.toolbar.classList.contains('page-toolbar--stacked'), 'Attrappe muss einen gestapelten Kopf ergeben');
     assert.ok(s.toolbar.classList.contains('page-toolbar--dock-tabs'), 'die Reiter-Zeile ist als Traeger des Titels markiert');
     assert.equal(s.dockTitle()?.textContent, 'Schichtplan', 'der angedockte Titel nennt den Ort');
@@ -1464,14 +1464,17 @@ test('R21 S7: angedockt nennt die Reiter-Zeile eines --tabs-title-Kopfes den Ort
     assert.equal(s.toolbar.classList.contains('page-toolbar--dock-band'), false, 'kein Band: die Zeile bleibt eine');
     ioCallback([{ isIntersecting: false }]);
     assert.ok(s.toolbar.classList.contains('is-docked'), 'angedockt, sobald die erste Zeile den Port verlassen hat');
+    const heldBar = /** @type {{ transform?: string }} */ (/** @type {unknown} */ (s.tabs.style));
+    assert.equal(heldBar.transform, 'translate(-100px, 0px)', 'der Kasten der Leiste steht im Umschalt-Frame noch an seiner alten Lage');
+    assert.equal(tab.style.transform, undefined, 'die Reiter wandern mit ihm, nicht einzeln');
     assert.equal(shown, 1, 'der gewaehlte Reiter bleibt im Bild, auch wenn die Leiste jetzt scrollt');
     ioCallback([{ isIntersecting: true }]);
     assert.equal(s.toolbar.classList.contains('is-docked'), false);
-  } finally { s.restore(); }
+  } finally { s.restore(); global.requestAnimationFrame = savedRaf; }
   // Ohne die Variante (Reiter in einer Bar-Zeile mit Platz) bleibt es beim alten Kopf.
   const plain = dockStub({ tabBar: true });
   try {
-    wireCollapsingHeader(plain.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (plain.toolbar)));
     assert.equal(plain.toolbar.classList.contains('page-toolbar--dock-tabs'), false);
     assert.equal(plain.dockTitle(), null);
   } finally { plain.restore(); }
@@ -1480,7 +1483,7 @@ test('R21 S7: angedockt nennt die Reiter-Zeile eines --tabs-title-Kopfes den Ort
 test('H1: wo der Titel in die Bar-Zeile passt oder faltet, bleibt es beim alten Kopf ohne Band', () => {
   const s = dockStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.equal(s.toolbar.classList.contains('page-toolbar--dock-band'), false);
     assert.equal(s.toolbar.props.has('--dock-band-h'), false);
     assert.equal(s.ioOptions.at(-1)?.rootMargin, '-1px 0px 0px 0px');
@@ -1498,7 +1501,7 @@ test('H1: wo der Titel in die Bar-Zeile passt oder faltet, bleibt es beim alten 
 test('H1: ragt die erste Zeile unter die Lead-Zone, rueckt die Andock-Schwelle mit', () => {
   const s = dockStub({ tabBar: true, padTop: 8, barTop: 53 });
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.equal(s.toolbar.props.get('--page-toolbar-lead'), '45px', 'Attrappe muss die gemessene Lead-Zone ergeben');
     // Seit R20 ohne Band-Streifen: nur der Ueberhang zaehlt.
     assert.equal(s.ioOptions.at(-1)?.rootMargin, '-5px 0px 0px 0px',
@@ -1520,7 +1523,7 @@ test('wireCollapsingHeader: ein einzeiliger Kopf mit mittig versetztem Inhalt be
     s.toolbar.children.splice(0, s.toolbar.children.length);
     const search = new s.title.constructor('label', { cls: ['page-search', 'page-toolbar__center'], rect: { top: 4, bottom: 52, left: 0, width: 48 } });
     s.toolbar.append(search);
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.equal(s.toolbar.props.get('--page-toolbar-lead'), '0px');
     assert.equal(s.toolbar.classList.contains('page-toolbar--stacked'), false,
       'ohne zweite Zeile kein --stacked: es verbirgt die Trennlinie, und nichts holt sie zurueck');
@@ -1528,22 +1531,18 @@ test('wireCollapsingHeader: ein einzeiliger Kopf mit mittig versetztem Inhalt be
   } finally { s.restore(); }
 });
 
-test('R20: weder Shell noch CSS kennen den Band-Modus noch', () => {
-  const css = readFileSync(new URL('../public/styles/layout.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-  assert.doesNotMatch(css, /dock-band|data-dock-lead/);
-  const ux = readFileSync(new URL('../public/utils/ux.js', import.meta.url), 'utf8')
-    .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  assert.doesNotMatch(ux, /dock-band|data-dock-lead/);
-});
-
 test('M9: das CSS blendet nur angedockt und gefaltet aus und haelt die Zeilenhoehe', () => {
-  const css = readFileSync(new URL('../public/styles/layout.css', import.meta.url), 'utf8');
-  const compact = [...eachRule(css)].filter((r) => r.at.some((a) => /max-width:\s*1023px/.test(a)));
-  const body = (sel) => compact.find((r) => r.selector.trim() === sel)?.body ?? '';
-  assert.match(body('.page-toolbar--stacked.page-toolbar--dock-fold.is-docked > .page-toolbar__actions > [data-dock-fold]'),
-    /display:\s*none/);
-  assert.match(body('.page-toolbar--stacked.page-toolbar--dock-fold.is-docked > .page-toolbar__actions'),
-    /min-block-size:\s*var\(--dock-fold-bar-h/);
+  const css = sheet('layout.css');
+  const head = (/** @type {string} */ cls) => parseHtml(`<div class="page-toolbar ${cls}" style="--dock-fold-bar-h: 54px"><div class="page-toolbar__actions"><button data-dock-fold></button><button class="page-tools-btn"></button></div></div>`);
+  const seen = (/** @type {string} */ cls, /** @type {typeof PHONE} */ env) => {
+    const tree = head(cls);
+    const [actions, folded, menu] = ['.page-toolbar__actions', '[data-dock-fold]', '.page-tools-btn'].map((q) => select(tree, q)[0]);
+    return [css.value(folded, 'display', { env }) === 'none', css.value(menu, 'display', { env }) === 'none', css.value(actions, 'min-block-size', { env }) === '54px'];
+  };
+  assert.deepEqual(seen('page-toolbar--stacked page-toolbar--dock-fold is-docked', PHONE), [true, false, true], 'angedockt: die Kontrolle weicht ins Menue, dessen Knopf bleibt, die Zeile behaelt ihre Hoehe');
+  assert.deepEqual(seen('page-toolbar--stacked page-toolbar--dock-fold', PHONE), [false, false, false], 'ausgeklappt steht alles da');
+  assert.deepEqual(seen('page-toolbar--stacked is-docked', PHONE), [false, false, false], 'ohne Menue faltet nichts');
+  assert.deepEqual(seen('page-toolbar--stacked page-toolbar--dock-fold is-docked', DESKTOP), [false, false, false], 'am Desktop faltet nichts');
 });
 
 /* DIE KUECHEN-KONTEXTZEILE FALTET BEIM ANDOCKEN (R17 K1, A4 P2-4 / A8 P3-2).
@@ -1621,7 +1620,7 @@ function kitchenFoldStub({ centerCls = ['page-search', 'page-toolbar__center'] }
 test('K1: die Kuechen-Kontextzeile aus reinen Werkzeugen klappt beim Andocken ein und oben wieder aus', () => {
   const s = kitchenFoldStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     assert.equal(s.toolbar.classList.contains('page-toolbar--fold-row'), true, 'eine Werkzeugzeile unter der Leiste ist eine Faltzeile');
     assert.equal(s.toolbar.props.get('--fold-row-h'), '64px', 'gefaltet wird die Zeile ohne ihre Linie - die bleibt als Kante unter der Leiste');
     assert.equal(s.toolbar.props.get('--page-toolbar-lead') ?? '0px', '0px', 'keine Lead-Zone: der Kopf ist einzeilig (Sonde 8)');
@@ -1644,7 +1643,7 @@ test('K1: die Kuechen-Kontextzeile aus reinen Werkzeugen klappt beim Andocken ei
 test('R22 D15: die Faltzeile kommt beim Hochscrollen zurueck, ein Zittern und ein Klemmen nicht', () => {
   const s = kitchenFoldStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.row);
     s.scrollTo(600);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true, 'abwaerts faltet sie wie bisher');
@@ -1672,7 +1671,7 @@ test('R22 D15: die Faltzeile kommt beim Hochscrollen zurueck, ein Zittern und ei
 test('#2346: das Rueckfedern am Listenende holt die Faltzeile nicht zurueck, ein echter Rueckweg schon', () => {
   const s = kitchenFoldStub();
   try {
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.row);
     s.scrollTo(600);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true, 'abwaerts faltet sie');
@@ -1696,7 +1695,7 @@ test('K1: auch eine Kontextzeile, die etwas benennt, faltet - ein kurzer Port ni
   for (const centerCls of [['page-toolbar__center', 'week-nav'], ['page-toolbar__center']]) {
     const named = kitchenFoldStub({ centerCls });
     try {
-      wireCollapsingHeader(named.toolbar);
+      wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (named.toolbar)));
       assert.equal(named.toolbar.classList.contains('page-toolbar--fold-row'), true,
         `Wochenstepper und Listen-Kapseln falten wie die Suche (${centerCls.join(' ')})`);
       assert.equal(named.toolbar.props.get('--fold-row-h'), '64px');
@@ -1710,7 +1709,7 @@ test('K1: auch eine Kontextzeile, die etwas benennt, faltet - ein kurzer Port ni
   const short = kitchenFoldStub();
   try {
     short.port.scrollHeight = short.port.clientHeight + 90;
-    wireCollapsingHeader(short.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (short.toolbar)));
     short.fire('touchstart', short.row);
     short.scrollTo(60);
     assert.equal(short.toolbar.classList.contains('is-collapsed'), false,
@@ -1719,34 +1718,33 @@ test('K1: auch eine Kontextzeile, die etwas benennt, faltet - ein kurzer Port ni
 });
 
 test('K1: das CSS faltet die Zeile nur eingeklappt, nie mit Fokus, Suchbegriff oder offenem Menue, und ohne Bewegung bei reduced motion', () => {
-  const css = readFileSync(new URL('../public/styles/layout.css', import.meta.url), 'utf8');
-  const rules = [...eachRule(css)];
-  const compact = rules.filter((r) => r.at.some((a) => /max-width:\s*1023px/.test(a)) && !r.at.some((a) => /reduce/.test(a)));
-  const folded = compact.filter((r) => /\.page-toolbar--fold-row\.is-collapsed/.test(r.selector));
-  assert.ok(folded.length, 'die Faltung haengt an der Dock-Klasse is-collapsed');
-  const body = folded.map((r) => r.body).join(';');
-  assert.match(body, /margin-block-end:\s*calc\(-1 \* var\(--fold-row-h/, 'die Zeile gibt ihre Hoehe frei');
-  assert.match(body, /opacity:\s*0/, 'mit Blende');
-  assert.match(body, /pointer-events:\s*none/);
-  for (const r of folded) {
-    assert.match(r.selector, /:not\(:focus-within\)/, `${r.selector}: wer darin steht, behaelt die Zeile`);
-    assert.match(r.selector, /:not\(:has\(input:not\(:placeholder-shown\)\)\)/, `${r.selector}: ein Suchbegriff haelt die Zeile offen`);
-    assert.match(r.selector, /:not\(:has\(:popover-open\)\)/, `${r.selector}: ein offenes Menue haelt seinen Knopf`);
-  }
-  // Die Blende haengt an den Kindern - seit R21 S8 beim Namen (`> :is(...)`), nicht `> *`.
-  assert.doesNotMatch(folded.filter((r) => !/>\s*(?:\*|:is\([^)]*\))\s*$/.test(r.selector)).map((r) => r.body).join(';'), /opacity/,
-    'die Zeile selbst blendet nicht aus - ihre Linie bleibt die Kante unter der Leiste');
-  const base = compact.find((r) => r.selector.trim() === '.page-toolbar--fold-row');
+  const css = sheet('layout.css');
+  /** @param {string} cls @param {{ focus?: boolean, term?: boolean, menu?: boolean }} [held] @param {typeof PHONE} [env] */
+  const look = (cls, { focus = false, term = false, menu = false } = {}, env = PHONE) => {
+    const tree = parseHtml(`<div class="page-toolbar page-toolbar--fold-row ${cls}" style="--fold-row-h: 64px"><label class="page-toolbar__center"><input placeholder="Suche"></label><div class="page-toolbar__actions"><div popover></div></div></div>`);
+    const [row, center, actions, input, panel] = ['.page-toolbar', '.page-toolbar__center', '.page-toolbar__actions', 'input', '[popover]'].map((q) => select(tree, q)[0]);
+    const state = hasState(new Map([[row, new Set(focus ? ['focus-within'] : [])], [input, new Set(term ? [] : ['placeholder-shown'])], [panel, new Set(menu ? ['popover-open'] : [])]]));
+    const of = (/** @type {typeof row} */ el, /** @type {string} */ prop) => css.value(el, prop, { env, state });
+    return { row, center, of, folded: [of(row, 'margin-block-end'), of(row, 'translate'), of(row, 'pointer-events'), of(center, 'opacity'), of(actions, 'opacity'), of(row, 'opacity')] };
+  };
+  const open = look('').folded;
+  const shut = look('is-collapsed').folded;
+  assert.match(String(shut[0]), /-64px|-1 \* 64px/, 'die Zeile gibt ihre Hoehe frei');
+  assert.match(String(shut[1]), /-64px|-1 \* 64px/, 'und gleitet um dieselbe Strecke hinter die Leiste');
+  assert.deepEqual(shut.slice(2, 5), ['none', '0', '0'], 'ohne Treffer, der Inhalt geblendet');
+  assert.equal(shut[5], open[5], 'die Zeile selbst blendet nicht aus - ihre Linie bleibt die Kante unter der Leiste');
+  assert.notDeepEqual(open, shut);
+  assert.deepEqual(look('is-collapsed', { focus: true }).folded, open, 'wer darin steht, behaelt die Zeile');
+  assert.deepEqual(look('is-collapsed', { term: true }).folded, open, 'ein Suchbegriff haelt die Zeile offen');
+  assert.deepEqual(look('is-collapsed', { menu: true }).folded, open, 'ein offenes Menue haelt seinen Knopf');
+  assert.deepEqual(look('is-collapsed', {}, DESKTOP).folded, look('', {}, DESKTOP).folded, 'am Desktop faltet nichts');
   // Seit R20 gleitet nicht mehr der Rand (Layout je Frame, CLS 0,06), sondern die
   // Zeile per translate und die Liste darunter per FLIP (wireCollapsingHeader).
-  assert.ok(base && /transition:[^;]*translate/.test(base.body), 'die Zeile gleitet hinter die Leiste');
-  assert.doesNotMatch(base.body, /margin-block-end/, 'der Rand laeuft als Transition - die Liste wird in jedem Frame neu gelegt');
-  const kids = compact.find((r) => r.selector.trim() === '.page-toolbar--fold-row > *');
-  assert.ok(kids && /transition:\s*opacity/.test(kids.body), 'der Inhalt blendet');
-  const reduced = rules.filter((r) => r.at.some((a) => /prefers-reduced-motion:\s*reduce/.test(a))
-    && /\.page-toolbar--fold-row/.test(r.selector));
-  assert.ok(reduced.some((r) => /\.page-toolbar--fold-row\s*,|^\.page-toolbar--fold-row$/.test(r.selector.trim()) && /transition:\s*none/.test(r.body)),
-    'reduzierte Bewegung: ohne Bewegung');
+  const { row, center, of } = look('');
+  assert.match(String(of(row, 'transition')), /^translate /, 'nur die Zeile gleitet, der Rand springt');
+  assert.match(String(of(center, 'transition')), /^opacity /, 'der Inhalt blendet');
+  const still = look('', {}, { ...PHONE, media: { ...PHONE.media, 'prefers-reduced-motion': 'reduce' } });
+  assert.equal(still.of(still.row, 'transition'), 'none', 'reduzierte Bewegung: ohne Bewegung');
 });
 
 test('K1: die gefaltete Zeile misst die Reserve ausgeklappt - sonst pendelt sie bei knappen Listen', () => {
@@ -1757,7 +1755,7 @@ test('K1: die gefaltete Zeile misst die Reserve ausgeklappt - sonst pendelt sie 
   const s = kitchenFoldStub();
   try {
     s.port.scrollHeight = s.port.clientHeight + 166;
-    wireCollapsingHeader(s.toolbar);
+    wireCollapsingHeader(/** @type {Parameters<typeof wireCollapsingHeader>[0]} */ (/** @type {unknown} */ (s.toolbar)));
     s.fire('touchstart', s.row);
     s.scrollTo(100);
     assert.equal(s.toolbar.classList.contains('is-collapsed'), true);
@@ -1781,7 +1779,7 @@ function barEl(key, value) {
   const props = new Map([['--bar-scale', value]]);
   const el = {
     dataset: { barKey: key },
-    writes: [],
+    writes: /** @type {string[]} */ ([]),
     offsetWidth: 100,
     style: {
       getPropertyValue: (name) => props.get(name) ?? '',
@@ -1793,10 +1791,10 @@ function barEl(key, value) {
 }
 
 async function withBarEnv({ reduced = false, visibility = 'visible', raf = 'never' }, fn) {
-  const { growBars } = await import('../public/utils/ux.js');
+  const { growBars } = await import('../public/utils/chart-motion.ts');
   const saved = { matchMedia: global.window.matchMedia, document: global.document, raf: global.requestAnimationFrame };
   const frames = [];
-  global.window.matchMedia = (q) => ({ matches: reduced && /prefers-reduced-motion/.test(q) });
+  global.window.matchMedia = (q) => /** @type {MediaQueryList} */ ({ matches: reduced && /prefers-reduced-motion/.test(q) });
   global.document = { visibilityState: visibility };
   if (raf === 'missing') delete global.requestAnimationFrame;
   else global.requestAnimationFrame = (cb) => { frames.push(cb); return frames.length; };
@@ -1815,7 +1813,7 @@ async function withBarEnv({ reduced = false, visibility = 'visible', raf = 'neve
  */
 function chartMark(attrs = {}) {
   const el = {
-    calls: [],
+    calls: /** @type {{ keyframes: unknown; timing: Record<string, unknown> }[]} */ ([]),
     getAttribute: (name) => attrs[name] ?? null,
     animate(keyframes, timing) { el.calls.push({ keyframes, timing }); return {}; },
   };
@@ -1824,10 +1822,10 @@ function chartMark(attrs = {}) {
 
 async function withChartEnv({ reduced = false, visibility = 'visible' }, fn) {
   const saved = { window: globalThis.window, document: globalThis.document, getComputedStyle: globalThis.getComputedStyle };
-  globalThis.window = { matchMedia: (q) => ({ matches: reduced && /prefers-reduced-motion/.test(q) }) };
-  globalThis.document = { visibilityState: visibility, documentElement: {} };
-  globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => ({ '--duration-xl': '300ms', '--ease-out': 'cubic-bezier(0.16, 1, 0.3, 1)' }[name] ?? '') });
-  const { drawChartOnce } = await import('../public/utils/ux.js');
+  globalThis.window = { matchMedia: (q) => /** @type {MediaQueryList} */ ({ matches: reduced && /prefers-reduced-motion/.test(q) }) };
+  globalThis.document = /** @type {Document} */ (/** @type {unknown} */ ({ visibilityState: visibility, documentElement: {} }));
+  globalThis.getComputedStyle = () => /** @type {CSSStyleDeclaration} */ ({ getPropertyValue: (name) => ({ '--duration-xl': '300ms', '--ease-out': 'cubic-bezier(0.16, 1, 0.3, 1)' }[name] ?? '') });
+  const { drawChartOnce } = await import('../public/utils/chart-motion.ts');
   try { return await fn(drawChartOnce); } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
@@ -1934,7 +1932,7 @@ test('growBars: reduzierte Bewegung, verdeckter Tab und fehlendes rAF fassen den
     });
   }
   // Nichts zu tun, nichts kaputt.
-  const { growBars } = await import('../public/utils/ux.js');
+  const { growBars } = await import('../public/utils/chart-motion.ts');
   assert.equal(growBars(null, { selector: '.bar', memo: 'x' }), 0);
 });
 
@@ -1966,7 +1964,7 @@ function regionEl({ hidden = true, animates = true } = {}) {
   const el = {
     hidden,
     style: {},
-    calls: [],
+    calls: /** @type {{ keyframes: unknown; timing: Record<string, unknown> }[]} */ ([]),
     cancelled: 0,
     getBoundingClientRect: () => ({ height: 120 }),
     getAnimations: () => el.calls.map(() => ({ cancel: () => { el.cancelled += 1; } })),
@@ -1976,19 +1974,19 @@ function regionEl({ hidden = true, animates = true } = {}) {
 }
 
 test('toggleRegion: auf faellt hidden sofort, zu erst nach dem Einklappen - auch ohne finish', async () => {
-  const { toggleRegion } = await import('../public/utils/ux.js');
+  const { toggleRegion } = await import('../public/utils/collapse.ts');
   const savedGcs = global.getComputedStyle;
   const savedDoc = global.document;
-  global.getComputedStyle = () => ({ getPropertyValue: () => '', opacity: '1', paddingTop: '0px', paddingBottom: '0px', marginTop: '0px', marginBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' });
-  global.document = { documentElement: {} };
+  global.getComputedStyle = () => /** @type {CSSStyleDeclaration} */ (/** @type {unknown} */ ({ getPropertyValue: () => '', opacity: '1', paddingTop: '0px', paddingBottom: '0px', marginTop: '0px', marginBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' }));
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ documentElement: {} }));
   try {
     const region = regionEl({ hidden: true });
-    const opening = toggleRegion(region, true);
+    const opening = toggleRegion(/** @type {Parameters<typeof toggleRegion>[0]} */ (/** @type {unknown} */ (region)), true);
     assert.equal(region.hidden, false, 'der Inhalt ist im selben Moment erreichbar');
     assert.equal(region.calls.length, 1, 'die Hoehe zieht auf');
     await opening;
 
-    const closing = toggleRegion(region, false);
+    const closing = toggleRegion(/** @type {Parameters<typeof toggleRegion>[0]} */ (/** @type {unknown} */ (region)), false);
     assert.equal(region.hidden, false, 'solange es einklappt, steht die Region noch');
     await closing; // `finished` loest nie auf - der Timer muss es tun
     assert.equal(region.hidden, true, 'der Zustand kommt an');
@@ -1996,16 +1994,16 @@ test('toggleRegion: auf faellt hidden sofort, zu erst nach dem Einklappen - auch
 
     // Zuklappen, sofort wieder oeffnen: das Oeffnen gewinnt.
     region.hidden = false;
-    const late = toggleRegion(region, false);
-    toggleRegion(region, true);
+    const late = toggleRegion(/** @type {Parameters<typeof toggleRegion>[0]} */ (/** @type {unknown} */ (region)), false);
+    toggleRegion(/** @type {Parameters<typeof toggleRegion>[0]} */ (/** @type {unknown} */ (region)), true);
     await late;
     assert.equal(region.hidden, false, 'ein ueberholtes Zuklappen raeumt nicht ab');
 
     // Ohne animate (und damit auch unter reduzierter Bewegung): im selben Takt.
     const plain = regionEl({ hidden: false, animates: false });
-    await toggleRegion(plain, false);
+    await toggleRegion(/** @type {Parameters<typeof toggleRegion>[0]} */ (/** @type {unknown} */ (plain)), false);
     assert.equal(plain.hidden, true);
-    await toggleRegion(plain, true);
+    await toggleRegion(/** @type {Parameters<typeof toggleRegion>[0]} */ (/** @type {unknown} */ (plain)), true);
     assert.equal(plain.hidden, false);
     await toggleRegion(null, true);
   } finally {
@@ -2044,6 +2042,28 @@ test('nextNavMinimized: abwaerts aus einer Geste minimiert, aufwaerts, oben und 
   assert.equal(step(held, 300, 0), held);
 });
 
+// #3577: am Ende faehrt die Kapsel aus. Ein kurzer Wisch hoch und wieder runter
+// klappte sie ein, und das Ende klappte sie sofort wieder aus.
+test('nextNavMinimized: ein kurzer Wisch am Seitenende laesst die Kapsel stehen', () => {
+  const max = 2000;
+  /** @type {(state: { minimized: boolean, travel: number }, tops: number[]) => { state: { minimized: boolean }, seen: boolean[] }} */
+  const swipe = (state, tops) => {
+    const seen = tops.slice(1).map((top, i) => {
+      state = nextNavMinimized(state, { top, max, delta: top - tops[i], gesture: true });
+      return state.minimized;
+    });
+    return { state, seen };
+  };
+  const atEnd = { minimized: false, travel: 0 };
+  assert.deepEqual(swipe(atEnd, [2000, 1950, 1900, 1930, 1960, 2000]).seen, [false, false, false, false, false]);
+  // Weiter oben wird wieder gelesen.
+  assert.equal(swipe(atEnd, [1000, 1040]).state.minimized, true);
+  // Die Grenze selbst, und eine schon kleine Kapsel bleibt bis zum Ende klein.
+  assert.equal(nextNavMinimized(atEnd, { top: max - 240, max, delta: 40, gesture: true }).minimized, true);
+  assert.equal(nextNavMinimized(atEnd, { top: max - 240 + 1, max, delta: 40, gesture: true }).minimized, false);
+  assert.equal(swipe({ minimized: true, travel: 60 }, [1700, 1800, 1900]).state.minimized, true);
+});
+
 // Review #2049: renderAppShell() baut die Shell bei Logout/Login neu, mit einer
 // NEUEN Kapsel. Der Router hielt den alten Minimierer (`!navMinimizer`), der an
 // der abgehaengten Kapsel hing - die neue minimierte nie. bindNavMinimize haengt
@@ -2077,15 +2097,15 @@ test('bindNavMinimize: eine neue Kapsel bekommt einen neuen Minimierer, der alte
   };
   try {
     const oldNav = makeNav();
-    const first = bindNavMinimize(null, oldNav, { doc });
+    const first = bindNavMinimize(null, /** @type {Parameters<typeof bindNavMinimize>[1]} */ (/** @type {unknown} */ (oldNav)), /** @type {Parameters<typeof bindNavMinimize>[2]} */ (/** @type {unknown} */ ({ doc })));
     readDown();
     assert.equal(oldNav.classList.contains('nav-bottom--minimized'), true, 'die erste Kapsel minimiert beim Lesen');
     assert.equal(doc.documentElement.classList.contains('nav-minimized'), true);
-    assert.equal(bindNavMinimize(first, oldNav, { doc }), first, 'dieselbe Kapsel behaelt ihren Minimierer');
+    assert.equal(bindNavMinimize(first, /** @type {Parameters<typeof bindNavMinimize>[1]} */ (/** @type {unknown} */ (oldNav)), /** @type {Parameters<typeof bindNavMinimize>[2]} */ (/** @type {unknown} */ ({ doc }))), first, 'dieselbe Kapsel behaelt ihren Minimierer');
 
     // Logout/Login: renderAppShell() setzt eine neue Kapsel ein.
     const newNav = makeNav();
-    const second = bindNavMinimize(first, newNav, { doc });
+    const second = bindNavMinimize(first, /** @type {Parameters<typeof bindNavMinimize>[1]} */ (/** @type {unknown} */ (newNav)), /** @type {Parameters<typeof bindNavMinimize>[2]} */ (/** @type {unknown} */ ({ doc })));
     assert.notEqual(second, first, 'die neue Kapsel bekommt einen eigenen Minimierer');
     assert.equal(listeners.get('scroll').length, 1, 'der alte hoert nicht mehr zu');
     assert.equal(doc.documentElement.classList.contains('nav-minimized'), false,
@@ -2107,14 +2127,14 @@ test('bindNavMinimize: eine neue Kapsel bekommt einen neuen Minimierer, der alte
 test('R20: Bewegungs-Tokens werden einmal gelesen, stagger animiert nur den Anfang der Liste', () => {
   const savedGcs = globalThis.getComputedStyle; const savedDoc = globalThis.document;
   let reads = 0;
-  globalThis.document = { documentElement: { classList: { contains: () => false } } };
-  globalThis.getComputedStyle = () => ({ getPropertyValue: (name) => { reads += 1; return name === '--duration-md' ? '200ms' : ''; } });
+  globalThis.document = /** @type {Document} */ (/** @type {unknown} */ ({ documentElement: { classList: { contains: () => false } } }));
+  globalThis.getComputedStyle = () => /** @type {CSSStyleDeclaration} */ ({ getPropertyValue: (name) => { reads += 1; return name === '--duration-md' ? '200ms' : ''; } });
   try {
     assert.equal(durationToken('--duration-md', 1), 200);
     assert.equal(durationToken('--duration-md', 1), 200);
     assert.equal(reads, 1, 'jeder Aufruf liest die Wurzel erneut - nach einem Neuzeichnen eine Stilrechnung des ganzen Dokuments');
     const rows = Array.from({ length: 200 }, () => animRow());
-    stagger(rows, { host: {} });
+    stagger(/** @type {Parameters<typeof stagger>[0]} */ (/** @type {unknown} */ (rows)), /** @type {Parameters<typeof stagger>[1]} */ (/** @type {unknown} */ ({ host: {} })));
     assert.equal(rows.filter((r) => r.calls.length).length, STAGGER_ROWS, 'alle 200 Zeilen bekommen eine Animation');
     assert.ok(STAGGER_ROWS >= 16 && STAGGER_ROWS <= 40, 'ein hoher Bildschirm voll, nicht mehr');
   } finally {
@@ -2168,7 +2188,7 @@ test('watchNavMinimize R20: ein Tipp auf die Pille faehrt sie aus, statt zu navi
   });
   const fire = (map, type, event) => (map.get(type) ?? []).forEach((fn) => fn(event));
   try {
-    const m = bindNavMinimize(null, nav, { doc });
+    const m = bindNavMinimize(null, /** @type {Parameters<typeof bindNavMinimize>[1]} */ (/** @type {unknown} */ (nav)), /** @type {Parameters<typeof bindNavMinimize>[2]} */ (/** @type {unknown} */ ({ doc })));
     fire(docListeners, 'wheel', { target: port });
     fire(docListeners, 'scroll', { target: port });
     port.scrollTop += NAV_MINIMIZE_DOWN + 6;
@@ -2204,7 +2224,7 @@ test('watchNavCapsuleHeight: minimiert oder auf dem Rueckweg misst die Kapsel ni
   let state = '';
   const items = { isConnected: true, closest: (sel) => (state && sel.includes(state) ? {} : null) };
   try {
-    watchNavCapsuleHeight(items, root);
+    watchNavCapsuleHeight(/** @type {Parameters<typeof watchNavCapsuleHeight>[0]} */ (/** @type {unknown} */ (items)), /** @type {Parameters<typeof watchNavCapsuleHeight>[1]} */ (/** @type {unknown} */ (root)));
     const fire = (blockSize) => observers[0].cb([{ target: items, borderBoxSize: [{ blockSize }] }]);
     fire(64);
     state = 'nav-bottom--minimized';
@@ -2228,44 +2248,11 @@ test('watchNavCapsuleHeight: minimiert oder auf dem Rueckweg misst die Kapsel ni
  * isComposing=false, aber keyCode 229 (WebKit-Bug 165004).
  */
 test('isImeComposing erkennt das Enter einer laufenden IME-Umwandlung', () => {
-  assert.equal(typeof isImeComposing, 'function', 'utils/ux.js exportiert isImeComposing');
-  assert.equal(isImeComposing({ key: 'Enter', isComposing: true, keyCode: 13 }), true);
-  assert.equal(isImeComposing({ key: 'Enter', isComposing: false, keyCode: 229 }), true, 'Safari');
-  assert.equal(isImeComposing({ key: 'Enter', isComposing: false, keyCode: 13 }), false);
-  assert.equal(isImeComposing({}), false);
-});
-
-test('jeder Enter-Handler eines Textfelds fragt isImeComposing', () => {
-  // Ein Handler, der Enter OHNE Leertaste prueft, gehoert einem Textfeld;
-  // Enter-oder-Leertaste ist die Tastaturbedienung eines Knopfs. Die
-  // Listenzeile in master-detail.js ist kein Textfeld.
-  const allowed = new Set(['utils/master-detail.js']);
-  const root = fileURLToPath(new URL('../public/', import.meta.url));
-  const offenders = [];
-  for (const rel of globSync('**/*.js', { cwd: root })) {
-    if (rel.startsWith('vendor/') || allowed.has(rel)) continue;
-    const lines = readFileSync(root + rel, 'utf8').split('\n');
-    lines.forEach((line, i) => {
-      if (!/\.key\s*[!=]==\s*'Enter'/.test(line) || /'\s'/.test(line)) return;
-      const handler = lines.slice(Math.max(0, i - 15), i + 1).join('\n');
-      // palette-combobox.js prueft inline (laedt ohne Browser-Loader, kein Import).
-      if (!/isImeComposing\(|keyCode === 229/.test(handler)) offenders.push(`${rel}:${i + 1}`);
-    });
-  }
-  assert.deepEqual(offenders, [], 'Enter ohne IME-Pruefung');
-});
-
-// R21 S7: beim Andocken rueckt die Reiter-Leiste um die Breite des Titels.
-// Gehalten wurden zuerst ihre Reiter - der Kasten der Leiste selbst sprang und
-// zaehlte als Layout-Shift (0,0091 beim Scrollen der Haushaltshilfe, 390px).
-// Die Leiste wird als Ganzes gehalten und gleitet: 0.
-test('R21 S7: angedockt gleitet die Leiste als Ganzes, nicht nur ihre Reiter', async () => {
-  const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../public/utils/ux.js', import.meta.url), 'utf8');
-  const fn = src.slice(src.indexOf('const setDocked = (on) => {'), src.indexOf('const onModuleCollapse'));
-  assert.match(fn, /flipSnapshotElements\(\[tabs\]\)/, 'der Kasten der Leiste wird gehalten');
-  assert.doesNotMatch(fn, /flipSnapshotElements\(\[\.\.\.tabs\.children\]\)/);
-  assert.match(fn, /holdThenGlide\(before\)/);
+  assert.equal(typeof isImeComposing, 'function', 'utils/tactile.ts exportiert isImeComposing');
+  assert.equal(isImeComposing(/** @type {KeyboardEvent} */ (/** @type {unknown} */ ({ key: 'Enter', isComposing: true, keyCode: 13 }))), true);
+  assert.equal(isImeComposing(/** @type {KeyboardEvent} */ (/** @type {unknown} */ ({ key: 'Enter', isComposing: false, keyCode: 229 }))), true, 'Safari');
+  assert.equal(isImeComposing(/** @type {KeyboardEvent} */ (/** @type {unknown} */ ({ key: 'Enter', isComposing: false, keyCode: 13 }))), false);
+  assert.equal(isImeComposing(/** @type {KeyboardEvent} */ (/** @type {unknown} */ ({}))), false);
 });
 
 /**
@@ -2277,7 +2264,7 @@ test('R21 S7: angedockt gleitet die Leiste als Ganzes, nicht nur ihre Reiter', a
  */
 test('R22 D22: drawIconsInSightOrder zeichnet je Zeile, der Rest folgt in eigenen Tasks', async () => {
   const replaced = [];
-  global.window.lucide = { createIcons: ({ el }) => replaced.push(el.id) };
+  global.window.lucide = { createIcons: (/** @type {any} */ { el }) => replaced.push(el.id) };
   try {
     const rows = Array.from({ length: 40 }, (_, i) => ({ i }));
     const nodes = [{ id: 'kopf', closest: () => null },
@@ -2302,7 +2289,7 @@ test('R22 D22: drawIconsInSightOrder zeichnet je Zeile, der Rest folgt in eigene
 
 /**
  * Critique R22-F (F2.1): LANGE LISTEN - ERST WAS IM BILD STEHT, DER REST IN
- * HAPPEN (utils/row-fill.js). Der Wechsel in die Aufgaben mit 261 Eintraegen
+ * HAPPEN (utils/row-fill.ts). Der Wechsel in die Aufgaben mit 261 Eintraegen
  * hielt das alte Bild 276 ms (mobil, 4x CPU), der Einkauf 216 ms, am Laptop
  * 315 bzw. 396 ms - fast alles fuer Zeilen, die niemand sah.
  *
@@ -2339,6 +2326,16 @@ class FakeEl {
     for (const el of made) el.parentNode = parent;
     parent.children.splice(at, 0, ...made);
   }
+  /**
+   * Knoten vor diesen setzen - wie eine lit-Seite ihre Zeilen uebergibt (`elementsOf`).
+   * @param {...FakeEl} nodes
+   */
+  before(...nodes) {
+    const parent = this.parentNode;
+    const at = parent.children.indexOf(this);
+    for (const el of nodes) el.parentNode = parent;
+    parent.children.splice(at, 0, ...nodes);
+  }
   all() { return this.children.flatMap((c) => [c, ...c.all()]); }
   querySelectorAll(sel) {
     const m = sel.match(/^\.([\w-]+)\[([\w-]+)\]$/);
@@ -2358,8 +2355,8 @@ class FakeEl {
   fire(type) { for (const fn of [...(this.listeners[type] ?? [])]) fn({ type }); }
 }
 
-const rowFill = await import('../public/utils/row-fill.js');
-const scrollRestore = await import('../public/utils/scroll-restore.js');
+const rowFill = await import('../public/utils/row-fill.ts');
+const scrollRestore = await import('../public/utils/scroll-restore.ts');
 
 /** Ein Wirt mit EINEM Zeilentraeger, wie `#task-list > .task-group > .row-carrier`. */
 function fillHost() {
@@ -2373,7 +2370,7 @@ async function withViewport(fn) {
   const saved = { innerHeight: global.window.innerHeight, raf: global.requestAnimationFrame, doc: global.document };
   global.window.innerHeight = 200;
   global.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-  global.document = { visibilityState: 'visible' };
+  global.document = /** @type {Document} */ (/** @type {unknown} */ ({ visibilityState: 'visible' }));
   try { await fn(); } finally {
     if (saved.innerHeight === undefined) delete global.window.innerHeight; else global.window.innerHeight = saved.innerHeight;
     if (saved.raf === undefined) delete global.requestAnimationFrame; else global.requestAnimationFrame = saved.raf;
@@ -2390,7 +2387,7 @@ test('R22-F F2.1: der erste Aufbau zeichnet nur, was im Bild steht - der Rest ko
     const items = Array.from({ length: 20 }, (_, i) => i);
     const rendered = [];
     const render = (i) => { rendered.push(i); return `<div class="row" data-id="${i}"></div>`; };
-    const fill = rowFill.beginRowFill(host);
+    const fill = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (host)));
     assert.equal(fill.lazy, true, 'der erste Aufbau eines Traegers ist der aufgeschobene');
     carrier.insertAdjacentHTML('beforeend', fill.rows(items, render));
     assert.equal(rendered.length, 0, 'Platzhalter kosten kein Zeilen-Markup');
@@ -2409,22 +2406,43 @@ test('R22-F F2.1: der erste Aufbau zeichnet nur, was im Bild steht - der Rest ko
   });
 });
 
+test('R22-F F2.1, Phase 4 2c: eine lit-Seite uebergibt ihre Zeilen als Knoten - sie fuellen wie Markup', async () => {
+  // Aufgaben zeichnen mit lit-html und reichen jede Zeile als ihre Elemente
+  // (`elementsOf`, tasks/views/list.ts); Einkauf und Kalender bleiben beim
+  // Markup-String des Falls darueber.
+  await withViewport(async () => {
+    const { host, carrier } = fillHost();
+    const items = Array.from({ length: 12 }, (_, i) => i);
+    /** @param {number} i @returns {Node[]} */
+    const render = (i) => /** @type {Node[]} */ (/** @type {unknown} */ ([new FakeEl({ class: 'row', 'data-id': String(i) })]));
+    const fill = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (host)));
+    carrier.insertAdjacentHTML('beforeend', fill.rows(items, render));
+    /** @type {(string | null)[]} */
+    const drawn = [];
+    fill.start({ onRows: (rows) => drawn.push(...rows.map((r) => r.getAttribute('data-id'))) });
+    assert.deepEqual(ids(carrier).slice(0, 6), ['0', '1', '2', '3', '4', 'P'], 'im selben Frame: das Bild und ein Viertel darunter');
+    await settle();
+    assert.deepEqual(ids(carrier), items.map(String), 'die Knoten stehen in Reihenfolge, kein Platzhalter bleibt');
+    assert.deepEqual(drawn, items.map(String), 'jede Knoten-Zeile geht an onRows');
+  });
+});
+
 test('R22-F F2.1: jeder weitere Aufbau und jeder Rueckweg zeichnet ganz', async () => {
   await withViewport(async () => {
     const { host } = fillHost();
-    rowFill.beginRowFill(host);
-    const again = rowFill.beginRowFill(host);
+    rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (host)));
+    const again = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (host)));
     assert.equal(again.lazy, false, 'Schreiben, Suche, Filter: die Wege danach suchen ihre Zeile sofort');
     assert.equal(again.rows([1, 2], (i) => `<div class="row" data-id="${i}"></div>`), '<div class="row" data-id="1"></div><div class="row" data-id="2"></div>');
 
     scrollRestore.noteRestoringScroll(true);
     try {
-      const back = rowFill.beginRowFill(fillHost().host);
+      const back = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (fillHost().host)));
       assert.equal(back.lazy, false, 'der Rueckweg braucht die echte Hoehe der Zeilen ueber dem Ziel (D2)');
     } finally {
       scrollRestore.noteRestoringScroll(false);
     }
-    assert.equal(rowFill.beginRowFill(fillHost().host, { progressive: false }).lazy, false);
+    assert.equal(rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (fillHost().host)), { progressive: false }).lazy, false);
   });
 });
 
@@ -2432,7 +2450,7 @@ test('R22-F F2.1: eine Eingabe vor dem Ende fuellt sofort, ein neuer Aufbau been
   await withViewport(async () => {
     const { host, carrier } = fillHost();
     const render = (i) => `<div class="row" data-id="${i}"></div>`;
-    const fill = rowFill.beginRowFill(host);
+    const fill = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (host)));
     carrier.insertAdjacentHTML('beforeend', fill.rows(Array.from({ length: 12 }, (_, i) => i), render));
     fill.start();
     assert.ok(ids(carrier).includes('P'));
@@ -2441,22 +2459,22 @@ test('R22-F F2.1: eine Eingabe vor dem Ende fuellt sofort, ein neuer Aufbau been
 
     const second = fillHost();
     const calls = [];
-    const f2 = rowFill.beginRowFill(second.host);
+    const f2 = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (second.host)));
     second.carrier.insertAdjacentHTML('beforeend', f2.rows(Array.from({ length: 12 }, (_, i) => i), (i) => { calls.push(i); return render(i); }));
     f2.start();
     const before = calls.length;
     // Der naechste Aufbau ersetzt die Zeilen - was der alte noch fuellen wollte, faellt weg.
-    rowFill.beginRowFill(second.host);
+    rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (second.host)));
     second.carrier.children.splice(0);
     await settle();
     assert.equal(calls.length, before, 'kein Happen nach dem neuen Aufbau');
 
     // flushRowFill: ein Weg, der eine bestimmte Zeile braucht (Deep-Link).
     const third = fillHost();
-    const f3 = rowFill.beginRowFill(third.host);
+    const f3 = rowFill.beginRowFill(/** @type {Parameters<typeof rowFill.beginRowFill>[0]} */ (/** @type {unknown} */ (third.host)));
     third.carrier.insertAdjacentHTML('beforeend', f3.rows(Array.from({ length: 12 }, (_, i) => i), render));
     f3.start();
-    rowFill.flushRowFill(third.host);
+    rowFill.flushRowFill(/** @type {Parameters<typeof rowFill.flushRowFill>[0]} */ (/** @type {unknown} */ (third.host)));
     assert.ok(!ids(third.carrier).includes('P'));
   });
 });

@@ -23,7 +23,8 @@ import { csrfMiddleware } from './middleware/csrf.js';
 import idempotencyMiddleware from './middleware/idempotency.js';
 import { defaultEmptyBody } from './middleware/empty-body.js';
 import { createRestoreWriteGate, trackAdmittedWrite } from './middleware/restore-gate.js';
-import { runExternalJob, waitUntilIdle } from './utils/restore-state.js';
+import { waitUntilIdle } from './utils/restore-state.js';
+import { runDbJob } from './utils/db-job.ts';
 import { readinessHandler } from './services/readiness.js';
 import { createErrorHandler } from './middleware/error-handler.js';
 import { buildOpenApiSpec } from './openapi.js';
@@ -33,22 +34,27 @@ import * as appleCalendar from './services/apple-calendar.js';
 import * as icsSubscription from './services/ics-subscription.js';
 import * as caldavReminders from './services/caldav-reminders-sync.js';
 import * as caldavSync from './services/caldav-sync.js';
+import { announceReauthNeeded } from './services/calendar-reauth-notice.js';
 import * as outlookCalendar from './services/outlook-calendar.js';
 import * as carddavSync from './services/cardav-sync.js';
 import * as holidays from './services/holidays.js';
 import { startScheduler as startBackupScheduler, stopScheduler as stopBackupScheduler } from './services/backup-scheduler.js';
 import { startScheduler as startSplitExpenseScheduler } from './services/split-expenses-scheduler.js';
 import { startRewardMoneyScheduler } from './services/reward-money-scheduler.js';
+import { startSubscriptionRenewalScheduler } from './services/subscription-renewal-scheduler.js';
 import { startScheduler as startPushScheduler } from './services/push-scheduler.js';
 import { startScheduler as startMedicationScheduler } from './services/medication-scheduler.js';
 import { startScheduler as startRecipeProviderScheduler } from './services/recipe-provider-sync.js';
 import { startWasteSourceScheduler } from './services/waste-source-scheduler.js';
 import { emailService } from './services/email.js';
 import { passwordLoginWarning, OIDC_PASSWORD_SENTINEL } from './services/oidc.js';
+import { ssoProviderNotice } from './auth/sso-provider.ts';
 import dashboardRouter from './routes/dashboard.js';
-import tasksRouter from './routes/tasks.js';
-import shoppingRouter from './routes/shopping.js';
+import tasksRouter from './routes/tasks/index.ts';
+import { routineGate } from './services/routines.ts';
+import shoppingRouter from './routes/shopping/index.ts';
 import mealsRouter from './routes/meals.js';
+import mealsFeedRouter from './routes/meals-feed.js';
 import recipesRouter from './routes/recipes.js';
 import pantryRouter from './routes/pantry.js';
 import inventoryRouter from './routes/inventory/index.js';
@@ -61,18 +67,21 @@ import cardavRouter from './routes/cardav.js';
 import birthdaysRouter from './routes/birthdays.js';
 import budgetRouter from './routes/budget.js';
 import subscriptionsRouter from './routes/subscriptions.js';
-import documentsRouter from './routes/documents.js';
+import { bookDueSubscriptions } from './routes/subscriptions.js';
+import subscriptionHistoryRouter from './routes/subscription-history.ts';
+import documentsRouter from './routes/documents/index.ts';
 import googleDriveStorageRouter from './routes/document-storage-google-drive.js';
 import { checkLocalStorageMount } from './services/document-storage.js';
 import dmsRouter from './routes/dms.js';
 import recipeProvidersRouter from './routes/recipe-providers.js';
-import splitExpensesRouter from './routes/split-expenses.js';
+import splitExpensesRouter from './routes/split-expenses/index.ts';
 import weatherRouter from './routes/weather.js';
 import preferencesRouter from './routes/preferences.js';
 import screensaverRouter from './routes/screensaver.js';
 import remindersRouter from './routes/reminders.js';
 import searchRouter from './routes/search.js';
 import familyRouter from './routes/family.js';
+import availabilityRouter from './routes/availability.js';
 import personAvatarsRouter from './routes/people.js';
 import { isPersonAvatarRead, inlineAvatarUrls } from './services/person-avatar.js';
 // ZWEI IMPORTZEILEN FUER EINE DATEI, ABSICHTLICH. `test:openapi-coverage`
@@ -86,11 +95,12 @@ import displaysRouter from './routes/displays.js';
 import { pairingRouter } from './routes/displays.js';
 import { peopleRouter } from './routes/displays.js';
 import { displayMayAct } from './display-scopes.js';
+import { liveReceipt } from './middleware/live-receipt.ts';
 import { splitGuestMayReach } from './split-guest-scope.js';
 import { actorFromRequest } from './authorize/index.ts';
 import { DISPLAY_PASSWORD_SENTINEL } from './services/display-accounts.js';
 import backupRouter from './routes/backup.js';
-import housekeepingRouter from './routes/housekeeping.js';
+import housekeepingRouter from './routes/housekeeping/index.ts';
 import wasteRouter from './routes/waste/index.js';
 import modulesRouter from './routes/modules.js';
 import { listModules } from './services/modules.js';
@@ -110,7 +120,8 @@ import scheduleFeedRouter from './routes/schedule-feed.js';
 import schedulePreferencesRouter from './routes/schedule-preferences.js';
 import scheduleExtrasRouter from './routes/schedule-extras.js';
 import { sessionModuleAccessRequirement, tokenAccessRequirement, tokenAllows } from './scopes.js';
-import { moduleAccessVerdict, MODULE_ACCESS_DENIED, MODULE_ACCESS_READ_ONLY } from './authorize/index.ts';
+import { moduleAccessVerdict } from './authorize/index.ts';
+import { sendModuleGateRefusal } from './middleware/gate-now.js';
 import { BODY_LIMIT, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB } from './utils/upload-limit.js';
 import { createServiceWorkerResponseLoader } from './utils/service-worker.js';
 import { createStaticAssets } from './utils/static-assets.js';
@@ -260,12 +271,13 @@ app.use('/api/', (req, res, next) => {
 // BILDER ZAEHLEN NICHT INS ALLGEMEINE BUDGET (#2048). Eine Rezeptliste mit 500
 // gespiegelten Rezepten war ein Bildabruf je Zeile; schon das Durchscrollen
 // verbrauchte die 300 Anfragen, und danach antwortete JEDE Route 429 - die App
-// stand, obwohl nur Vorschaubilder geladen wurden. Die drei Bildrouten lesen
-// nur, schreiben nichts und liegen hinter derselben Anmeldung wie der Rest;
+// stand, obwohl nur Vorschaubilder geladen wurden. Die Bildrouten (seit #2128
+// auch das Kontaktfoto, ein Abruf je Listenzeile) lesen nur, schreiben nichts
+// und liegen hinter derselben Anmeldung wie der Rest;
 // sie bekommen deshalb einen eigenen, groesseren Topf (`imageLimiter`). Ein
 // 429 dort kostet ein Vorschaubild (der Platzhalter springt ein), nie die
 // Navigation. Die Anmelde-Limiter in server/auth.js bleiben, wie sie sind.
-const IMAGE_READ_PATH = /^\/v1\/(?:recipes\/\d+\/(?:image|provider-thumbnail)|people\/\d+\/avatar)\/?$/i;
+const IMAGE_READ_PATH = /^\/v1\/(?:recipes\/\d+\/(?:image|provider-thumbnail)|people\/\d+\/avatar|contacts\/\d+\/photo|documents\/\d+\/thumbnail)\/?$/i;
 function isImageRead(req) {
   return (req.method === 'GET' || req.method === 'HEAD') && IMAGE_READ_PATH.test(req.path);
 }
@@ -309,6 +321,8 @@ if (process.env.NODE_ENV === 'production' && process.env.ENABLE_API_DOCS !== 'tr
 //
 // HTML + JS + CSS: no-cache (Browser revalidiert via ETag/304, kein stale Content
 //   nach Deployment). Bei unverändertem File → 304 Not Modified ohne Übertragung.
+// Blaetter, Skripte und Sprachdateien unter `?v=<Hash ihres Inhalts>`: ein Jahr
+//   immutable, jede andere Version wie ohne (utils/static-assets.js, Punkt 5).
 // Bilder + Icons + Fonts: 30 Tage immutable (ändern sich praktisch nie).
 // manifest.json: no-cache (PWA-Updates sollen sofort greifen).
 // /sw.js wird direkt darunter als no-store-Antwort gerendert.
@@ -326,7 +340,7 @@ app.get('/sw.js', (_req, res) => {
 });
 
 // Die gebaute App (Phase 1a, Abschnitt D). public/ bleibt Quelle - und Code,
-// den der Server selbst importiert (public/utils/, public/locales/).
+// den der Server selbst importiert (public/shared/, public/locales/).
 // Unter `npm run dev` gibt es kein dist/ (oder ein altes): Vite liefert dann
 // das Frontend, und hier fragt jeder Abruf eine Datei, die es nicht gibt, ab -
 // beide Wege unten reichen ihn weiter, die Shell-Route antwortet mit dem Hinweis.
@@ -342,6 +356,19 @@ const HASHED_DIR = path.join(STATIC_DIR, 'assets') + path.sep;
 function setStaticHeaders(res, filePath, stat) {
   const ext = path.extname(filePath).toLowerCase();
   const isPwaIcon = /\/icons\/(icon-|apple-touch-icon|favicon)/.test(filePath);
+  // ETag aus dem Inhalt statt aus Groesse und Aenderungszeit (Begruendung in
+  // utils/static-assets.js): der Service Worker revalidiert beim Precache und
+  // verlaesst sich darauf, dass ein gleicher ETag gleichen Inhalt heisst.
+  // Scheitert das Lesen, setzt express.static seinen eigenen wie bisher.
+  let etag = null;
+  try {
+    etag = staticAssets.etagFor(filePath, stat);
+    res.setHeader('ETag', etag);
+  } catch { /* siehe oben */ }
+  const versioned = etag !== null
+    && ['.js', '.mjs', '.css', '.json'].includes(ext)
+    && path.basename(filePath) !== 'sw.js'
+    && staticAssets.isCurrentVersion(res.req.query.v, etag);
   if (filePath.startsWith(HASHED_DIR)) {
     // Gehashte Chunks (und ihre Sourcemaps): der Name wechselt mit dem Inhalt,
     // ein Jahr unveraenderlich. Fassaden (/api.js, /i18n.js, /utils/html.js),
@@ -352,6 +379,10 @@ function setStaticHeaders(res, filePath, stat) {
     res.setHeader('Cache-Control', 'no-cache, must-revalidate');
   } else if (['.png', '.jpg', '.jpeg', '.ico', '.svg', '.webp', '.woff2', '.woff'].includes(ext)) {
     res.setHeader('Cache-Control', 'public, max-age=2592000, immutable'); // 30 Tage
+  } else if (versioned) {
+    // `private`: ein CDN, das die Abfrage nicht in seinen Schluessel nimmt,
+    // gaebe sonst diesen Inhalt auch unter der naechsten Version aus.
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
   } else {
     // HTML, JS, CSS, JSON und manifest immer revalidieren.
     res.setHeader('Cache-Control', 'no-cache, must-revalidate');
@@ -365,13 +396,6 @@ function setStaticHeaders(res, filePath, stat) {
   if (ext === '.mjs') {
     res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
   }
-  // ETag aus dem Inhalt statt aus Groesse und Aenderungszeit (Begruendung in
-  // utils/static-assets.js): der Service Worker revalidiert beim Precache und
-  // verlaesst sich darauf, dass ein gleicher ETag gleichen Inhalt heisst.
-  // Scheitert das Lesen, setzt express.static seinen eigenen wie bisher.
-  try {
-    res.setHeader('ETag', staticAssets.etagFor(filePath, stat));
-  } catch { /* siehe oben */ }
 }
 
 // STATIC_BROTLI=off schaltet nur die vorkomprimierte Auslieferung ab; die
@@ -462,7 +486,7 @@ function buildVersionPayload(includeVersion = false) {
       .get(OIDC_PASSWORD_SENTINEL, DISPLAY_PASSWORD_SENTINEL);
     passwordResetEnabled = isPasswordLoginEnabled()
       && hasResettable
-      && emailService.isConfigured()
+      && emailService.isConfigured(db.get())
       && Boolean(String(process.env.BASE_URL || '').trim());
   } catch {
     passwordResetEnabled = false;
@@ -527,6 +551,17 @@ app.get('/manifest.webmanifest', apiLimiter, (req, res) => {
     // (#F5F3ED = --neutral-100, warmes Papier).
     theme_color: '#F5F3ED',
     background_color: '#F5F3ED',
+    // Fuer Browser, die das lesen (Refs #3291): der W3C-Entwurf definiert
+    // color_scheme_dark auf oberster Ebene des Manifests, nicht unter
+    // user_preferences (das ist ein frueherer Entwurf, kein geltender). Android
+    // selbst folgt dem heute, so weit bekannt, noch nicht - der Streifen aus
+    // #3291 bleibt also vorerst. Derselbe #191816-Wert wie die dunkle
+    // theme-color-Meta in index.html und --_neutral-100 im Dark-Block von
+    // tokens.css.
+    color_scheme_dark: {
+      theme_color: '#191816',
+      background_color: '#191816',
+    },
     lang: 'de-DE',
     categories: ['productivity', 'lifestyle'],
     icons: [
@@ -555,7 +590,7 @@ app.get('/openapi.json', apiLimiter, requireAuth, requireAdmin, validateRequest(
 // --------------------------------------------------------
 // Öffentlicher read-only ICS-Feed (Discussion #387)
 // Außerhalb /api/v1: keine Session/CSRF - Token in URL ist das Geheimnis. Die
-// sechs Feeds, ihr gemeinsamer Limiter und validateRequest() stehen in
+// sieben Feeds, ihr gemeinsamer Limiter und validateRequest() stehen in
 // server/routes/ics-feeds.js (#2810, Gruppe 13).
 // --------------------------------------------------------
 app.use('/feed', icsFeedsRouter);
@@ -574,10 +609,13 @@ app.use('/api/v1/displays', pairingRouter);
 app.use('/api/v1', requireAuth);
 // Ab hier steht die Identitaet fest: schreibende Anfragen wartet ein Restore ab (#1431).
 app.use('/api/v1', trackAdmittedWrite);
+// Routines whose turn has passed move on before anything reads or writes a task
+// (#1713). One indexed query when there is nothing to do.
+app.use('/api/v1', routineGate(() => db.get(), db.isRestoreRunning));
 // System-Metadaten: authentifiziert, aber bewusst vor Guest-/Token-Scope-Gates
 // wie /version behandelt. Keine Haushaltsdaten, nur upstream Release Notes.
 app.use('/api/v1/changelog', changelogRouter);
-app.use('/api/v1', (req, res, next) => {
+app.use('/api/v1', function splitGuestGate(req, res, next) {
   try {
     // Die Art des Akteurs entscheidet (server/authorize/, Phase 2 B1): `guest`
     // heisst Gast-Abfrage ja oder fehlgeschlagen, gleich was die Display-Seite
@@ -607,7 +645,7 @@ app.use('/api/v1', (req, res, next) => {
 // Display gibt es einen zweiten Träger, und die Methode zu prüfen hieße, ihn
 // hier durchzulassen. Für Sessions ändert sich nichts: sie tragen
 // `authScopes === null` und steigen in derselben Zeile aus wie vorher.
-app.use('/api/v1', (req, res, next) => {
+app.use('/api/v1', function tokenScopeGate(req, res, next) {
   if (req.authScopes == null) return next();
   // DAS PROFILBILD EINER PERSON IST KEIN MODUL (routes/people.js). Ein Display
   // bekommt seine Adresse in den Zeilen, die es lesen darf (Aufgaben, Termine,
@@ -642,7 +680,7 @@ app.use('/api/v1', (req, res, next) => {
 // gesperrt, jeder unbekannte Pfad (/auth, /preferences, /settings-Daten …) bleibt
 // erreichbar, damit die App bedienbar bleibt. Admins haben sessionModuleAccess
 // === null (Bypass), ebenso unbeschränkte Mitglieder (Fast-Path).
-app.use('/api/v1', (req, res, next) => {
+app.use('/api/v1', function moduleAccessGate(req, res, next) {
   // Die Regel selbst steht in server/authorize/modules.ts — dieselbe Funktion prüft den
   // MCP-Endpoint (#823), damit beide Oberflächen nicht auseinanderlaufen.
   //
@@ -693,12 +731,9 @@ app.use('/api/v1', (req, res, next) => {
   // `reason` ist der maschinenlesbare Grund (#1607): der Satz in `error` ist
   // englisch und stand so in jeder Oberflaechensprache im Toast. Die App
   // uebersetzt ueber den Grund (public/api.js), API-Nutzer behalten den Satz.
-  if (verdict === MODULE_ACCESS_DENIED) {
-    return res.status(403).json({ error: 'You do not have access to this module.', code: 403, reason: 'module_access_denied' });
-  }
-  if (verdict === MODULE_ACCESS_READ_ONLY) {
-    return res.status(403).json({ error: 'You have read-only access to this module.', code: 403, reason: 'module_read_only' });
-  }
+  // Die Absage selbst steht in server/middleware/gate-now.js: dieselbe gibt
+  // eine Route, die nach einem await vor dem Schreiben noch einmal fragt (#2947).
+  if (sendModuleGateRefusal(res, verdict)) return;
   return next();
 });
 app.use('/api/v1', csrfMiddleware);
@@ -712,22 +747,27 @@ app.use('/api/v1', idempotencyMiddleware);
 // HINTER der Idempotenz: so speichert sie die Antwort, die das Token bekam,
 // und eine Wiederholung gibt genau diese zurueck - davor setzte sie beim
 // Wiederholen das Bild von jetzt ein (Codex-Review zu #2056).
-app.use('/api/v1', (req, res, next) => {
+app.use('/api/v1', function inlineAvatarsForTokens(req, res, next) {
   if (req.authMethod !== 'api_token') return next();
   const json = res.json.bind(res);
   const lookup = (id) => db.get().prepare('SELECT avatar_data FROM users WHERE id = ?').get(id)?.avatar_data ?? null;
   res.json = (body) => json(inlineAvatarUrls(body, lookup));
   return next();
 });
+// Behind everything that can refuse or replay a write, and right before the
+// routers: the receipt needs the handler to run in the same tick (#2994).
+app.use('/api/v1', liveReceipt);
 app.use('/api/v1/dashboard', dashboardRouter);
 app.use('/api/v1/tasks', tasksRouter);
 app.use('/api/v1/shopping', shoppingRouter);
+// In front of mealsRouter: its `/:id` routes would take `feed` for a meal.
+app.use('/api/v1/meals/feed', mealsFeedRouter);
 app.use('/api/v1/meals', mealsRouter);
 app.use('/api/v1/recipes', recipesRouter);
 app.use('/api/v1/recipe-providers', recipeProvidersRouter);
 app.use('/api/v1/pantry', pantryRouter);
 app.use('/api/v1/inventory', inventoryRouter);
-// Kreislauf-Zustand der vier Küchen-Tabs in einer Abfrage (utils/kitchen-tabs.js).
+// Kreislauf-Zustand der vier Küchen-Tabs in einer Abfrage (utils/kitchen-tabs.ts).
 app.use('/api/v1/kitchen', kitchenRouter);
 app.use('/api/v1/calendar', calendarRouter);
 app.use('/api/v1/notes', notesRouter);
@@ -736,6 +776,7 @@ app.use('/api/v1/contacts/cardav', cardavRouter);
 app.use('/api/v1/contacts', contactsRouter);
 app.use('/api/v1/birthdays', birthdaysRouter);
 app.use('/api/v1/budget/subscriptions', subscriptionsRouter);
+app.use('/api/v1/budget/subscriptions', subscriptionHistoryRouter);
 app.use('/api/v1/budget', budgetRouter);
 app.use('/api/v1/documents/storage/google-drive', googleDriveStorageRouter);
 app.use('/api/v1/documents/dms', dmsRouter);
@@ -747,6 +788,7 @@ app.use('/api/v1/screensaver', screensaverRouter);
 app.use('/api/v1/reminders', remindersRouter);
 app.use('/api/v1/search', searchRouter);
 app.use('/api/v1/family', familyRouter);
+app.use('/api/v1/availability', availabilityRouter);
 app.use('/api/v1/people', personAvatarsRouter);
 // Die Personenliste fuer den Picker eines Tabletts (#1209) haengt VOR dem
 // Administrator-Router: der traegt `requireAdmin` auf dem ganzen Router, und ein
@@ -836,15 +878,20 @@ app.use(createErrorHandler(log));
 
 const SYNC_INTERVAL_MS = (parseInt(process.env.SYNC_INTERVAL_MINUTES, 10) || 15) * 60_000;
 
-async function runSync() {
+/** @param {ReturnType<typeof db.get>} conn */
+async function runSync(conn) {
+  // Tells the admins about a refused Google or Outlook sign-in that has not been said yet
+  // (#3663): broken before this version, or nobody reachable until now.
+  announceReauthNeeded(conn);
+
   // Ein abgelehntes Token (#2019) steht auf der Karte; jeder Takt schriebe
   // sonst denselben Fehler ins Log, ohne dass ein Lauf etwas ändern könnte.
-  const { connected: googleConnected, needsReauth: googleNeedsReauth } = googleCalendar.getStatus();
+  const { connected: googleConnected, needsReauth: googleNeedsReauth } = googleCalendar.getStatus(conn);
   if (googleConnected && !googleNeedsReauth) {
     googleCalendar.sync().catch((e) => logSync.error('Google error:', e.message));
   }
 
-  const { configured: appleConfigured } = appleCalendar.getStatus();
+  const { configured: appleConfigured } = appleCalendar.getStatus(conn);
   if (appleConfigured) {
     appleCalendar.sync().catch((e) => logSync.error('Apple error:', e.message));
   }
@@ -884,7 +931,7 @@ async function runSync() {
 // schon die erste Liste das Modul wieder kennt. Wirft nie.
 await recoverInterruptedInstalls();
 try {
-  await listModules({ admin: true });
+  await listModules(db.get(), { admin: true });
 } catch (err) {
   log.warn('Initial module registry scan failed:', err.message);
 }
@@ -907,6 +954,12 @@ const server = app.listen(PORT, BIND_ADDRESS, () => {
   } catch { /* ohne Antwort lieber keine falsche Entwarnung */ }
   const loginWarning = passwordLoginWarning({ hasLinkedSsoAccount: linkedSso });
   if (loginWarning) logYuvomi.warn(loginWarning);
+  // Accounts linked to another provider address, before a later release refuses them.
+  try {
+    for (const line of ssoProviderNotice(db.get())) logYuvomi.warn(line);
+  } catch (err) {
+    logYuvomi.warn('The SSO provider of the accounts could not be checked at the start:', err);
+  }
 
   // Erster Sync nach 10 Sekunden (warten bis DB vollständig initialisiert)
   //
@@ -922,9 +975,10 @@ const server = app.listen(PORT, BIND_ADDRESS, () => {
   // geschlossener Verbindung, wirft `db.get()`, und aus der async-Funktion
   // wird eine Rejection ohne Handler - Node beendet den Prozess mitten im
   // Tausch. Waehrend eines Restores faellt der Takt deshalb aus; die
-  // einzelnen Laeufe sind ohnehin Jobs.
+  // einzelnen Laeufe sind ohnehin Jobs. `runDbJob` prueft erst die Sperre und
+  // liest dann die Verbindung einmal fuer den Takt (4S).
   const syncTick = () => {
-    runExternalJob(runSync).catch((e) => logSync.error('Sync tick failed:', e.message));
+    runDbJob(runSync).catch((e) => logSync.error('Sync tick failed:', e.message));
   };
   setTimeout(() => {
     syncTick();
@@ -941,6 +995,7 @@ const server = app.listen(PORT, BIND_ADDRESS, () => {
   startBackupScheduler();
   startSplitExpenseScheduler();
   startRewardMoneyScheduler();
+  startSubscriptionRenewalScheduler(bookDueSubscriptions);
   startPushScheduler();
   startMedicationScheduler();
   startRecipeProviderScheduler();

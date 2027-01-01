@@ -401,7 +401,7 @@ function passes(method, mount, pattern, { params = {}, body } = {}) {
  * @type {Array<[string, string, string, string, { params?: Record<string, string>, body?: unknown }]>}
  */
 const FRONTEND_CALLS = [
-  // public/pages/notes.js, note editor (create/edit), with and without the access fields
+  // public/pages/notes/dialogs/note-editor.ts, note editor (create/edit), with and without the access fields
   ['notes.js create', 'POST', '/api/v1/notes', '/', { body: { title: null, content: 'Milch', color: '#FFEB3B', pinned: 0, category_ids: [] } }],
   ['notes.js create full', 'POST', '/api/v1/notes', '/', { body: { title: 'Einkauf', content: '- [ ] Milch', color: '#81D4FA', pinned: 1, category_ids: [1, 2], visibility: 'private', locked: 1 } }],
   ['notes.js edit', 'PUT', '/api/v1/notes', '/:id', { params: { id: '4' }, body: { title: null, content: 'x', color: '#FFEB3B', pinned: 0, category_ids: [3], visibility: 'all', locked: 0 } }],
@@ -409,7 +409,7 @@ const FRONTEND_CALLS = [
   ['notes.js pin', 'PATCH', '/api/v1/notes', '/:id/pin', { params: { id: '4' }, body: {} }],
   ['notes.js delete', 'DELETE', '/api/v1/notes', '/:id', { params: { id: '4' } }],
   ['notes.js new category', 'POST', '/api/v1/notes', '/categories', { body: { name: 'Haushalt', scope: 'household' } }],
-  // public/components/category-manager.js with basePath /notes/categories (keys are text)
+  // public/components/category-manager/index.ts with basePath /notes/categories (keys are text)
   ['category-manager add', 'POST', '/api/v1/notes', '/categories', { body: { name: 'Privat', scope: 'personal' } }],
   ['category-manager rename', 'PUT', '/api/v1/notes', '/categories/:id', { params: { id: '3' }, body: { name: 'Neu' } }],
   ['category-manager reorder', 'PATCH', '/api/v1/notes', '/categories/reorder', { body: { order: ['3', '1', '2'], scope: 'personal' } }],

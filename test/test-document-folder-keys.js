@@ -20,6 +20,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { appSources } from './app-sources.js';
 
 const dbmod = await import('../server/db.js');
 const migration157 = dbmod.MIGRATIONS.find((m) => m.version === 157);
@@ -133,7 +134,14 @@ const LOCALES_AFTER_V157 = {
   'pt-BR.json': 'pt-BR kam mit #1437 dazu; sein "Comprovantes" gab es als Bestandsordner nie',
   'nb.json': 'nb kam mit #1529 dazu; seine Modulordner ("Kvitteringer", "Oppgaver" ...) gab es als Bestandsordner nie',
   'zh-Hant.json': 'zh-Hant kam mit #1320 dazu; seine Modulordner in traditioneller Schrift ("收據", "任務" ...) gab es als Bestandsordner nie',
+  'ca.json': 'ca kam nach v157 dazu; seine Modulordner ("Rebuts", "Tasques" ...) gab es als Bestandsordner nie',
 };
+
+/**
+ * Einzelne Ordnernamen, die eine Sprache nach v157 geaendert hat. Der Bestandsordner traegt noch
+ * den alten Namen, also muss die Migration DEN finden; der neue entsteht gleich mit Schluessel.
+ */
+const RENAMED_AFTER_V157 = new Map([['it.json housekeeping', 'Pulizie']]);
 
 test('die Namensliste der Migration deckt jede ausgelieferte Uebersetzung ab', () => {
   // Reichweiten-Nachweis. Faellt eine Sprache aus der Liste, bleibt ihr
@@ -148,7 +156,7 @@ test('die Namensliste der Migration deckt jede ausgelieferte Uebersetzung ab', (
   for (const file of locales) {
     const json = JSON.parse(readFileSync(new URL(`../public/locales/${file}`, import.meta.url), 'utf8'));
     for (const key of MODULE_FOLDER_KEYS) {
-      const name = json.documents?.[`${key}Folder`];
+      const name = RENAMED_AFTER_V157.get(`${file} ${key}`) ?? json.documents?.[`${key}Folder`];
       if (!name) { ungebunden.push(`${file}: documents.${key}Folder fehlt`); continue; }
 
       const conn = folders([name]);
@@ -307,7 +315,7 @@ test('wer einen Modul-Ordner anspricht, nennt seinen Schluessel', () => {
 
   for (const root of roots) {
     const dir = new URL(`../public/${root}/`, import.meta.url);
-    for (const file of readdirSync(dir).filter((f) => f.endsWith('.js'))) {
+    for (const file of appSources({ dirs: [root] }).map((f) => f.slice(root.length + 1))) {
       const lines = readFileSync(new URL(file, dir), 'utf8').split('\n');
       lines.forEach((line, i) => {
         const match = line.match(/t\('documents\.(\w+)Folder'\)/);

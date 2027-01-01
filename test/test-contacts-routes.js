@@ -12,6 +12,9 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createContactsMealsApp } from './contacts-meals-app.js';
+import { buildOpenApiSpec } from '../server/openapi.js';
+import { responseValidator } from './openapi-response-validator.js';
+import { parseVCards } from '../public/utils/vcard.ts';
 
 let passed = 0, failed = 0;
 async function asyncTest(name, fn) {
@@ -36,6 +39,12 @@ const famUserId = database.prepare(
   "INSERT INTO users (username, display_name, password_hash, avatar_color, role) VALUES ('contacts-fam', 'Fam Mitglied', 'x', '#007AFF', 'member')"
 ).run().lastInsertRowid;
 
+// Ein Ehemaliger (#1381, #3402): deaktiviert statt geloescht, kein Mitglied mehr -
+// sein Adressbuch-Eintrag ist loeschbar wie jeder ohne family_user_id.
+const deactivatedUserId = database.prepare(
+  "INSERT INTO users (username, display_name, password_hash, avatar_color, role, deactivated_at) VALUES ('contacts-ex', 'Ehemaliges Mitglied', 'x', '#FF9500', 'member', ?)"
+).run(new Date().toISOString()).lastInsertRowid;
+
 // Am echten Praefix samt Fehlerhandler (#2810): validateRequest() findet die
 // Operation ueber `req.baseUrl`.
 const app = await createContactsMealsApp({
@@ -45,6 +54,13 @@ const app = await createContactsMealsApp({
 const server = app.listen(0, '127.0.0.1');
 await new Promise((r) => server.once('listening', r));
 const base = `http://127.0.0.1:${server.address().port}/api/v1/contacts`;
+
+// #3283: ohne diesen Pruefer koennten die Antworten vom Dokument abweichen,
+// ohne dass ein Test es merkt - genau das Problem, das die Goldmaster (#3282)
+// bei ihren Stubs fand (postal_code statt postalCode, ein carddav_origin,
+// den der Server nie schreibt).
+const spec = buildOpenApiSpec({}, 'test');
+const validate = responseValidator(spec);
 
 const jget = async (u) => { const r = await fetch(u); return { status: r.status, body: await r.json().catch(() => null) }; };
 const jsend = async (u, method, body) => {
@@ -249,6 +265,25 @@ try {
     assert(text.includes('BDAY:1990-07-18'), 'vCard enthält BDAY');
   });
 
+  // Der Weg des vCard-Imports von der Karte bis zur Antwort: der Server weist
+  // einen Kontakt ganz ab, wenn EIN Listeneintrag nicht passt - der Parser darf
+  // ihm also keinen solchen geben.
+  await asyncTest('POST /import speichert alle Werte einer geparsten vCard', async () => {
+    const tels = Array.from({ length: 25 }, (_, i) => `TEL:${1000 + i}`);
+    const contacts = parseVCards([
+      'BEGIN:VCARD', 'FN:Ada Import', 'TEL;TYPE=CELL:111', 'item1.TEL;TYPE=WORK:222',
+      'item2.EMAIL;TYPE=INTERNET:ada@example.com', 'item2.X-ABLabel:', 'EMAIL:kein-at', 'END:VCARD',
+      'BEGIN:VCARD', 'ORG:Import GmbH', `TEL;TYPE=${'x'.repeat(80)}:1`, ...tels, `TEL:${'9'.repeat(101)}`, 'END:VCARD',
+    ].join('\r\n')).map(({ birthdayYearUnknown: _unused, ...fields }) => fields);
+    const { status, body } = await jsend(`${base}/import`, 'POST', { contacts });
+    assert(status === 201, `Status ${status}: ${JSON.stringify(body)}`);
+    assert(body.data.failed.length === 0, `abgewiesen: ${JSON.stringify(body.data.failed)}`);
+    const [ada, firma] = body.data.created;
+    assert(ada.phones.map((/** @type {any} */ p) => `${p.label}:${p.value}`).join() === 'cell:111,work:222', JSON.stringify(ada.phones));
+    assert(ada.emails.map((/** @type {any} */ e) => e.value).join() === 'ada@example.com', JSON.stringify(ada.emails));
+    assert(firma.name === 'Import GmbH' && firma.phones.length === 20, `${firma.name}, ${firma.phones.length} Nummern`);
+  });
+
   await asyncTest('POST / mit ungültigem birthday-Format → 400', async () => {
     const { status, body } = await jsend(`${base}`, 'POST', { name: 'Bad BDay', birthday: '18.07.1990' });
     assert(status === 400, `Status ${status}`);
@@ -344,6 +379,59 @@ try {
   });
 
   // ------------------------------------------------------------------
+  // #3283: GET / und GET /:id gegen das eigene Dokument (ContactsResponse/
+  // ContactResponse) - mit phones/emails/addresses, einer Geburtstags-
+  // Verknuepfung UND einem Vorschlag, damit jeder optionale Zweig mitlaeuft.
+  // ------------------------------------------------------------------
+  await asyncTest('GET / und GET /:id entsprechen ihrem Schema, auch mit Verknuepfung und Vorschlag', async () => {
+    const created = await jsend(`${base}`, 'POST', {
+      name: 'Schema Kontakt', category: 'misc', birthday: '1988-04-12',
+      phones: [{ value: '+4930555000', label: 'mobile', isPrimary: true }],
+      emails: [{ value: 'schema@example.org', label: 'home', isPrimary: true }],
+      addresses: [{ label: 'Zuhause', street: 'Hauptstr. 1', city: 'Berlin', postalCode: '10115', country: 'DE', isPrimary: true }],
+    });
+    assert(created.status === 201, `POST: ${created.status}`);
+    const contactId = created.body.data.id;
+
+    const birthdayId = database.prepare(
+      "INSERT INTO birthdays (name, birth_date, created_by, contact_id) VALUES ('Schema Kontakt', '1988-04-12', ?, ?)"
+    ).run(famUserId, contactId).lastInsertRowid;
+
+    // Ein zweiter, unverknuepfter Geburtstag mit anderem Namen aber demselben
+    // Tag loest den Vorschlag "by date" an einem EIGENEN Kontakt aus -
+    // `withBirthdaySuggestion` greift nicht, solange der Kontakt schon
+    // verknuepft ist (birthday_id).
+    const suggestedId = database.prepare(
+      "INSERT INTO birthdays (name, birth_date, created_by) VALUES ('Anderer Name', '1990-09-30', ?)"
+    ).run(famUserId).lastInsertRowid;
+    const suggestedContact = await jsend(`${base}`, 'POST', {
+      name: 'Noch ein Kontakt', category: 'misc', birthday: '1990-09-30',
+    });
+    assert(suggestedContact.status === 201, `POST (Vorschlag): ${suggestedContact.status}`);
+
+    try {
+      const list = await jget(`${base}`);
+      assert(list.status === 200, `GET /: ${list.status}`);
+      const listErrors = validate({ $ref: '#/components/schemas/ContactsResponse' }, list.body);
+      assert(listErrors.length === 0, `GET / entspricht ContactsResponse: ${listErrors.join('; ')}`);
+
+      const detail = await jget(`${base}/${contactId}`);
+      assert(detail.status === 200, `GET /:id: ${detail.status}`);
+      assert(detail.body.data.birthday_id === birthdayId, 'Detail traegt die Verknuepfung');
+      const detailErrors = validate({ $ref: '#/components/schemas/ContactResponse' }, detail.body);
+      assert(detailErrors.length === 0, `GET /:id entspricht ContactResponse: ${detailErrors.join('; ')}`);
+
+      const suggestedDetail = await jget(`${base}/${suggestedContact.body.data.id}`);
+      assert(suggestedDetail.body.data.suggested_birthday_id === suggestedId, 'Detail traegt den Vorschlag');
+      const suggestedErrors = validate({ $ref: '#/components/schemas/ContactResponse' }, suggestedDetail.body);
+      assert(suggestedErrors.length === 0, `GET /:id (Vorschlag) entspricht ContactResponse: ${suggestedErrors.join('; ')}`);
+    } finally {
+      database.prepare('DELETE FROM birthdays WHERE id IN (?, ?)').run(birthdayId, suggestedId);
+      database.prepare('DELETE FROM contacts WHERE id IN (?, ?)').run(contactId, suggestedContact.body.data.id);
+    }
+  });
+
+  // ------------------------------------------------------------------
   // DELETE /:id - Familienmitglied-Schutz (403), Erfolg (204), 404
   // ------------------------------------------------------------------
   await asyncTest('DELETE /:id eines Familienmitglied-Kontakts → 403 mit Grund', async () => {
@@ -356,6 +444,25 @@ try {
     assert(/household member/.test(body.error), 'Fehlermeldung nennt das Haushaltsmitglied');
     // Kontakt bleibt bestehen.
     assert(database.prepare('SELECT 1 FROM contacts WHERE id = ?').get(famContactId), 'Familien-Kontakt nicht gelöscht');
+  });
+
+  await asyncTest('DELETE /:id eines Kontakts eines Ehemaligen → 204, die users-Zeile bleibt (#1381, #3402)', async () => {
+    const exContactId = database.prepare(
+      "INSERT INTO contacts (name, category, family_user_id) VALUES ('Ex Kontakt', 'misc', ?)"
+    ).run(deactivatedUserId).lastInsertRowid;
+    // Die Seite liest daran ab, ob sie Loeschen anbietet - in der Liste wie im Einzelabruf.
+    const memberId = Number(database.prepare("INSERT INTO contacts (name, category, family_user_id) VALUES ('Aktiv Kontakt', 'misc', ?)").run(
+      database.prepare("INSERT INTO users (username, display_name, password_hash, avatar_color, role) VALUES ('contacts-aktiv', 'Aktiv', 'x', '#007AFF', 'member')").run().lastInsertRowid,
+    ).lastInsertRowid);
+    const list = /** @type {{ id: number, family_active: number }[]} */ ((await jget(base)).body.data);
+    for (const [cid, active] of [[Number(exContactId), 0], [memberId, 1]]) {
+      assert(list.find((c) => c.id === cid)?.family_active === active, `Liste: family_active von ${cid}`);
+      assert((await jget(`${base}/${cid}`)).body.data.family_active === active, `Detail: family_active von ${cid}`);
+    }
+    const { status } = await jsend(`${base}/${exContactId}`, 'DELETE');
+    assert(status === 204, `Status ${status}`);
+    assert(!database.prepare('SELECT 1 FROM contacts WHERE id = ?').get(exContactId), 'Kontakt des Ehemaligen nicht gelöscht');
+    assert(database.prepare('SELECT 1 FROM users WHERE id = ?').get(deactivatedUserId), 'die users-Zeile des Ehemaligen ist weg');
   });
 
   await asyncTest('DELETE /:id eines normalen Kontakts → 204', async () => {
@@ -573,6 +680,258 @@ try {
     assert(list.find((c) => c.id === loose.body.data.id)?.birthday_id === null, 'ohne Verknuepfung null');
     const one = (await jget(`${base}/${linked.body.data.id}`)).body.data;
     assert(one.birthday_id === Number(bid), `Detail: birthday_id ${one.birthday_id}`);
+  });
+
+  // ------------------------------------------------------------------
+  // #2981 / #2906: Sammel-Loeschen und Sammel-Import. Je Kontakt eine
+  // Anfrage lief bei ~1100 Kontakten in das Limit von 300 Anfragen pro
+  // Minute; ein Teil blieb stehen, der Rest scheiterte mit 429.
+  // ------------------------------------------------------------------
+  await asyncTest('DELETE / mit { ids } loescht die genannten Kontakte in einer Anfrage, Haushaltsmitglieder bleiben', async () => {
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push((await jsend(base, 'POST', { name: `Sammel ${i}` })).body.data.id);
+    const bulkFamUser = database.prepare(
+      "INSERT INTO users (username, display_name, password_hash, avatar_color, role) VALUES ('contacts-bulk-fam', 'Sammel Familie', 'x', '#007AFF', 'member')"
+    ).run().lastInsertRowid;
+    const famId = Number(database.prepare("INSERT INTO contacts (name, category, family_user_id) VALUES ('Sammel Familie', 'misc', ?)").run(bulkFamUser).lastInsertRowid);
+    // Ein Ehemaliger ist kein Mitglied mehr (#1381, #3402): sein Kontakt
+    // loescht sich mit, bleibt nicht in `kept` stehen.
+    const exId = Number(database.prepare("INSERT INTO contacts (name, category, family_user_id) VALUES ('Sammel Ehemalig', 'misc', ?)").run(deactivatedUserId).lastInsertRowid);
+    const keepId = (await jsend(base, 'POST', { name: 'Sammel bleibt' })).body.data.id;
+    const gone = 999999;
+    const res = await jsend(base, 'DELETE', { ids: [...ids, famId, exId, gone] });
+    assert(res.status === 200, `Status ${res.status} ${JSON.stringify(res.body)}`);
+    assert(res.body.data.deleted === 4, `deleted ${JSON.stringify(res.body.data)}`);
+    assert(JSON.stringify(res.body.data.kept) === JSON.stringify([famId]), `kept ${JSON.stringify(res.body.data.kept)}`);
+    const left = database.prepare('SELECT id FROM contacts WHERE id IN (?, ?, ?, ?, ?, ?)').all(...ids, famId, exId, keepId).map((/** @type {any} */ r) => r.id);
+    assert(JSON.stringify(left.sort((/** @type {number} */ a, /** @type {number} */ b) => a - b)) === JSON.stringify([famId, keepId].sort((a, b) => a - b)), `uebrig ${JSON.stringify(left)}`);
+    assert(database.prepare('SELECT 1 FROM users WHERE id = ?').get(deactivatedUserId), 'die users-Zeile des Ehemaligen ist weg');
+  });
+
+  await asyncTest('DELETE / ohne ids oder mit mehr als 500 ids -> 400', async () => {
+    assert((await jsend(base, 'DELETE', {})).status === 400, 'ohne ids');
+    assert((await jsend(base, 'DELETE', { ids: [] })).status === 400, 'leere Liste');
+    const many = Array.from({ length: 501 }, (_, i) => i + 1);
+    assert((await jsend(base, 'DELETE', { ids: many })).status === 400, '501 ids');
+  });
+
+  await asyncTest('POST /import legt viele Kontakte in einer Anfrage an und nennt Fehler je Eintrag', async () => {
+    const res = await jsend(`${base}/import`, 'POST', { contacts: [
+      { name: 'Import Eins', birthday: '1980-01-02', phones: [{ label: 'mobile', value: '+491701234567', isPrimary: true }] },
+      { name: 'x'.repeat(5000) },
+      { firstName: 'Import', lastName: 'Zwei', birthday: '2000-03-04', birthday_year_unknown: true },
+      { name: 'Import Drei', category: 'gibt-es-nicht' },
+    ] });
+    assert(res.status === 201, `Status ${res.status} ${JSON.stringify(res.body)}`);
+    const { created, failed } = res.body.data;
+    assert(created.length === 2, `created ${created.length}`);
+    assert(created[0].name === 'Import Eins' && created[0].phones?.length === 1, `erster ${JSON.stringify(created[0])}`);
+    assert(created[1].name === 'Import Zwei' && created[1].birthday_year_unknown === 1, `zweiter ${JSON.stringify(created[1])}`);
+    assert(JSON.stringify(failed.map((/** @type {any} */ f) => f.index)) === '[1,3]', `failed ${JSON.stringify(failed)}`);
+    assert(failed[0].reason === 'contacts_name_too_long' && failed[0].params?.limit > 0, `Grund ${JSON.stringify(failed[0])}`);
+    assert(typeof failed[1].error === 'string', `Fehlertext ${JSON.stringify(failed[1])}`);
+    const stored = database.prepare("SELECT COUNT(*) AS n FROM contacts WHERE name IN ('Import Eins', 'Import Zwei')").get().n;
+    assert(stored === 2, `gespeichert ${stored}`);
+  });
+
+  await asyncTest('POST /import ohne contacts oder mit mehr als 200 -> 400', async () => {
+    assert((await jsend(`${base}/import`, 'POST', {})).status === 400, 'ohne contacts');
+    const many = Array.from({ length: 201 }, (_, i) => ({ name: `Viele ${i}` }));
+    assert((await jsend(`${base}/import`, 'POST', { contacts: many })).status === 400, '201 Kontakte');
+  });
+
+  // ------------------------------------------------------------------
+  // #2128: Kontakt-Fotos.
+  // Vor diesem Fix: CONTACT_SELECT enthielt contacts.photo in jeder
+  // Listen-Antwort; POST/PUT ignorierten das Feld; GET /:id/photo
+  // existierte nicht; vCard-4-PHOTO wurde beim CardDAV-Sync fallen gelassen.
+  // ------------------------------------------------------------------
+  await asyncTest('GET / liefert has_photo, aber kein photo-Feld (#2128)', async () => {
+    const PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const created = await jsend(base, 'POST', { name: 'Foto-Kontakt', photo: PHOTO });
+    const id = created.body.data.id;
+    const list = (await jget(base)).body.data;
+    const item = list.find((/** @type {Record<string, any>} */ c) => c.id === id);
+    assert(item?.has_photo === 1, `Liste: has_photo sollte 1 sein, ist ${item?.has_photo}`);
+    assert(!('photo' in (item ?? {})), `Liste: photo darf nicht im Payload stehen`);
+    const detail = (await jget(`${base}/${id}`)).body.data;
+    // AUCH DAS DETAIL FUEHRT DIE BYTES NICHT MEHR (Review zu #2128). Vorher
+    // stand hier `detail.photo === PHOTO`: die Karte setzte den Spaltenwert
+    // direkt in ihr `src`, und bei einer vor #2128 synchronisierten Zeile sind
+    // das nackte Base64-Zeichen - kein Bild. Jede Antwort sagt nur, OB es ein
+    // Foto gibt; das Bild kommt ueber GET /:id/photo.
+    assert(detail.has_photo === 1, `Detail: has_photo sollte 1 sein, ist ${detail.has_photo}`);
+    assert(!('photo' in detail), 'Detail: photo darf nicht im Payload stehen');
+  });
+
+  await asyncTest('ein vor #2128 synchronisiertes Foto (nackte Base64) wird ueberall gelesen', async () => {
+    // DER FALL, DER JEDE BESTANDSINSTALLATION TRIFFT. Bis #2128 schrieb der
+    // CardDAV-Sync `vcard.photo = value`, also die nackten Base64-Zeichen ohne
+    // `data:`-Praefix, und `maybeUpdate()` schreibt eine belegte Spalte nie neu.
+    // Vor dem Fix beantwortete GET /:id/photo genau diese Zeilen mit 500 und die
+    // Karte setzte den Spaltenwert als `src` - also kein Bild.
+    const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const created = await jsend(base, 'POST', { name: 'Altbestand-Foto' });
+    const id = created.body.data.id;
+    // Am Router vorbei in die Spalte, so wie der alte Sync es hinterliess.
+    db.get().prepare('UPDATE contacts SET photo = ? WHERE id = ?').run(PNG_B64, id);
+
+    const item = (await jget(base)).body.data.find((/** @type {Record<string, any>} */ c) => c.id === id);
+    assert(item?.has_photo === 1, `Liste: has_photo sollte 1 sein, ist ${item?.has_photo}`);
+    assert(!('photo' in (item ?? {})), 'Liste: photo darf nicht im Payload stehen');
+
+    const detail = (await jget(`${base}/${id}`)).body.data;
+    assert(detail.has_photo === 1, `Detail: has_photo sollte 1 sein, ist ${detail.has_photo}`);
+    assert(!('photo' in detail), 'Detail: photo darf nicht im Payload stehen');
+
+    const res = await fetch(`${base}/${id}/photo`);
+    assert(res.status === 200, `Status ${res.status} - eine Bestandszeile muss gelesen werden`);
+    // Der Typ wird an der Signatur ERKANNT: der alte Sync nahm pauschal jpeg an,
+    // die Bytes sind aber ein PNG.
+    assert(res.headers.get('content-type') === 'image/png',
+      `Content-Type: ${res.headers.get('content-type')} - der Typ kommt aus den Bytes, nicht aus einer Annahme`);
+    assert((await res.arrayBuffer()).byteLength > 0, 'Kein Inhalt');
+  });
+
+  await asyncTest('ein Spaltenwert, der kein Bild ist, ist 422 mit Grund - nicht 500', async () => {
+    const created = await jsend(base, 'POST', { name: 'Kaputtes Foto' });
+    const id = created.body.data.id;
+    db.get().prepare('UPDATE contacts SET photo = ? WHERE id = ?').run('nicht-einmal-base64!!!', id);
+    const res = await fetch(`${base}/${id}/photo`);
+    assert(res.status === 422, `Status ${res.status} - ein unlesbarer Spaltenwert ist kein Serverfehler`);
+    const body = await res.json();
+    assert(body.reason === 'contacts_photo_unreadable', `reason: ${body.reason}`);
+    // Und die Liste laeuft weiter, sie faellt nicht mit der einen Zeile.
+    const item = (await jget(base)).body.data.find((/** @type {Record<string, any>} */ c) => c.id === id);
+    assert(item?.has_photo === 1, 'die Liste nennt das Foto weiter - nur das Bild selbst fehlt');
+  });
+
+  await asyncTest('das Schema prueft photo: Typ, Gestalt und Laenge, mit dem Grund der Route (#2128)', async () => {
+    // Eingaben prueft das Schema, nicht der Handler: die Ablehnung nennt das Feld.
+    for (const [photo, reason] of /** @type {Array<[unknown, string]>} */ ([
+      ['kein-bild', 'contacts_photo_not_an_image'],
+      [42, 'contacts_photo_not_an_image'],
+      ['data:image/svg+xml;base64,PHN2Zz4=', 'contacts_photo_not_an_image'],
+    ])) {
+      const res = await jsend(base, 'POST', { name: 'Schema-Foto', photo });
+      assert(res.status === 400, `${JSON.stringify(photo)}: Status ${res.status}`);
+      assert(res.body.reason === reason, `${JSON.stringify(photo)}: reason ${res.body.reason}`);
+      assert(res.body.fields?.some((/** @type {any} */ f) => f.path === 'body/photo'), `${JSON.stringify(photo)}: das Feld ist nicht benannt`);
+    }
+    // null und "" heissen "kein Foto" und gehen durch.
+    for (const photo of [null, '']) {
+      const res = await jsend(base, 'POST', { name: 'Ohne Foto', photo });
+      assert(res.status === 201 || res.status === 200, `${JSON.stringify(photo)}: Status ${res.status}`);
+    }
+  });
+
+  await asyncTest('der Content-Type kommt nur aus der Allowlist, nie aus dem Spaltenwert (#2128)', async () => {
+    // Ein SVG aus derselben Origin waere ein Skript-Traeger; der Leser darf den
+    // deklarierten Typ einer data-URL nicht ungeprueft in den Kopf schreiben.
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>').toString('base64');
+    const created = await jsend(base, 'POST', { name: 'SVG-Foto' });
+    const id = created.body.data.id;
+    db.get().prepare('UPDATE contacts SET photo = ? WHERE id = ?').run(`data:image/svg+xml;base64,${svg}`, id);
+    const res = await fetch(`${base}/${id}/photo`);
+    assert(res.status === 422, `Status ${res.status}, Content-Type ${res.headers.get('content-type')} - SVG darf nie ausgeliefert werden`);
+
+    // Ein falsches Etikett (PNG-Bytes als jpeg, wie ein vCard ohne TYPE=) wird
+    // an der Signatur erkannt statt abgewiesen.
+    const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const mislabeled = (await jsend(base, 'POST', { name: 'Falsches Etikett' })).body.data.id;
+    db.get().prepare('UPDATE contacts SET photo = ? WHERE id = ?').run(`data:image/jpeg;base64,${PNG_B64}`, mislabeled);
+    const res2 = await fetch(`${base}/${mislabeled}/photo`);
+    assert(res2.status === 200 && res2.headers.get('content-type') === 'image/png',
+      `Status ${res2.status}, Content-Type ${res2.headers.get('content-type')} - der Typ kommt aus den Bytes`);
+  });
+
+  await asyncTest('der ETag ist ein Inhalts-Hash, nicht die Laenge (#2128)', async () => {
+    // Vorher war der ETag die Bytelaenge: zwei verschiedene Bilder gleicher
+    // Groesse galten als dasselbe, und `If-None-Match` beantwortete das eine
+    // mit dem anderen. Zwei 1x1-PNGs unterschiedlicher Farbe sind genau so ein Paar.
+    const A = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const B = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAcc5G2wAAAABJRU5ErkJggg==';
+    const a = (await jsend(base, 'POST', { name: 'ETag A', photo: A })).body.data.id;
+    const b = (await jsend(base, 'POST', { name: 'ETag B', photo: B })).body.data.id;
+
+    const resA = await fetch(`${base}/${a}/photo`);
+    const resB = await fetch(`${base}/${b}/photo`);
+    const etagA = resA.headers.get('etag');
+    const etagB = resB.headers.get('etag');
+    assert(etagA && etagB, 'beide Antworten brauchen einen ETag');
+    // Die Vorbedingung der Probe: gleich lang, verschiedener Inhalt.
+    assert(A.length === B.length, 'die Probe braucht zwei gleich lange Bilder');
+    assert(etagA !== etagB, `gleich lange, verschiedene Bilder brauchen verschiedene ETags (${etagA})`);
+
+    // Der bedingte GET trifft noch, und der Kopf sagt nachfragen statt ein Jahr behalten.
+    const again = await fetch(`${base}/${a}/photo`, { headers: { 'If-None-Match': etagA ?? '' } });
+    assert(again.status === 304, `derselbe Inhalt muss 304 sein, war ${again.status}`);
+    // Die 304 traegt den Validator und dieselbe Politik wie die 200 (RFC 9110
+    // 15.4.5): sonst setzt server/index.js `no-store` darauf, und der Browser
+    // verwirft das gerade bestaetigte Bild. Vorbild: /people/:id/avatar.
+    assert(again.headers.get('etag') === etagA, `die 304 muss den ETag tragen, war ${again.headers.get('etag')}`);
+    assert(again.headers.get('cache-control') === 'private, no-cache',
+      `die 304 muss private, no-cache tragen, war ${again.headers.get('cache-control')}`);
+    assert(/\bprivate\b/.test(resA.headers.get('cache-control') ?? ''), 'die 200 muss private sein');
+    const cc = resA.headers.get('cache-control') ?? '';
+    assert(/no-cache/.test(cc), `Cache-Control muss nachfragen lassen, ist: ${cc}`);
+    assert(!/immutable|max-age=31536000/.test(cc),
+      `eine Adresse, die sich nie aendert, darf nicht ein Jahr unveraenderlich sein: ${cc}`);
+  });
+
+  await asyncTest('GET /:id/photo liefert Bild-Bytes mit ETag (#2128)', async () => {
+    const PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const created = await jsend(base, 'POST', { name: 'Foto-Endpoint', photo: PHOTO });
+    const id = created.body.data.id;
+    const res = await fetch(`${base}/${id}/photo`);
+    assert(res.status === 200, `Status ${res.status}`);
+    assert(res.headers.get('content-type')?.startsWith('image/png'), `Content-Type: ${res.headers.get('content-type')}`);
+    assert(res.headers.get('etag'), `ETag fehlt`);
+    const buf = await res.arrayBuffer();
+    assert(buf.byteLength > 0, `Kein Inhalt`);
+  });
+
+  await asyncTest('PUT /:id kann photo setzen und entfernen (#2128)', async () => {
+    const PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const created = await jsend(base, 'POST', { name: 'Foto-PUT' });
+    const id = created.body.data.id;
+    // AUCH DIE PUT-ANTWORT FUEHRT DIE BYTES NICHT (#3329). Hier stand
+    // `withPhoto.body.data.photo === PHOTO`: PUT gab `CONTACT_SELECT` ungefiltert
+    // zurueck. Ob das Foto gesetzt ist, sagt `has_photo`; die Bytes liest das
+    // Detail ueber GET /:id/photo.
+    const withPhoto = await jsend(`${base}/${id}`, 'PUT', { photo: PHOTO });
+    assert(withPhoto.body.data.has_photo === 1, `nach PUT: has_photo sollte 1 sein, ist ${withPhoto.body.data.has_photo}`);
+    assert(!('photo' in withPhoto.body.data), 'nach PUT: photo darf nicht im Payload stehen');
+    assert((await fetch(`${base}/${id}/photo`)).status === 200, 'nach PUT: das Bild liegt unter /:id/photo');
+    const removed = await jsend(`${base}/${id}`, 'PUT', { photo: null });
+    assert(removed.body.data.has_photo === 0, `nach Entfernen: has_photo sollte 0 sein, ist ${removed.body.data.has_photo}`);
+    assert(!('photo' in removed.body.data), 'nach Entfernen: photo darf nicht im Payload stehen');
+  });
+
+  await asyncTest('POST / und POST /import antworten mit has_photo, ohne photo (#3329)', async () => {
+    // Vor dem Fix las `createdContact()` `SELECT * FROM contacts`: die Bytes
+    // standen in der Antwort, `has_photo` fehlte, und ein API-Client bekam
+    // eine andere Gestalt als von Liste und Detail.
+    const PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const created = (await jsend(base, 'POST', { name: 'Foto-POST', photo: PHOTO })).body.data;
+    assert(created.has_photo === 1, `POST: has_photo sollte 1 sein, ist ${created.has_photo}`);
+    assert(!('photo' in created), 'POST: photo darf nicht im Payload stehen');
+    // Dieselbe Gestalt wie das Detail: jedes Feld des Details steht auch in
+    // der Antwort des Anlegens (und umgekehrt).
+    const detail = (await jget(`${base}/${created.id}`)).body.data;
+    assert(JSON.stringify(Object.keys(created).sort()) === JSON.stringify(Object.keys(detail).sort()),
+      `POST und Detail tragen verschiedene Felder: ${Object.keys(created).sort()} / ${Object.keys(detail).sort()}`);
+    const plain = (await jsend(base, 'POST', { name: 'Ohne-Foto-POST' })).body.data;
+    assert(plain.has_photo === 0, `POST ohne Foto: has_photo sollte 0 sein, ist ${plain.has_photo}`);
+    assert(!('photo' in plain), 'POST ohne Foto: photo darf nicht im Payload stehen');
+    const imported = (await jsend(`${base}/import`, 'POST', { contacts: [{ name: 'Foto-Import', photo: PHOTO }] })).body.data.created[0];
+    assert(imported.has_photo === 1, `Import: has_photo sollte 1 sein, ist ${imported.has_photo}`);
+    assert(!('photo' in imported), 'Import: photo darf nicht im Payload stehen');
+  });
+
+  await asyncTest('POST / mit ungültigem Foto → 400 (#2128)', async () => {
+    const { status } = await jsend(base, 'POST', { name: 'Foto-Invalid', photo: 'not-a-data-url' });
+    assert(status === 400, `Status ${status}`);
   });
 } finally {
   server.close();

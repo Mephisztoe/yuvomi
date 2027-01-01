@@ -133,7 +133,10 @@ writeModule('i18n-mod', {
   'index.js': 'export async function render() {}\n',
   'locales/en.json': JSON.stringify({ menu: 'Menu EN' }),
   'locales/de.json': JSON.stringify({ menu: 'Menu DE' }),
+  'locales/pt-BR.json': JSON.stringify({ menu: 'Menu PT-BR' }),
+  'locales/zh-Hant.json': JSON.stringify({ menu: 'Menu ZH-HANT' }),
   'locales/xx.json': JSON.stringify({ menu: 'Invalid' }),
+  'locales/pt-br.json.bak': '{}',
 });
 
 const VALID_IDS = ['alpha-mod', 'beta-mod', 'omega-mod', 'cap-mod', 'i18n-mod'];
@@ -208,7 +211,7 @@ test.after(() => {
 
 // ── Service: Manifest-Normalisierung + Default-Ableitung ─────────────────────────
 test('listModules(admin): valide Manifeste werden vollständig normalisiert', async () => {
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   const byId = Object.fromEntries(mods.map((m) => [m.id, m]));
 
   const alpha = byId['alpha-mod'];
@@ -253,19 +256,19 @@ test('settings require explicit valid sections and preserve their asset URL', as
     { entry: 'x.css', sections: ['mine'] }, { entry: 'x.js', sections: ['mine'], labelKey: '../bad' }]) {
     assert.throws(() => norm(settings), /settings/);
   }
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   assert.equal(mods.find((mod) => mod.id === 'bad-settings-mod').status, 'error');
 });
 
 test('extension settings sheets follow enable state, role and module permissions', async () => {
-  const registry = await import('../public/settings/registry.js');
-  const permissions = await import('../public/permissions.js');
+  const registry = await import('../public/settings/registry.ts');
+  const permissions = await import('../public/permissions.ts');
   const admin = { role: 'admin' };
   const member = { role: 'member' };
   try {
-    registry.setExtensionSettingsModules(await svc.listModules());
+    registry.setExtensionSettingsModules(await svc.listModules(db));
     assert.ok(registry.findSettingsLeaf('/settings/modules/ext/alpha-mod', admin));
-    assert.equal(registry.findSettingsLeaf('/settings/modules/ext/alpha-mod', admin).icon, 'sparkles',
+    assert.equal(registry.findSettingsLeaf('/settings/modules/ext/alpha-mod', admin)?.icon, 'sparkles',
       'the sheet shows the same icon as the navigation (menu.icon before icon)');
     assert.equal(registry.findSettingsLeaf('/settings/modules/ext/alpha-mod', member), null);
     assert.equal(registry.settingsSheetsForDomain('modules', member)
@@ -282,21 +285,21 @@ test('extension settings sheets follow enable state, role and module permissions
     assert.equal(new Set(adminSections.map((section) => section.id)).size, 2);
     assert.ok(registry.settingsSheetsForDomain('modules', member)
       .some((sheet) => sheet.path === '/settings/modules/ext/cap-mod'));
-    permissions.setExtensionNavMap(await svc.listModules());
+    permissions.setExtensionNavMap(await svc.listModules(db));
     permissions.setPermissions({ modules: { 'ext:cap-mod': 'none' } });
     assert.equal(registry.findSettingsLeaf('/settings/modules/ext/cap-mod', member), null);
     assert.deepEqual(registry.searchSettings('Capabilities', { user: member, translate: (key) => key }),
       { leaves: [], sections: [], options: [] });
     permissions.clearPermissions();
-    await svc.setModuleEnabled('cap-mod', false);
-    registry.setExtensionSettingsModules(await svc.listModules());
+    await svc.setModuleEnabled(db, 'cap-mod', false);
+    registry.setExtensionSettingsModules(await svc.listModules(db));
     assert.equal(registry.findSettingsLeaf('/settings/modules/ext/cap-mod', admin), null);
     assert.equal(registry.extensionSettingsPaths().includes('/settings/modules/ext/cap-mod'), false);
   } finally {
     permissions.clearPermissions();
     permissions.setExtensionNavMap([]);
-    await svc.setModuleEnabled('cap-mod', true);
-    registry.setExtensionSettingsModules(await svc.listModules());
+    await svc.setModuleEnabled(db, 'cap-mod', true);
+    registry.setExtensionSettingsModules(await svc.listModules(db));
     db.prepare("DELETE FROM sync_config WHERE key = 'third_party_disabled_modules'").run();
   }
 });
@@ -384,7 +387,7 @@ test('jedes zugesagte capabilities-Feld kommt beim Modul auch an', async () => {
 
 // ── Service: error-Fallback bei ungültigem Manifest ──────────────────────────────
 test('listModules(admin): jedes kaputte Modul wird zum error-Eintrag (kein Wurf)', async () => {
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   const byId = Object.fromEntries(mods.map((m) => [m.id, m]));
   for (const id of ERROR_IDS) {
     const m = byId[id];
@@ -402,7 +405,7 @@ test('listModules(admin): jedes kaputte Modul wird zum error-Eintrag (kein Wurf)
 
 // ── Service: non-admin filtert + Sortierung ──────────────────────────────────────
 test('listModules(): non-admin zeigt nur enabled+ok, sortiert nach order dann name', async () => {
-  const mods = await svc.listModules({ admin: false });
+  const mods = await svc.listModules(db, { admin: false });
   assert.deepEqual(mods.map((m) => m.id), ['beta-mod', 'alpha-mod', 'cap-mod', 'i18n-mod', 'omega-mod'],
     'order 5 < 10 < 1000, dann name');
   assert.ok(mods.every((m) => m.status === 'enabled'), 'keine error-Module für Nutzer');
@@ -411,7 +414,7 @@ test('listModules(): non-admin zeigt nur enabled+ok, sortiert nach order dann na
 test('listModules(): korrupter disabled-Eintrag in sync_config → als leer behandelt', async () => {
   // parseDisabledModules fängt ungültiges JSON ab und liefert [] (kein Wurf).
   db.prepare("INSERT INTO sync_config (key, value) VALUES ('third_party_disabled_modules', '{kaputt')").run();
-  const mods = await svc.listModules({ admin: false });
+  const mods = await svc.listModules(db, { admin: false });
   assert.deepEqual(mods.map((m) => m.id), ['beta-mod', 'alpha-mod', 'cap-mod', 'i18n-mod', 'omega-mod'],
     'nichts gilt als deaktiviert, wenn der Eintrag unlesbar ist');
   // Wieder entfernen: die folgenden PATCH-Tests erwarten einen jungfräulichen Zustand.
@@ -473,14 +476,14 @@ test('GET /assets/:id/*: unbekanntes Modul → 404', async () => {
 
 // ── Service resolveAssetPath: Traversal-/Fehlerpfade (deterministisch) ───────────
 test('resolveAssetPath: gültiger Pfad zeigt in den Modul-Ordner', async () => {
-  const p = await svc.resolveAssetPath('alpha-mod', 'index.js');
+  const p = await svc.resolveAssetPath(db, 'alpha-mod', 'index.js');
   assert.equal(p, path.join(MODULES_DIR, 'alpha-mod', 'index.js'));
 });
 
 test('resolveAssetPath: Path-Traversal wird mit 400 abgewiesen', async () => {
   for (const rel of ['../evil.js', '../../etc/passwd', '/etc/passwd', 'a\\b.js', 'sub/../../x']) {
     await assert.rejects(
-      () => svc.resolveAssetPath('alpha-mod', rel),
+      () => svc.resolveAssetPath(db, 'alpha-mod', rel),
       (err) => err.status === 400,
       `unsafe path ${rel} muss 400 werfen`,
     );
@@ -488,24 +491,24 @@ test('resolveAssetPath: Path-Traversal wird mit 400 abgewiesen', async () => {
 });
 
 test('resolveAssetPath: unbekanntes Modul → 404', async () => {
-  await assert.rejects(() => svc.resolveAssetPath('ghost-mod', 'index.js'), (e) => e.status === 404);
+  await assert.rejects(() => svc.resolveAssetPath(db, 'ghost-mod', 'index.js'), (e) => e.status === 404);
 });
 
 test('resolveAssetPath: existierendes Modul, fehlende Datei → 404', async () => {
-  await assert.rejects(() => svc.resolveAssetPath('alpha-mod', 'nope.js'), (e) => e.status === 404);
+  await assert.rejects(() => svc.resolveAssetPath(db, 'alpha-mod', 'nope.js'), (e) => e.status === 404);
 });
 
 // ── Service setModuleEnabled: Gates ──────────────────────────────────────────────
 test('setModuleEnabled: ungültige id → 400', async () => {
-  await assert.rejects(() => svc.setModuleEnabled('Bad_ID!', false), (e) => e.status === 400);
+  await assert.rejects(() => svc.setModuleEnabled(db, 'Bad_ID!', false), (e) => e.status === 400);
 });
 
 test('setModuleEnabled: unbekanntes Modul → 404', async () => {
-  await assert.rejects(() => svc.setModuleEnabled('ghost-mod', false), (e) => e.status === 404);
+  await assert.rejects(() => svc.setModuleEnabled(db, 'ghost-mod', false), (e) => e.status === 404);
 });
 
 test('setModuleEnabled: error-Modul aktivieren → 400 (bleibt fehlerhaft)', async () => {
-  await assert.rejects(() => svc.setModuleEnabled('broken-json-mod', true), (e) => e.status === 400);
+  await assert.rejects(() => svc.setModuleEnabled(db, 'broken-json-mod', true), (e) => e.status === 400);
 });
 
 // ── Route PATCH /:id: Auth + Validierung ─────────────────────────────────────────
@@ -559,7 +562,7 @@ test('PATCH /:id: reaktivieren ist idempotent und stellt das Modul wieder her', 
 });
 
 test('listModules: capabilities werden normalisiert und exponiert', async () => {
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   const cap = mods.find((m) => m.id === 'cap-mod');
   assert.ok(cap, 'cap-mod vorhanden');
   assert.equal(cap.capabilities.permissionModuleKey, 'ext:cap-mod');
@@ -569,16 +572,16 @@ test('listModules: capabilities werden normalisiert und exponiert', async () => 
 });
 
 test('listModules: i18n metadata scans locales/ and filters unsupported codes', async () => {
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   const i18nMod = mods.find((m) => m.id === 'i18n-mod');
   assert.ok(i18nMod, 'i18n-mod vorhanden');
   assert.equal(i18nMod.i18n.defaultLocale, 'en');
-  assert.deepEqual(i18nMod.i18n.availableLocales, ['de', 'en']);
+  assert.deepEqual(i18nMod.i18n.availableLocales, ['de', 'en', 'pt-BR', 'zh-Hant']);
   assert.ok(Array.isArray(i18nMod.i18n.coreLocales) && i18nMod.i18n.coreLocales.includes('de'));
 });
 
 test('listModules: fehlende widget entry datei → error status', async () => {
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   const bad = mods.find((m) => m.id === 'bad-cap-mod');
   assert.equal(bad.status, 'error');
   assert.match(bad.error, /does not exist/i);
@@ -592,7 +595,7 @@ const installRecord = (overrides = {}) => JSON.stringify({
   source: 'zip', installedAt: '2026-10-06T10:00:00.000Z', installedBy: 1, approved: false, ...overrides,
 });
 const clearDisabledConfig = () => db.prepare("DELETE FROM sync_config WHERE key = 'third_party_disabled_modules'").run();
-const find = async (id) => (await svc.listModules({ admin: true })).find((m) => m.id === id);
+const find = async (id) => (await svc.listModules(db, { admin: true })).find((m) => m.id === id);
 
 test('Installationsdatei ohne Freigabe + leere Datenbank → aus; ohne Datei entscheidet die Sperrliste', async () => {
   writeModule('record-mod', { id: 'record-mod', entry: 'index.js' },
@@ -753,6 +756,50 @@ test('readInstallRecord/readInstallMeta/writeInstallApproval: Felder, Grenzen, A
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+// #2064: aus `commit` und `previousCommit` baut die Seite Links auf github.com.
+// Gelesen wird darum nur, was wie ein Commit aussieht (40 Hex-Zeichen, klein
+// geschrieben zurueck), nur fuer eine Installation von GitHub, und den alten
+// Commit nur neben einem neuen, der anders ist. Ein aelterer Datensatz ohne
+// Commit laedt wie bisher, mit `commit: null` und ohne `previousCommit`.
+test('#2064: readInstallRecord liest commit und previousCommit nur als Commit von GitHub', async () => {
+  const dir = path.join(MODULES_DIR, 'rec-sha-mod');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, '.yuvomi-install.json');
+  const sha = 'a'.repeat(40);
+  const old = 'b'.repeat(40);
+  const github = { source: 'github', url: 'https://github.com/o/r', ref: 'main' };
+  const read = async (/** @type {object} */ overrides) => {
+    fs.writeFileSync(file, installRecord(overrides));
+    return /** @type {any} */ (await svc.readInstallRecord(dir));
+  };
+  try {
+    const legacy = await read(github);
+    assert.equal(legacy.commit, null, 'ein Datensatz von vor dem Commit laedt, ohne Commit');
+    assert.equal('previousCommit' in legacy, false);
+    assert.equal(legacy.url, 'https://github.com/o/r');
+
+    assert.equal((await read({ ...github, commit: sha })).commit, sha);
+    assert.equal((await read({ ...github, commit: ` ${sha.toUpperCase()}\n` })).commit, sha, 'klein geschrieben und ohne Leerraum');
+    for (const bad of ['a'.repeat(39), 'a'.repeat(41), 'g'.repeat(40), `${'a'.repeat(39)}/`, '../../x', 'main', 42, null, ['x']]) {
+      const record = await read({ ...github, commit: bad, previousCommit: old });
+      assert.equal(record.commit, null, JSON.stringify(bad));
+      assert.equal('previousCommit' in record, false, `ohne neuen Commit kein alter: ${JSON.stringify(bad)}`);
+    }
+
+    const replaced = await read({ ...github, commit: sha, previousCommit: old });
+    assert.equal(replaced.previousCommit, old);
+    assert.equal((await svc.readInstallMeta(dir))?.previousCommit, old, 'auch in der Antwortform');
+    assert.equal('previousCommit' in await read({ ...github, commit: sha, previousCommit: sha }), false, 'derselbe Commit zweimal ist kein Vergleich');
+    assert.equal('previousCommit' in await read({ ...github, commit: sha, previousCommit: 'HEAD~1' }), false);
+
+    const zip = await read({ source: 'zip', commit: sha, previousCommit: old });
+    assert.equal(zip.commit, null, 'ein ZIP hat keinen Commit, auch wenn die Datei einen nennt');
+    assert.equal('previousCommit' in zip, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Runde 4 der Review (#1671): kann die Freigabe nicht geschrieben werden, weil
 // der Modulordner schreibgeschuetzt ist, antwortet die Route 503 not_writable -
 // nicht 500 mit der rohen Meldung, die den absoluten Serverpfad der Temp-Datei
@@ -775,7 +822,7 @@ test('Freigabe nicht schreibbar → 503 not_writable ohne Serverpfad; anderer Fe
       assert.ok(!r.body.error.includes(code), `${code}: der rohe Fehlercode steht in der Antwort`);
       assert.match(r.body.error, /modules\/ro-record-mod/, 'der relative Ordner darf genannt werden');
       // Direkt am Service: status und reason am Fehler.
-      await assert.rejects(svc.setModuleEnabled('ro-record-mod', true), (e) => e.status === 503 && e.reason === 'not_writable');
+      await assert.rejects(svc.setModuleEnabled(db, 'ro-record-mod', true), (e) => e.status === 503 && e.reason === 'not_writable');
     } finally {
       restore();
     }
@@ -803,7 +850,7 @@ test('Freigabe nicht schreibbar → 503 not_writable ohne Serverpfad; anderer Fe
 
 // Die Seitenerklaerung (`page.composition`, `page.width`) ist seit #929 Teil
 // des Manifests. Sie zaehlt nur, wenn der Router sie auch anwendet - der Guard
-// dafuer steht in test-frontend-audit.js (PAGE-012); hier wird die Normalisierung
+// dafuer steht in test-shell-motion.js (PAGE-012); hier wird die Normalisierung
 // festgehalten, auf die er sich verlaesst.
 test('page.composition wird normalisiert und page.width folgt dem Modus', () => {
   const norm = (page) => svc.normalizeManifest({ id: 'x-mod', entry: 'index.js', page }, 'x-mod').page;
@@ -872,7 +919,7 @@ test('isWidgetId nimmt Kern- und Namensraum-Ids an und weist kaputte ab (#1013)'
 });
 
 test('web-installed settings sheets stay hidden until approval and validate the settings entry', async () => {
-  const registry = await import('../public/settings/registry.js');
+  const registry = await import('../public/settings/registry.ts');
   const id = 'installed-settings';
   const folder = path.join(MODULES_DIR, id);
   const manifest = { id, name: 'Installed settings', entry: 'index.js',
@@ -880,15 +927,15 @@ test('web-installed settings sheets stay hidden until approval and validate the 
   writeModule(id, manifest, { 'index.js': '', 'settings.js': '', '.yuvomi-install.json': installRecord() });
   try {
     await svc.loadModuleDir(folder, id);
-    registry.setExtensionSettingsModules(await svc.listModules({ admin: true }));
+    registry.setExtensionSettingsModules(await svc.listModules(db, { admin: true }));
     assert.equal(registry.findSettingsLeaf(`/settings/modules/ext/${id}`, { role: 'admin' }), null);
     assert.equal(registry.extensionSettingsPaths().includes(`/settings/modules/ext/${id}`), false);
-    await svc.setModuleEnabled(id, true);
-    registry.setExtensionSettingsModules(await svc.listModules());
+    await svc.setModuleEnabled(db, id, true);
+    registry.setExtensionSettingsModules(await svc.listModules(db));
     assert.ok(registry.findSettingsLeaf(`/settings/modules/ext/${id}`, { role: 'member' }));
-    assert.equal(registry.settingsSheetsForDomain('modules', { role: 'admin' }).at(-1).placement, 'end');
-    await svc.setModuleEnabled(id, false);
-    registry.setExtensionSettingsModules(await svc.listModules({ admin: true }));
+    assert.equal(registry.settingsSheetsForDomain('modules', { role: 'admin' }).at(-1)?.placement, 'end');
+    await svc.setModuleEnabled(db, id, false);
+    registry.setExtensionSettingsModules(await svc.listModules(db, { admin: true }));
     assert.equal(registry.findSettingsLeaf(`/settings/modules/ext/${id}`, { role: 'admin' }), null);
     fs.rmSync(path.join(folder, 'settings.js'));
     await assert.rejects(svc.loadModuleDir(folder, id), /settings.entry file does not exist/);

@@ -1,12 +1,12 @@
-<!-- version: 2.95.0 -->
-Passwords are now stored with Argon2id instead of bcrypt. Existing passwords keep working: each account switches over on its next successful sign-in, and nobody has to reset anything. A password longer than 72 bytes now counts in full. Please note: once you are on this version, going back to an older one means every account that has signed in or changed its password since has to reset it, because older versions cannot read the new hashes.
+<!-- version: 2.104.0 -->
+This is a large update for the whole household. The calendar gains a column per person, blocks per weekday, comments on events and thin markers for longer periods. Tasks can be routines and templates, birthdays also holds anniversaries and memorial days, and a daily summary can reach you at a time you choose.
 
-A request with broken JSON no longer writes part of its body into the server log. Before, that could put part of a password into the log at sign-in.
+The kitchen modules work together more closely. Recipes can be imported from a web page and show what your pantry already covers, meals can have a time and a reminder, and shopping items can be planned for a shop. In the budget you can import bank files, split an expense while adding it and let subscriptions renew on their own.
 
-This update is otherwise mostly about the API. If you use it with your own scripts or integrations: the calendar, the tasks, the preferences and push, sign-in and your own account, account administration and the calendar feeds now check every request against the published API description, like the modules before them. Every list in a request has a maximum length, and calendar events with an unreadable attachment or an assignee without an account are refused with a 400 instead of an internal error. The app itself sends nothing that is refused. An undocumented "role": "admin" no longer creates an administrator; use "system_admin": true.
+If you use scripts or other tools with an administrator's API token, please check them. Creating administrators, changing their sign-in, restoring a backup, reading the database key and changing the mail server or backup target now need a sign-in in the browser.
 
-Editing a task moves its "last changed" time again; this had been frozen since a much older update. A member whose stored colour is in an old format can change their profile again.
+If school holidays are shown without a chosen region, they disappear until you choose one in the calendar settings. Shared albums from Immich in the photo screensaver need Immich 1.135 or newer.
 
-This update changes the database once on start to restore the task timestamp. No action is needed from you.
+The database is updated by itself at the first start. With many large documents this start can take a little longer. Please make a backup before you update, because going back to an older version with the updated database is not supported.
 
-Full release notes are available at https://github.com/ulsklyc/yuvomi/releases/tag/v2.95.0
+Full release notes are available at https://github.com/ulsklyc/yuvomi/releases/tag/v2.104.0

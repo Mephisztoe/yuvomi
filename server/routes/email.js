@@ -5,7 +5,7 @@
  */
 import express from 'express';
 import * as db from '../db.js';
-import { requireAdmin } from '../middleware/require-admin.js';
+import { mayAppoint, refuseAppoint, requireAdmin } from '../middleware/require-admin.js';
 import { validateRequest } from '../api/validate-request.ts';
 import { emailService as defaultEmailService } from '../services/email.js';
 
@@ -64,7 +64,7 @@ export function buildRouter({ database, emailService = defaultEmailService, reso
   // An unexpected error goes on to the central error handler: 500 with its
   // fixed sentence, logged with method and route (#2810).
   router.get('/config', requireAdmin, validateRequest(), (req, res) => {
-    res.json({ data: emailService.getPublicConfig() });
+    res.json({ data: emailService.getPublicConfig(getDb()) });
   });
 
   router.put('/config', requireAdmin, validateRequest(), (req, res) => {
@@ -76,6 +76,16 @@ export function buildRouter({ database, emailService = defaultEmailService, reso
     // gespeichert wäre er eine Zeitbombe: er würde in dem Moment aktiv, in dem
     // jemand die Umgebungsvariable entfernt.
     const locked = field => emailService.isEnvControlled?.(field) === true;
+    // Der Mailserver traegt die Ruecksetz-Links: ihn aendern geht nur mit
+    // Browser-Anmeldung (`appoint`). Verglichen wird mit dem, was GET /config
+    // zeigt - ein unveraendert zurueckgeschicktes Formular ist keine Aenderung.
+    // Ein mitgeschicktes Passwort ist immer eine: ein Vergleich verriete das alte.
+    /** @type {Record<string, unknown>} */
+    const shown = emailService.getPublicConfig(getDb());
+    const changes = Object.keys(FIELD_KEYS).some((field) => body[field] !== undefined && !locked(field)
+        && String(body[field] ?? '').trim() !== String(shown[field] ?? '').trim())
+      || (!locked('pass') && (!!body.pass || (body.clearPassword === true && shown.passwordSet)));
+    if (changes && !mayAppoint(req)) return refuseAppoint(req, res);
     for (const [field, key] of Object.entries(FIELD_KEYS)) {
       if (body[field] === undefined || locked(field)) continue;
       cfgSet(key, String(body[field] ?? '').trim());
@@ -88,7 +98,7 @@ export function buildRouter({ database, emailService = defaultEmailService, reso
     } else if (body.clearPassword === true) {
       cfgSet('email_smtp_pass', '');
     }
-    res.json({ data: emailService.getPublicConfig() });
+    res.json({ data: emailService.getPublicConfig(getDb()) });
   });
 
   router.post('/test', requireAdmin, validateRequest(), async (req, res) => {
@@ -101,7 +111,7 @@ export function buildRouter({ database, emailService = defaultEmailService, reso
       // Grund laesst die Seite genau dorthin verweisen.
       return res.status(400).json({ error: 'No recipient email available for this account.', code: 400, reason: 'email_no_recipient' });
     }
-    const result = await emailService.sendTest(to);
+    const result = await emailService.sendTest(getDb(), to);
     res.json({ data: result });
   });
 

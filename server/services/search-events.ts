@@ -129,7 +129,7 @@ export function upcomingEventsFirst<T extends { start_datetime?: unknown; id?: u
  * DER GEBURTSTAGSTERMIN TRAEGT SEINEN NAMEN (R24, Critique G0 P1-1). Der Termin
  * steht mit dem sprachneutralen Titel "Birthday: <Name>" in calendar_events
  * (#524); Kalender und Uebersicht uebersetzen ihn ueber `birthday_name`
- * (public/utils/birthday-event.js). Die globale Suche lieferte das Feld nicht,
+ * (public/utils/birthday-event.ts). Die globale Suche lieferte das Feld nicht,
  * und Palette wie mobile Suche zeigten "Birthday: Emma" auf Deutsch. Dieselben
  * Felder wie `serializeEvent()` (routes/calendar/helpers.js), mit derselben
  * Regel fuer das unbekannte Geburtsjahr. Eine Abfrage fuer die (hoechstens
@@ -142,7 +142,7 @@ export function birthdayFieldsByEvent(database: Database, events: readonly Event
   const ids = events.map((event) => Number(event.id));
   const idList = sqlInList(ids);
   const rows = database.prepare(`
-    SELECT calendar_event_id, name_day_calendar_event_id, name,
+    SELECT calendar_event_id, name_day_calendar_event_id, name, kind,
            CASE WHEN year_unknown = 1 THEN NULL ELSE birth_date END AS birth_date
     FROM birthdays
     WHERE calendar_event_id IN (${idList.sql}) OR name_day_calendar_event_id IN (${idList.sql})
@@ -150,7 +150,7 @@ export function birthdayFieldsByEvent(database: Database, events: readonly Event
   for (const row of rows) {
     if (row.calendar_event_id != null && ids.includes(Number(row.calendar_event_id))) {
       out.set(Number(row.calendar_event_id), {
-        birthday_name: row.name, birthday_date: row.birth_date ?? null, birthday_event_kind: 'birthday',
+        birthday_name: row.name, birthday_date: row.birth_date ?? null, birthday_event_kind: row.kind ?? 'birthday',
       });
     }
     if (row.name_day_calendar_event_id != null && ids.includes(Number(row.name_day_calendar_event_id))) {

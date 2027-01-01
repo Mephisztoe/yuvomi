@@ -12,6 +12,8 @@
  *          Error of a service the route answered with a 500 sentence of its
  *          own is now the 500 of the central error handler (its sentence and
  *          log line). `before` is the answer at 7d9eddb01, `now` the one after.
+ *          Its eight rows answer 400/404 with their own reason since the
+ *          provider services classify their errors with HttpError (#2891).
  *
  *          CENTRAL holds the rows that reached the central error handler
  *          already at 7d9eddb01, with their log line. Its two rows ("o
@@ -197,7 +199,7 @@ export const EXPECTED = {
   "cd add no body": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body","rule":"required"}]}},
   "cd add mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
   "cd add mem bad": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
-  "cd accounts": {"status":200,"body":{"data":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","createdAt":"2026-11-18T12:00:00Z","lastSync":null,"eventCount":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","createdAt":"2026-11-18T12:00:00Z","lastSync":null,"eventCount":0}]}},
+  "cd accounts": {"status":200,"body":{"data":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","createdAt":"2026-11-18T12:00:00Z","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"eventCount":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","createdAt":"2026-11-18T12:00:00Z","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"eventCount":0}]}},
   "cd accounts mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
   "cd update name": {"status":200,"body":{"data":{"success":true}}},
   "cd update same password": {"status":200,"body":{"data":{"success":true}}},
@@ -205,8 +207,8 @@ export const EXPECTED = {
   "cd update new user no password": {"status":400,"body":{"error":"A new server or username needs the password again.","errorCode":"password_required","code":400}},
   "cd update password long": {"status":400,"body":{"error":"Password may be at most 4096 characters long.","code":400}},
   "cd update password spaces": {"status":200,"body":{"data":{"success":true}}},
-  "cd update password empty": {"status":502,"body":{"error":"The CalDAV server refused the request or could not be reached.","code":502,"reason":"remote_failed"}},
-  "cd update empty": {"status":502,"body":{"error":"The CalDAV server refused the request or could not be reached.","code":502,"reason":"remote_failed"}},
+  "cd update password empty": {"status":400,"body":{"error":"No fields to update.","code":400,"reason":"caldav_no_fields_to_update"}},
+  "cd update empty": {"status":400,"body":{"error":"No fields to update.","code":400,"reason":"caldav_no_fields_to_update"}},
   "cd update name number": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/name","rule":"type"}]}},
   "cd update no body": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body","rule":"required"}]}},
   "cd update refused": {"status":502,"body":{"error":"The CalDAV server refused the request or could not be reached.","code":502,"reason":"remote_auth_failed","detail":"HTTP 401"}},
@@ -243,6 +245,7 @@ export const EXPECTED = {
   "cd select delete text": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/deleteEvents","rule":"type"}]}},
   "cd select delete null": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/deleteEvents","rule":"type"}]}},
   "cd select url empty delete text": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/deleteEvents","rule":"type"}]}},
+  "cd select calendar unknown": {"status":404,"body":{"error":"Calendar not found for this account.","code":404,"reason":"caldav_calendar_not_found"}},
   "cd select unknown": {"status":404,"body":{"error":"CalDAV account not found.","code":404,"reason":"caldav_account_not_found"}},
   "cd select unknown url empty": {"status":400,"body":{"error":"Missing calendarUrl or enabled field.","code":400}},
   "cd select zero": {"status":404,"body":{"error":"CalDAV account not found.","code":404,"reason":"caldav_account_not_found"}},
@@ -250,12 +253,12 @@ export const EXPECTED = {
   "cd select letters": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"path/id","rule":"type"}]}},
   "cd select no body": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body","rule":"required"}]}},
   "cd select mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
-  "cd sync": {"status":200,"body":{"data":{"success":true,"syncedAccounts":0,"syncedEvents":0}}},
-  "cd sync body": {"status":200,"body":{"data":{"success":true,"syncedAccounts":0,"syncedEvents":0}}},
+  "cd sync": {"status":200,"body":{"data":{"success":true,"syncedAccounts":0,"syncedEvents":0,"failedAccounts":[]}}},
+  "cd sync body": {"status":200,"body":{"data":{"success":true,"syncedAccounts":0,"syncedEvents":0,"failedAccounts":[]}}},
   "cd sync mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
-  "cd status": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","lastSync":null,"enabledCalendars":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","lastSync":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
-  "cd status mem": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","lastSync":null,"enabledCalendars":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","lastSync":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
-  "cd status child": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","lastSync":null,"enabledCalendars":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","lastSync":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
+  "cd status": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledCalendars":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
+  "cd status mem": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledCalendars":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
+  "cd status child": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","caldavUrl":"http://127.0.0.1:<dav>/","username":"u","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledCalendars":0},{"id":2,"name":"Zweites","caldavUrl":"http://127.0.0.1:<dav>/","username":"v","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
   "cd status display": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","lastSync":null,"enabledCalendars":0},{"id":2,"name":"Zweites","lastSync":null,"enabledCalendars":0}],"totalAccounts":2,"totalEnabledCalendars":0}}},
   "cd calendars restore": {"status":503,"body":{"error":"A backup is being restored right now. This change was not saved - try again in a minute.","code":503,"reason":"restore_in_progress"}},
   "cd lists restore": {"status":503,"body":{"error":"A backup is being restored right now. This change was not saved - try again in a minute.","code":503,"reason":"restore_in_progress"}},
@@ -267,18 +270,18 @@ export const EXPECTED = {
   "cd lists letters": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"path/id","rule":"type"}]}},
   "cd lists mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
   "cd lists refresh refused": {"status":502,"body":{"error":"The CalDAV server refused the request or could not be reached.","code":502,"reason":"remote_http_status","detail":"HTTP 503","params":{"status":503}}},
-  "cd list on": {"status":200,"body":{"data":{"success":true}}},
-  "cd list target shopping": {"status":200,"body":{"data":{"success":true}}},
+  "cd list on": {"status":200,"body":{"data":{"success":true,"released":0}}},
+  "cd list target shopping": {"status":200,"body":{"data":{"success":true,"released":0}}},
   "cd list assignees on shopping": {"status":400,"body":{"error":"Default assignees can only be set for a list mapped to Tasks.","code":400,"reason":"reminder_list_assignee_not_tasks"}},
-  "cd list target tasks": {"status":200,"body":{"data":{"success":true}}},
-  "cd list assignees": {"status":200,"body":{"data":{"success":true}}},
-  "cd list assignee single": {"status":200,"body":{"data":{"success":true}}},
-  "cd list assignee null": {"status":200,"body":{"data":{"success":true}}},
+  "cd list target tasks": {"status":200,"body":{"data":{"success":true,"released":0}}},
+  "cd list assignees": {"status":200,"body":{"data":{"success":true,"released":0}}},
+  "cd list assignee single": {"status":200,"body":{"data":{"success":true,"released":0}}},
+  "cd list assignee null": {"status":200,"body":{"data":{"success":true,"released":0}}},
   "cd list assignees guest": {"status":400,"body":{"error":"Only household members can be chosen here - user 5 is not a household member.","code":400,"reason":"calendar_assignee_not_member"}},
   "cd list assignees unknown": {"status":400,"body":{"error":"Unknown user ID: 999.","code":400,"reason":"calendar_assignee_unknown"}},
   "cd list assignees zero": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/defaultAssigneeUserIds/0","rule":"minimum"}]}},
   "cd list assignees text": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/defaultAssigneeUserIds/0","rule":"type"}]}},
-  "cd list both forms": {"status":200,"body":{"data":{"success":true}}},
+  "cd list both forms": {"status":200,"body":{"data":{"success":true,"released":0}}},
   "cd list target bad": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/targetModule","rule":"enum"}]}},
   "cd list target number": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/targetModule","rule":"type"}]}},
   "cd list enabled number": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/enabled","rule":"type"}]}},
@@ -286,15 +289,16 @@ export const EXPECTED = {
   "cd list url empty": {"status":400,"body":{"error":"Missing listUrl or update fields.","code":400}},
   "cd list url number": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/listUrl","rule":"type"}]}},
   "cd list url missing": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/listUrl","rule":"required"}]}},
+  "cd list list unknown": {"status":404,"body":{"error":"Reminder list not found for this account.","code":404,"reason":"caldav_reminder_list_not_found"}},
   "cd list unknown": {"status":404,"body":{"error":"CalDAV account not found.","code":404,"reason":"caldav_account_not_found"}},
   "cd list unknown assignees guest": {"status":400,"body":{"error":"Only household members can be chosen here - user 5 is not a household member.","code":400,"reason":"calendar_assignee_not_member"}},
   "cd list zero": {"status":404,"body":{"error":"CalDAV account not found.","code":404,"reason":"caldav_account_not_found"}},
   "cd list no body": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body","rule":"required"}]}},
   "cd list mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
-  "cd reminders sync": {"status":200,"body":{"data":{"success":true,"syncedAccounts":1,"syncedItems":0,"pushedItems":0}}},
+  "cd reminders sync": {"status":200,"body":{"data":{"success":true,"syncedAccounts":1,"syncedItems":0,"pushedItems":0,"failedAccounts":[]}}},
   "cd reminders sync mem": {"status":403,"body":{"error":"Admin access required.","code":403,"reason":"admin_required"}},
-  "cd reminders status": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","lastSync":"2026-11-18T12:00:00.000Z","enabledLists":1},{"id":2,"name":"Zweites","lastSync":null,"enabledLists":0}],"totalAccounts":2,"totalEnabledLists":1}}},
-  "cd reminders status mem": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","lastSync":"2026-11-18T12:00:00.000Z","enabledLists":1},{"id":2,"name":"Zweites","lastSync":null,"enabledLists":0}],"totalAccounts":2,"totalEnabledLists":1}}},
+  "cd reminders status": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","lastSync":"2026-11-18T12:00:00.000Z","lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledLists":1},{"id":2,"name":"Zweites","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledLists":0}],"totalAccounts":2,"totalEnabledLists":1}}},
+  "cd reminders status mem": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","lastSync":"2026-11-18T12:00:00.000Z","lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledLists":1},{"id":2,"name":"Zweites","lastSync":null,"lastErrorReason":null,"lastErrorParams":null,"lastErrorAt":null,"enabledLists":0}],"totalAccounts":2,"totalEnabledLists":1}}},
   "cd reminders status display": {"status":200,"body":{"data":{"accounts":[{"id":1,"name":"Familie","lastSync":"2026-11-18T12:00:00.000Z","enabledLists":1},{"id":2,"name":"Zweites","lastSync":null,"enabledLists":0}],"totalAccounts":2,"totalEnabledLists":1}}},
   "cd delete unknown": {"status":404,"body":{"error":"CalDAV account not found.","code":404,"reason":"caldav_account_not_found"}},
   "cd delete zero": {"status":404,"body":{"error":"CalDAV account not found.","code":404,"reason":"caldav_account_not_found"}},
@@ -325,9 +329,13 @@ export const EXPECTED = {
   "o update auto sync off": {"status":200,"body":{"data":{"success":true}}},
   "o update auto sync empty": {"status":200,"body":{"data":{"success":true}}},
   "o update owner guest": {"status":400,"body":{"error":"Only household members can be chosen here - user 5 is not a household member.","code":400,"reason":"calendar_assignee_not_member"}},
+  "o update owner unknown": {"status":400,"body":{"error":"Unknown owner user id.","code":400,"reason":"calendar_assignee_unknown"}},
   "o update owner text": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/ownerUserId","rule":"type"}]}},
   "o update owner empty": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/ownerUserId","rule":"type"}]}},
   "o update name number": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/name","rule":"type"}]}},
+  "o update name empty": {"status":400,"body":{"error":"name is required.","code":400,"reason":"outlook_account_name_invalid"}},
+  "o update auto sync unknown": {"status":404,"body":{"error":"Calendar not found for this account.","code":404,"reason":"outlook_calendar_not_found"}},
+  "o update empty": {"status":400,"body":{"error":"No fields to update.","code":400,"reason":"outlook_no_fields_to_update"}},
   "o update no body": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body","rule":"required"}]}},
   "o update unknown": {"status":404,"body":{"error":"Outlook account not found.","code":404,"reason":"outlook_account_not_found"}},
   "o update zero": {"status":404,"body":{"error":"Outlook account not found.","code":404,"reason":"outlook_account_not_found"}},
@@ -352,11 +360,13 @@ export const EXPECTED = {
   "o select": {"status":200,"body":{"data":{"success":true}}},
   "o select off": {"status":200,"body":{"data":{"success":true}}},
   "o select id empty": {"status":400,"body":{"error":"calendarId is missing or invalid.","code":400}},
+  "o select id spaces": {"status":404,"body":{"error":"Calendar not found for this account.","code":404,"reason":"outlook_calendar_not_found"}},
   "o select id number": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/calendarId","rule":"type"}]}},
   "o select id missing": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/calendarId","rule":"required"}]}},
   "o select enabled text": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/enabled","rule":"type"}]}},
   "o select enabled missing": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/enabled","rule":"required"}]}},
   "o select id empty enabled text": {"status":400,"body":{"error":"The request does not match the documented schema.","code":400,"reason":"validation","fields":[{"path":"body/enabled","rule":"type"}]}},
+  "o select calendar unknown": {"status":404,"body":{"error":"Calendar not found for this account.","code":404,"reason":"outlook_calendar_not_found"}},
   "o select unknown": {"status":404,"body":{"error":"Outlook account not found.","code":404,"reason":"outlook_account_not_found"}},
   "o select unknown id empty": {"status":400,"body":{"error":"calendarId is missing or invalid.","code":400}},
   "o select zero": {"status":404,"body":{"error":"Outlook account not found.","code":404,"reason":"outlook_account_not_found"}},
@@ -385,56 +395,7 @@ export const EXPECTED = {
 };
 
 /** @type {Record<string, { before: unknown, now: unknown, log: string }>} */
-export const CHANGED = {
-  // updateCalendarSelection() throws a plain Error for a calendar the account does not have.
-  "cd select calendar unknown": {
-    before: {"status":500,"body":{"error":"Failed to update calendar selection.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PATCH /api/v1/calendar/caldav/accounts/:id/calendars -> 500',
-  },
-  // updateReminderSelection() throws a plain Error for a list the account does not have.
-  "cd list list unknown": {
-    before: {"status":500,"body":{"error":"Failed to update reminder selection.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PATCH /api/v1/calendar/caldav/accounts/:id/reminder-lists -> 500',
-  },
-  // updateAccount() throws a plain Error for an owner who is no user.
-  "o update owner unknown": {
-    before: {"status":500,"body":{"error":"Failed to update Outlook account.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PUT /api/v1/calendar/outlook/accounts/:id -> 500',
-  },
-  // updateAccount() throws a plain Error for an empty name.
-  "o update name empty": {
-    before: {"status":500,"body":{"error":"Failed to update Outlook account.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PUT /api/v1/calendar/outlook/accounts/:id -> 500',
-  },
-  // updateAccount() throws a plain Error for a calendar the account does not have.
-  "o update auto sync unknown": {
-    before: {"status":500,"body":{"error":"Failed to update Outlook account.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PUT /api/v1/calendar/outlook/accounts/:id -> 500',
-  },
-  // updateAccount() throws a plain Error when nothing is to change.
-  "o update empty": {
-    before: {"status":500,"body":{"error":"Failed to update Outlook account.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PUT /api/v1/calendar/outlook/accounts/:id -> 500',
-  },
-  // setCalendarEnabled() throws a plain Error for a calendar the account does not have.
-  "o select id spaces": {
-    before: {"status":500,"body":{"error":"Failed to update calendar selection.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PATCH /api/v1/calendar/outlook/accounts/:id/calendars -> 500',
-  },
-  // setCalendarEnabled() throws a plain Error for a calendar the account does not have.
-  "o select calendar unknown": {
-    before: {"status":500,"body":{"error":"Failed to update calendar selection.","code":500}},
-    now: {"status":500,"body":{"error":"Internal server error.","code":500}},
-    log: 'Unhandled error: PATCH /api/v1/calendar/outlook/accounts/:id/calendars -> 500',
-  },
-};
+export const CHANGED = {};
 
 /** @type {Record<string, string>} */
 export const CENTRAL = {};

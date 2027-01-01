@@ -313,7 +313,7 @@ test('to-shopping-list: listId a whole number, quantities texts or null, ingredi
   assertPassed(await call('POST', route, { json: { listId: LIST } }), 200);
 });
 
-test('ingredient-match: name text, pantryItemId a whole number or null and not required; 400 before 404', async () => {
+test('ingredient-match: name text, pantryProductId and pantryItemId each a whole number or null and not required; 400 before 404', async () => {
   const recipe = await newRecipe('Zuordnung');
   const item = await newPantryItem('Nudeln');
   const route = `/recipes/${recipe.id}/ingredient-match`;
@@ -324,6 +324,11 @@ test('ingredient-match: name text, pantryItemId a whole number or null and not r
     [{ name: 'Nudeln', pantryItemId: String(item.id) }, { path: 'body/pantryItemId', rule: 'type' }],
     [{ name: 'Nudeln', pantryItemId: '' }, { path: 'body/pantryItemId', rule: 'type' }],
     [{ name: 'Nudeln', pantryItemId: true }, { path: 'body/pantryItemId', rule: 'type' }],
+    // #1448 part 4: the product, by the same rule.
+    [{ name: 'Nudeln', pantryProductId: String(item.product_id) }, { path: 'body/pantryProductId', rule: 'type' }],
+    [{ name: 'Nudeln', pantryProductId: '' }, { path: 'body/pantryProductId', rule: 'type' }],
+    [{ name: 'Nudeln', pantryProductId: 1.5 }, { path: 'body/pantryProductId', rule: 'type' }],
+    [{ name: 'Nudeln', pantryProductId: [item.product_id] }, { path: 'body/pantryProductId', rule: 'type' }],
   ])) {
     assertRefused(await call('PUT', route, { json }), [field]);
   }
@@ -333,6 +338,16 @@ test('ingredient-match: name text, pantryItemId a whole number or null and not r
   assertPassed(cleared, 200);
   assert.equal(cleared.body.data.pantry_item_id, null, 'left out clears, as documented');
   assertPassed(await call('PUT', route, { json: { name: ' NUDELN ', pantryItemId: null } }), 200);
+
+  // The new shape passes and names the product; both numbers at once is the handler's English 400.
+  const byProduct = await call('PUT', route, { json: { name: 'Nudeln', pantryProductId: item.product_id } });
+  assertPassed(byProduct, 200);
+  assert.equal(byProduct.body.data.pantry_product_id, item.product_id);
+  assert.equal(byProduct.body.data.pantry_product_name, 'Nudeln');
+  assertPassed(await call('PUT', route, { json: { name: 'Nudeln', pantryProductId: null, pantryItemId: null } }), 200);
+  const both = await call('PUT', route, { json: { name: 'Nudeln', pantryProductId: item.product_id, pantryItemId: item.id } });
+  assert.deepEqual(both, { status: 400, body: { error: 'Send pantryProductId or pantryItemId, not both.', code: 400 } });
+  assertRefused(await call('PUT', '/recipes/999999/ingredient-match', { json: { name: 'Nudeln', pantryProductId: 'x' } }), [{ path: 'body/pantryProductId', rule: 'type' }]);
 });
 
 // ── RECIPE PROVIDERS ────────────────────────────────────────────────────────
@@ -498,8 +513,8 @@ test('storage locations: name required and text, order a non-empty list of ids; 
     ['POST', '/pantry/locations', { name: 5 }, { path: 'body/name', rule: 'type' }],
     ['POST', '/pantry/locations', { name: 'x'.repeat(101) }, { path: 'body/name', rule: 'maxLength' }],
     ['POST', '/pantry/locations', { name: 'Neu', icon: {} }, { path: 'body/icon', rule: 'type' }],
-    ['PUT', `/pantry/locations/${LOCATION}`, { icon: 'box' }, { path: 'body/name', rule: 'required' }],
-    ['PUT', '/pantry/locations/999999', {}, { path: 'body/name', rule: 'required' }],
+    ['PUT', `/pantry/locations/${LOCATION}`, { icon: 5 }, { path: 'body/icon', rule: 'type' }],
+    ['PUT', '/pantry/locations/999999', {}, { path: 'body', rule: 'minProperties' }],
     ['PATCH', '/pantry/locations/reorder', {}, { path: 'body/order', rule: 'required' }],
     ['PATCH', '/pantry/locations/reorder', { order: null }, { path: 'body/order', rule: 'type' }],
     ['PATCH', '/pantry/locations/reorder', { order: 'x' }, { path: 'body/order', rule: 'type' }],
@@ -538,6 +553,9 @@ test('import from the shopping list: list_id a whole number, items a list of row
     [{ list_id: LIST, items: [{ shopping_item_id: 1, quantity: 'x' }] }, { path: 'body/items/0/quantity', rule: 'type' }],
     [{ list_id: LIST, items: [{ shopping_item_id: 1, unit: 'bogus' }] }, { path: 'body/items/0/unit', rule: 'enum' }],
     [{ list_id: LIST, items: [{ shopping_item_id: 1, expires_on: 5 }] }, { path: 'body/items/0/expires_on', rule: 'type' }],
+    [{ list_id: LIST, items: [{ shopping_item_id: 1, target_item_id: '1' }] }, { path: 'body/items/0/target_item_id', rule: 'type' }],
+    [{ list_id: LIST, items: [{ shopping_item_id: 1, target_item_id: 0 }] }, { path: 'body/items/0/target_item_id', rule: 'minimum' }],
+    [{ list_id: LIST, items: [{ shopping_item_id: 1, create_new: 'yes' }] }, { path: 'body/items/0/create_new', rule: 'type' }],
   ])) {
     assertRefused(await call('POST', route, { json }), [field]);
   }
@@ -644,29 +662,33 @@ const FRONTEND_CALLS = [
   ['recipe-thumb.js provider image', 'GET', R, '/:id/provider-thumbnail', { params: { id: '7' }, query: { v: '2026-11-18T10:00:00Z' } }],
   ['kitchen-transfer.js to the list', 'POST', R, '/:id/to-shopping-list', { params: { id: '7' }, body: { listId: 3 } }],
   ['recipes.js scaled to the list', 'POST', R, '/:id/to-shopping-list', { params: { id: '7' }, body: { listId: 3, quantities: ['1 kg', null], ingredientIds: [11, 12] } }],
-  ['recipes.js confirm a match', 'PUT', R, '/:id/ingredient-match', { params: { id: '7' }, body: { name: 'Reis', pantryItemId: 4 } }],
-  ['recipes.js clear a match', 'PUT', R, '/:id/ingredient-match', { params: { id: '7' }, body: { name: 'Reis', pantryItemId: null } }],
-  ['modules-kitchen.js status', 'GET', RP, '/status', {}],
-  ['modules-kitchen.js delete', 'DELETE', RP, '/accounts/:id', { params: { id: '2' } }],
-  ['modules-kitchen.js sync', 'POST', RP, '/accounts/:id/sync', { params: { id: '2' }, body: {} }],
+  ['recipes.js confirm a match', 'PUT', R, '/:id/ingredient-match', { params: { id: '7' }, body: { name: 'Reis', pantryProductId: 4 } }],
+  ['recipes.js clear a match', 'PUT', R, '/:id/ingredient-match', { params: { id: '7' }, body: { name: 'Reis', pantryProductId: null } }],
+  ['an API client of before #1448 part 4 (deprecated batch)', 'PUT', R, '/:id/ingredient-match', { params: { id: '7' }, body: { name: 'Reis', pantryItemId: 4 } }],
+  ['modules-kitchen.ts status', 'GET', RP, '/status', {}],
+  ['modules-kitchen.ts delete', 'DELETE', RP, '/accounts/:id', { params: { id: '2' } }],
+  ['modules-kitchen.ts sync', 'POST', RP, '/accounts/:id/sync', { params: { id: '2' }, body: {} }],
   ['api.js test', 'POST', RP, '/accounts/:id/test', { params: { id: '2' }, body: {} }],
   ['api.js list', 'GET', RP, '/accounts', {}],
-  ['modules-kitchen.js toggle', 'PATCH', RP, '/accounts/:id', { params: { id: '2' }, body: { enabled: false } }],
-  ['modules-kitchen.js external url', 'PATCH', RP, '/accounts/:id', { params: { id: '2' }, body: { external_url: 'https://recipes.example' } }],
-  ['modules-kitchen.js clear external url', 'PATCH', RP, '/accounts/:id', { params: { id: '2' }, body: { external_url: '' } }],
-  ['modules-kitchen.js create', 'POST', RP, '/accounts', { body: { provider: 'tandoor', name: 'Tandoor', base_url: 'http://tandoor:8080', external_url: '', api_token: ' untrimmed ' } }],
+  ['modules-kitchen.ts toggle', 'PATCH', RP, '/accounts/:id', { params: { id: '2' }, body: { enabled: false } }],
+  ['modules-kitchen.ts external url', 'PATCH', RP, '/accounts/:id', { params: { id: '2' }, body: { external_url: 'https://recipes.example' } }],
+  ['modules-kitchen.ts clear external url', 'PATCH', RP, '/accounts/:id', { params: { id: '2' }, body: { external_url: '' } }],
+  ['modules-kitchen.ts create', 'POST', RP, '/accounts', { body: { provider: 'tandoor', name: 'Tandoor', base_url: 'http://tandoor:8080', external_url: '', api_token: ' untrimmed ' } }],
   ['pantry.js list', 'GET', P, '/', {}],
   ['pantry.js create', 'POST', P, '/', { body: PANTRY_FORM }],
   ['pantry.js create without place and day, minimum changed', 'POST', P, '/', { body: { ...PANTRY_FORM, location_id: null, expires_on: null, min_quantity: 2 } }],
   ['pantry.js edit, minimum cleared', 'PUT', P, '/:itemId', { params: { itemId: '9' }, body: { ...PANTRY_FORM, min_quantity: null } }],
   ['pantry.js stepper', 'PATCH', P, '/:itemId', { params: { itemId: '9' }, body: { quantity: 2.5 } }],
+  ['pantry.js take an amount', 'POST', P, '/:itemId/take', { params: { itemId: '9' }, body: { amount: 30 } }],
+  ['pantry.js take a decimal amount', 'POST', P, '/:itemId/take', { params: { itemId: '9' }, body: { amount: 0.25 } }],
+  ['pantry.js undo a take', 'POST', P, '/:itemId/take/undo', { params: { itemId: '9' }, body: { amount: 20 } }],
   ['pantry.js delete', 'DELETE', P, '/:itemId', { params: { itemId: '9' } }],
   ['pantry.js delete product', 'DELETE', P, '/products/:productId', { params: { productId: '9' } }],
-  ['category-manager.js locations', 'GET', P, '/locations', {}],
-  ['category-manager.js add location', 'POST', P, '/locations', { body: { name: 'Keller' } }],
-  ['category-manager.js rename location', 'PUT', P, '/locations/:locId', { params: { locId: '3' }, body: { name: 'Vorratsraum' } }],
-  ['category-manager.js reorder (numbers)', 'PATCH', P, '/locations/reorder', { body: { order: [5, 3, 1] } }],
-  ['category-manager.js delete location', 'DELETE', P, '/locations/:locId', { params: { locId: '3' } }],
+  ['category-manager.ts locations', 'GET', P, '/locations', {}],
+  ['category-manager.ts add location', 'POST', P, '/locations', { body: { name: 'Keller' } }],
+  ['category-manager.ts rename location', 'PUT', P, '/locations/:locId', { params: { locId: '3' }, body: { name: 'Vorratsraum' } }],
+  ['category-manager.ts reorder (numbers)', 'PATCH', P, '/locations/reorder', { body: { order: [5, 3, 1] } }],
+  ['category-manager.ts delete location', 'DELETE', P, '/locations/:locId', { params: { locId: '3' } }],
   ['shopping.js take over', 'POST', P, '/import-shopping', { body: { list_id: 3, items: [{ shopping_item_id: 8, quantity: 1, unit: 'pcs', location_id: 2 }, { shopping_item_id: 9, quantity: 2, unit: 'l', location_id: null }] } }],
   ['shopping.js undo', 'POST', P, '/import-shopping/undo', { body: { changes: [{ pantry_item_id: 4, kind: 'added' }, { pantry_item_id: 5, kind: 'merged', quantity_added: 1, expires_set: false }] } }],
   // Service workers of older app versions: digit text, a legacy form.
@@ -689,7 +711,7 @@ for (const [site, method, mount, pattern, request] of FRONTEND_CALLS) {
 // ── ONE SOURCE ──────────────────────────────────────────────────────────────
 
 const { buildOpenApiSpec } = await import('../server/openapi.js');
-const { PANTRY_UNITS } = await import('../public/utils/pantry-units.js');
+const { PANTRY_UNITS } = await import('../public/shared/pantry-units.ts');
 const { DATE_PATTERN } = await import('../server/utils/datetime-pattern.js');
 const SPEC = buildOpenApiSpec();
 
@@ -773,6 +795,20 @@ test('pantry: the kind enum of the undo is exactly the kinds a take-over answers
   const schema = bodySchema('/api/v1/pantry/import-shopping/undo', 'post').properties.changes.items;
   assert.deepEqual(asSet(schema.properties.kind.enum), asSet([...kinds]), 'added on the first take-over, merged on the second');
   assert.deepEqual(asSet(schema.required), ['kind', 'pantry_item_id']);
+});
+
+test('pantry: the amount of a take and its undo is at least 0.01 and at most MAX_PANTRY_QUANTITY (#1891)', async () => {
+  const { MAX_PANTRY_QUANTITY, normalizePantryQuantity } = await import('../public/shared/pantry-units.ts');
+  for (const path of ['/api/v1/pantry/{itemId}/take', '/api/v1/pantry/{itemId}/take/undo']) {
+    const schema = bodySchema(path, 'post');
+    assert.deepEqual(schema.required, ['amount'], path);
+    assert.equal(schema.properties.amount.type, 'number', path);
+    assert.equal(schema.properties.amount.maximum, MAX_PANTRY_QUANTITY, `${path}: the cap of every quantity`);
+    // The smallest amount is the smallest step a quantity keeps: below it,
+    // rounding to two decimals would take nothing.
+    assert.equal(normalizePantryQuantity(schema.properties.amount.minimum), schema.properties.amount.minimum, path);
+    assert.equal(normalizePantryQuantity(schema.properties.amount.minimum / 2.1), 0, path);
+  }
 });
 
 test('pantry: quantity and min_quantity are refused below 0 by the document', () => {

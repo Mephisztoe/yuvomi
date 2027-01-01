@@ -38,9 +38,12 @@
       ],
       "hidden_modules": [],
       "module_order": [],
+      "module_colors": {},
+      "large_text": false,
       "mobile_nav_order": [],
       "housekeeping_payment_tasks": false,
       "budget_mode": "shared",
+      "budget_month_start": 1,
       "calendar_default_duration": 60,
       "calendar_default_reminders": [],
       "calendar_default_assign_me": false,
@@ -51,6 +54,7 @@
       "health_prevention_notify_caregivers": false,
       "rewards_require_approval": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "tasks_default_points": 0,
       "countdown_grace_days": 7,
       "tasks_late_decay_enabled": false,
@@ -86,7 +90,9 @@
       "holiday_show_school": false,
       "holiday_public_color": "#FF3B30",
       "holiday_school_color": "#34C759",
+      "holiday_extra_regions": [],
       "holiday_last_sync": null,
+      "contact_name_order": "given_first",
       "screensaver_enabled": false
      }
     }
@@ -128,9 +134,12 @@
       ],
       "hidden_modules": [],
       "module_order": [],
+      "module_colors": {},
+      "large_text": false,
       "mobile_nav_order": [],
       "housekeeping_payment_tasks": false,
       "budget_mode": "shared",
+      "budget_month_start": 1,
       "calendar_default_duration": 60,
       "calendar_default_reminders": [],
       "calendar_default_assign_me": false,
@@ -141,6 +150,7 @@
       "health_prevention_notify_caregivers": false,
       "rewards_require_approval": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "tasks_default_points": 0,
       "countdown_grace_days": 7,
       "tasks_late_decay_enabled": false,
@@ -176,7 +186,9 @@
       "holiday_show_school": false,
       "holiday_public_color": "#FF3B30",
       "holiday_school_color": "#34C759",
+      "holiday_extra_regions": [],
       "holiday_last_sync": null,
+      "contact_name_order": "given_first",
       "screensaver_enabled": false
      }
     }
@@ -207,6 +219,7 @@
       "dashboard_widgets": [],
       "dashboard_today_glance": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "holiday_show_public": false,
       "holiday_show_school": false,
       "holiday_public_color": "#FF3B30",
@@ -310,6 +323,13 @@
        "tasks",
        "dashboard"
       ],
+      "module_colors": {
+       "tasks": {
+        "light": "#223344",
+        "dark": "#556677"
+       }
+      },
+      "large_text": true,
       "mobile_nav_order": [
        "tasks",
        "kitchen",
@@ -317,6 +337,7 @@
       ],
       "housekeeping_payment_tasks": true,
       "budget_mode": "personal",
+      "budget_month_start": 27,
       "calendar_default_duration": 45,
       "calendar_default_reminders": [
        15,
@@ -330,6 +351,7 @@
       "health_prevention_notify_caregivers": true,
       "rewards_require_approval": false,
       "tasks_subtasks_expanded": true,
+      "tasks_show_creator": true,
       "tasks_default_points": 15,
       "countdown_grace_days": 0,
       "tasks_late_decay_enabled": true,
@@ -368,7 +390,16 @@
       "holiday_show_school": true,
       "holiday_public_color": "#112233",
       "holiday_school_color": "#445566",
+      "holiday_extra_regions": [
+       {
+        "country": "DE",
+        "subdivision": "DE-NW",
+        "group": null,
+        "color": "#0066CC"
+       }
+      ],
       "holiday_last_sync": "2035-01-02T03:04:05Z",
+      "contact_name_order": "family_first",
       "screensaver_enabled": true
      }
     }
@@ -464,6 +495,13 @@
        "dashboard",
        "tasks"
       ],
+      "module_colors": {
+       "dashboard": {
+        "light": "#112233",
+        "dark": "#445566"
+       }
+      },
+      "large_text": true,
       "mobile_nav_order": [
        "tasks",
        "kitchen",
@@ -471,6 +509,7 @@
       ],
       "housekeeping_payment_tasks": true,
       "budget_mode": "personal",
+      "budget_month_start": 27,
       "calendar_default_duration": 45,
       "calendar_default_reminders": [
        15,
@@ -484,6 +523,7 @@
       "health_prevention_notify_caregivers": true,
       "rewards_require_approval": false,
       "tasks_subtasks_expanded": true,
+      "tasks_show_creator": true,
       "tasks_default_points": 15,
       "countdown_grace_days": 0,
       "tasks_late_decay_enabled": true,
@@ -522,7 +562,16 @@
       "holiday_show_school": true,
       "holiday_public_color": "#112233",
       "holiday_school_color": "#445566",
+      "holiday_extra_regions": [
+       {
+        "country": "DE",
+        "subdivision": "DE-NW",
+        "group": null,
+        "color": "#0066CC"
+       }
+      ],
       "holiday_last_sync": "2035-01-02T03:04:05Z",
+      "contact_name_order": "family_first",
       "screensaver_enabled": true
      }
     }
@@ -580,6 +629,7 @@
       ],
       "dashboard_today_glance": false,
       "tasks_subtasks_expanded": true,
+      "tasks_show_creator": true,
       "holiday_show_public": true,
       "holiday_show_school": true,
       "holiday_public_color": "#112233",
@@ -590,7 +640,8 @@
        "night_until": 7,
        "idle_seconds": 600,
        "show_clock": false,
-       "cover_photo": true
+       "cover_photo": true,
+       "night_only": false
       }
      }
     }
@@ -627,9 +678,17 @@
        "notes"
       ],
       "module_order": [],
+      "module_colors": {
+       "notes": {
+        "light": "#112233",
+        "dark": "#445566"
+       }
+      },
+      "large_text": false,
       "mobile_nav_order": [],
       "housekeeping_payment_tasks": false,
       "budget_mode": "shared",
+      "budget_month_start": 1,
       "calendar_default_duration": 60,
       "calendar_default_reminders": [
        60
@@ -642,6 +701,7 @@
       "health_prevention_notify_caregivers": false,
       "rewards_require_approval": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "tasks_default_points": 0,
       "countdown_grace_days": 90,
       "tasks_late_decay_enabled": false,
@@ -677,7 +737,9 @@
       "holiday_show_school": false,
       "holiday_public_color": "red",
       "holiday_school_color": "",
+      "holiday_extra_regions": [],
       "holiday_last_sync": "",
+      "contact_name_order": "given_first",
       "screensaver_enabled": false
      }
     }
@@ -712,9 +774,17 @@
        "notes"
       ],
       "module_order": [],
+      "module_colors": {
+       "notes": {
+        "light": "#112233",
+        "dark": "#445566"
+       }
+      },
+      "large_text": false,
       "mobile_nav_order": [],
       "housekeeping_payment_tasks": false,
       "budget_mode": "shared",
+      "budget_month_start": 1,
       "calendar_default_duration": 60,
       "calendar_default_reminders": [
        60
@@ -727,6 +797,7 @@
       "health_prevention_notify_caregivers": false,
       "rewards_require_approval": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "tasks_default_points": 0,
       "countdown_grace_days": 90,
       "tasks_late_decay_enabled": false,
@@ -762,7 +833,9 @@
       "holiday_show_school": false,
       "holiday_public_color": "red",
       "holiday_school_color": "",
+      "holiday_extra_regions": [],
       "holiday_last_sync": "",
+      "contact_name_order": "given_first",
       "screensaver_enabled": false
      }
     }
@@ -791,6 +864,7 @@
       "dashboard_widgets": [],
       "dashboard_today_glance": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "holiday_show_public": false,
       "holiday_show_school": false,
       "holiday_public_color": "red",
@@ -855,9 +929,12 @@
        "calendar",
        "tasks"
       ],
+      "module_colors": {},
+      "large_text": false,
       "mobile_nav_order": [],
       "housekeeping_payment_tasks": false,
       "budget_mode": "shared",
+      "budget_month_start": 1,
       "calendar_default_duration": 60,
       "calendar_default_reminders": [],
       "calendar_default_assign_me": false,
@@ -868,6 +945,7 @@
       "health_prevention_notify_caregivers": false,
       "rewards_require_approval": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "tasks_default_points": 10000,
       "countdown_grace_days": 3,
       "tasks_late_decay_enabled": false,
@@ -903,7 +981,9 @@
       "holiday_show_school": false,
       "holiday_public_color": "#FF3B30",
       "holiday_school_color": "#34C759",
+      "holiday_extra_regions": [],
       "holiday_last_sync": null,
+      "contact_name_order": "given_first",
       "screensaver_enabled": false
      }
     }
@@ -961,9 +1041,12 @@
        "calendar",
        "tasks"
       ],
+      "module_colors": {},
+      "large_text": false,
       "mobile_nav_order": [],
       "housekeeping_payment_tasks": false,
       "budget_mode": "shared",
+      "budget_month_start": 1,
       "calendar_default_duration": 60,
       "calendar_default_reminders": [],
       "calendar_default_assign_me": false,
@@ -974,6 +1057,7 @@
       "health_prevention_notify_caregivers": false,
       "rewards_require_approval": true,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "tasks_default_points": 10000,
       "countdown_grace_days": 3,
       "tasks_late_decay_enabled": false,
@@ -1009,7 +1093,9 @@
       "holiday_show_school": false,
       "holiday_public_color": "#FF3B30",
       "holiday_school_color": "#34C759",
+      "holiday_extra_regions": [],
       "holiday_last_sync": null,
+      "contact_name_order": "given_first",
       "screensaver_enabled": false
      }
     }
@@ -1056,6 +1142,7 @@
       ],
       "dashboard_today_glance": false,
       "tasks_subtasks_expanded": false,
+      "tasks_show_creator": false,
       "holiday_show_public": false,
       "holiday_show_school": false,
       "holiday_public_color": "#FF3B30",
@@ -1102,9 +1189,12 @@
    ],
    "hidden_modules": [],
    "module_order": [],
+   "module_colors": {},
+   "large_text": false,
    "mobile_nav_order": [],
    "housekeeping_payment_tasks": false,
    "budget_mode": "shared",
+   "budget_month_start": 1,
    "calendar_default_duration": 60,
    "calendar_default_reminders": [],
    "calendar_default_assign_me": false,
@@ -1115,6 +1205,7 @@
    "health_prevention_notify_caregivers": false,
    "rewards_require_approval": true,
    "tasks_subtasks_expanded": false,
+   "tasks_show_creator": false,
    "tasks_default_points": 0,
    "countdown_grace_days": 7,
    "tasks_late_decay_enabled": false,
@@ -1142,7 +1233,9 @@
    "holiday_show_school": false,
    "holiday_public_color": "#FF3B30",
    "holiday_school_color": "#34C759",
-   "holiday_last_sync": null
+   "holiday_extra_regions": [],
+   "holiday_last_sync": null,
+   "contact_name_order": "given_first"
   },
   "member": {
    "visible_meal_types": [
@@ -1178,9 +1271,12 @@
    ],
    "hidden_modules": [],
    "module_order": [],
+   "module_colors": {},
+   "large_text": false,
    "mobile_nav_order": [],
    "housekeeping_payment_tasks": false,
    "budget_mode": "shared",
+   "budget_month_start": 1,
    "calendar_default_duration": 60,
    "calendar_default_reminders": [],
    "calendar_default_assign_me": false,
@@ -1191,6 +1287,7 @@
    "health_prevention_notify_caregivers": false,
    "rewards_require_approval": true,
    "tasks_subtasks_expanded": false,
+   "tasks_show_creator": false,
    "tasks_default_points": 0,
    "countdown_grace_days": 7,
    "tasks_late_decay_enabled": false,
@@ -1218,7 +1315,9 @@
    "holiday_show_school": false,
    "holiday_public_color": "#FF3B30",
    "holiday_school_color": "#34C759",
-   "holiday_last_sync": null
+   "holiday_extra_regions": [],
+   "holiday_last_sync": null,
+   "contact_name_order": "given_first"
   }
  },
  "put": {
@@ -1635,7 +1734,7 @@
     "status": 400,
     "rows": {},
     "body": {
-     "error": "Invalid currency. Allowed: AED, ARS, AUD, BBD, BOB, BRL, BSD, BYN, BZD, CAD, CHF, CLP, CNY, COP, CRC, CUP, CZK, DKK, DOP, EUR, GBP, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IRR, JMD, JPY, KRW, KZT, MOP, MXN, MYR, NIO, NOK, NZD, PAB, PEN, PHP, PLN, PYG, RUB, SAR, SEK, SGD, SRD, TRY, TTD, TWD, UAH, USD, UYU, VES, VND, XCD, ZAR",
+     "error": "Invalid currency. Allowed: AED, ARS, AUD, BBD, BOB, BRL, BSD, BYN, BZD, CAD, CHF, CLP, CNY, COP, CRC, CUP, CZK, DKK, DOP, EUR, GBP, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IRR, JMD, JPY, KRW, KYD, KZT, MOP, MXN, MYR, NIO, NOK, NZD, PAB, PEN, PHP, PLN, PYG, RSD, RUB, SAR, SEK, SGD, SRD, TRY, TTD, TWD, UAH, USD, UYU, VES, VND, XCD, ZAR",
      "code": 400
     }
    },
@@ -1763,6 +1862,44 @@
     }
    }
   },
+  "contact_name_order valid": {
+   "admin": {
+    "status": 200,
+    "rows": {
+     "contact_name_order": "family_first"
+    },
+    "changed": {
+     "contact_name_order": "family_first"
+    }
+   },
+   "member": {
+    "status": 200,
+    "rows": {
+     "contact_name_order": "family_first"
+    },
+    "changed": {
+     "contact_name_order": "family_first"
+    }
+   }
+  },
+  "contact_name_order invalid": {
+   "admin": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "Invalid contact name order. Allowed: given_first, family_first",
+     "code": 400
+    }
+   },
+   "member": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "Invalid contact name order. Allowed: given_first, family_first",
+     "code": 400
+    }
+   }
+  },
   "budget_mode valid": {
    "admin": {
     "status": 200,
@@ -1789,6 +1926,45 @@
     "rows": {},
     "body": {
      "error": "Invalid budget mode. Allowed: shared, personal",
+     "code": 400
+    }
+   },
+   "member": {
+    "status": 403,
+    "rows": {},
+    "body": {
+     "error": "Admin access required.",
+     "code": 403,
+     "reason": "admin_required"
+    }
+   }
+  },
+  "budget_month_start valid": {
+   "admin": {
+    "status": 200,
+    "rows": {
+     "budget_month_start": "27"
+    },
+    "changed": {
+     "budget_month_start": 27
+    }
+   },
+   "member": {
+    "status": 403,
+    "rows": {},
+    "body": {
+     "error": "Admin access required.",
+     "code": 403,
+     "reason": "admin_required"
+    }
+   }
+  },
+  "budget_month_start too large": {
+   "admin": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "budget_month_start must be a whole number from 1 to 28.",
      "code": 400
     }
    },
@@ -2027,7 +2203,7 @@
     "status": 400,
     "rows": {},
     "body": {
-     "error": "Invalid language. Allowed: ar, cs, de, el, en, es, fa, fil, fr, hi, hu, id, it, ja, ko, nb, nl, pl, pt, pt-BR, ru, sv, tr, uk, vi, zh, zh-Hant",
+     "error": "Invalid language. Allowed: ar, ca, cs, de, el, en, es, fa, fil, fr, hi, hu, id, it, ja, ko, nb, nl, pl, pt, pt-BR, ru, sv, tr, uk, vi, zh, zh-Hant",
      "code": 400
     }
    },
@@ -2729,6 +2905,54 @@
     }
    }
   },
+  "module_colors valid": {
+   "admin": {
+    "status": 200,
+    "rows": {
+     "module_colors:user:admin": "{\"tasks\":{\"light\":\"#112233\",\"dark\":\"#445566\"}}"
+    },
+    "changed": {
+     "module_colors": {
+      "tasks": {
+       "light": "#112233",
+       "dark": "#445566"
+      }
+     }
+    }
+   },
+   "member": {
+    "status": 200,
+    "rows": {
+     "module_colors:user:member": "{\"tasks\":{\"light\":\"#112233\",\"dark\":\"#445566\"}}"
+    },
+    "changed": {
+     "module_colors": {
+      "tasks": {
+       "light": "#112233",
+       "dark": "#445566"
+      }
+     }
+    }
+   }
+  },
+  "module_colors not an object": {
+   "admin": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "module_colors must be an object.",
+     "code": 400
+    }
+   },
+   "member": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "module_colors must be an object.",
+     "code": 400
+    }
+   }
+  },
   "mobile_nav_order valid": {
    "admin": {
     "status": 200,
@@ -2998,6 +3222,45 @@
     },
     "changed": {
      "tasks_subtasks_expanded": true
+    }
+   },
+   "member": {
+    "status": 403,
+    "rows": {},
+    "body": {
+     "error": "Admin access required.",
+     "code": 403,
+     "reason": "admin_required"
+    }
+   }
+  },
+  "tasks_show_creator true": {
+   "admin": {
+    "status": 200,
+    "rows": {
+     "tasks_show_creator": "1"
+    },
+    "changed": {
+     "tasks_show_creator": true
+    }
+   },
+   "member": {
+    "status": 403,
+    "rows": {},
+    "body": {
+     "error": "Admin access required.",
+     "code": 403,
+     "reason": "admin_required"
+    }
+   }
+  },
+  "tasks_show_creator not boolean": {
+   "admin": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "tasks_show_creator must be a boolean",
+     "code": 400
     }
    },
    "member": {
@@ -3706,6 +3969,44 @@
     "rows": {},
     "body": {
      "error": "health_prevention_notify_caregivers must be a boolean",
+     "code": 400
+    }
+   }
+  },
+  "large_text true": {
+   "admin": {
+    "status": 200,
+    "rows": {
+     "large_text:user:admin": "1"
+    },
+    "changed": {
+     "large_text": true
+    }
+   },
+   "member": {
+    "status": 200,
+    "rows": {
+     "large_text:user:member": "1"
+    },
+    "changed": {
+     "large_text": true
+    }
+   }
+  },
+  "large_text not boolean": {
+   "admin": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "large_text must be a boolean",
+     "code": 400
+    }
+   },
+   "member": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "large_text must be a boolean",
      "code": 400
     }
    }
@@ -4833,7 +5134,7 @@
     "status": 400,
     "rows": {},
     "body": {
-     "error": "Invalid currency. Allowed: AED, ARS, AUD, BBD, BOB, BRL, BSD, BYN, BZD, CAD, CHF, CLP, CNY, COP, CRC, CUP, CZK, DKK, DOP, EUR, GBP, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IRR, JMD, JPY, KRW, KZT, MOP, MXN, MYR, NIO, NOK, NZD, PAB, PEN, PHP, PLN, PYG, RUB, SAR, SEK, SGD, SRD, TRY, TTD, TWD, UAH, USD, UYU, VES, VND, XCD, ZAR",
+     "error": "Invalid currency. Allowed: AED, ARS, AUD, BBD, BOB, BRL, BSD, BYN, BZD, CAD, CHF, CLP, CNY, COP, CRC, CUP, CZK, DKK, DOP, EUR, GBP, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IRR, JMD, JPY, KRW, KYD, KZT, MOP, MXN, MYR, NIO, NOK, NZD, PAB, PEN, PHP, PLN, PYG, RSD, RUB, SAR, SEK, SGD, SRD, TRY, TTD, TWD, UAH, USD, UYU, VES, VND, XCD, ZAR",
      "code": 400
     }
    },
@@ -4871,7 +5172,7 @@
     "status": 400,
     "rows": {},
     "body": {
-     "error": "Invalid currency. Allowed: AED, ARS, AUD, BBD, BOB, BRL, BSD, BYN, BZD, CAD, CHF, CLP, CNY, COP, CRC, CUP, CZK, DKK, DOP, EUR, GBP, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IRR, JMD, JPY, KRW, KZT, MOP, MXN, MYR, NIO, NOK, NZD, PAB, PEN, PHP, PLN, PYG, RUB, SAR, SEK, SGD, SRD, TRY, TTD, TWD, UAH, USD, UYU, VES, VND, XCD, ZAR",
+     "error": "Invalid currency. Allowed: AED, ARS, AUD, BBD, BOB, BRL, BSD, BYN, BZD, CAD, CHF, CLP, CNY, COP, CRC, CUP, CZK, DKK, DOP, EUR, GBP, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IRR, JMD, JPY, KRW, KYD, KZT, MOP, MXN, MYR, NIO, NOK, NZD, PAB, PEN, PHP, PLN, PYG, RSD, RUB, SAR, SEK, SGD, SRD, TRY, TTD, TWD, UAH, USD, UYU, VES, VND, XCD, ZAR",
      "code": 400
     }
    },
@@ -5096,6 +5397,7 @@
      "visible_meal_types": [
       "lunch"
      ],
+     "module_colors": {},
      "meal_type_names": {
       "lunch": "Z"
      },
@@ -5106,6 +5408,52 @@
      "app_name": "X",
      "housekeeping_payment_tasks": true,
      "calendar_default_duration": 30
+    }
+   },
+   "member": {
+    "status": 403,
+    "rows": {},
+    "body": {
+     "error": "Admin access required.",
+     "code": 403,
+     "reason": "admin_required"
+    }
+   }
+  },
+  "holiday_extra_regions valid": {
+   "admin": {
+    "status": 200,
+    "rows": {
+     "holiday_extra_regions": "[{\"country\":\"DE\",\"subdivision\":\"DE-NW\",\"group\":null,\"color\":\"#0066CC\"}]"
+    },
+    "changed": {
+     "holiday_extra_regions": [
+      {
+       "country": "DE",
+       "subdivision": "DE-NW",
+       "group": null,
+       "color": "#0066CC"
+      }
+     ]
+    }
+   },
+   "member": {
+    "status": 403,
+    "rows": {},
+    "body": {
+     "error": "Admin access required.",
+     "code": 403,
+     "reason": "admin_required"
+    }
+   }
+  },
+  "holiday_extra_regions invalid": {
+   "admin": {
+    "status": 400,
+    "rows": {},
+    "body": {
+     "error": "holiday_extra_regions must be an array.",
+     "code": 400
     }
    },
    "member": {

@@ -23,6 +23,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { litDocument, markupOf, nodesMarkup } from './lit-markup.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
@@ -44,7 +45,7 @@ function makeMemoryStorage() {
 }
 globalThis.localStorage = makeMemoryStorage();
 
-const { __test: shopping } = await import('../public/pages/shopping.js');
+const { __test: shopping } = await import('../public/pages/shopping/index.ts');
 
 const CATEGORIES = [
   { id: 1, name: 'Obst', icon: 'apple', sort_order: 0 },
@@ -71,6 +72,7 @@ function zustand(items, patch = {}) {
     lists: [{ ...LISTE }], activeList: LISTE, activeListId: LISTE.id, items,
     categories: CATEGORIES, stores: [], currency: 'EUR', currentUserId: 7,
     listsError: null, itemsError: null, collapsedCategories: new Set(), tickedOpen: false,
+    collapsedShops: new Set(), shopFilter: 'all', groupMode: 'aisle',
   }, patch);
   // Der Bestand gehoert der offenen Liste - das verlangt das Zurueckholen.
   shopping.setItemsListForTest(shopping.state.activeListId);
@@ -106,8 +108,13 @@ async function aufrufe(fn, antworten = {}) {
 /** Die Ids der Zeilen eines Markup-Stuecks, in ihrer Reihenfolge. */
 const zeilenIds = (html) => [...html.matchAll(/data-swipe-id="(\d+)"/g)].map((m) => Number(m[1]));
 
-/** Zerlegt renderItems() in seine Gruppen: [{ html, kategorie|null }]. */
-function gruppen(html) {
+/**
+ * Zerlegt renderItems() in seine Gruppen: [{ html, kategorie|null }].
+ * @param {unknown} value
+ * @returns {any[]}
+ */
+function gruppen(value) {
+  const html = markupOf(value);
   return html.split('<div class="list-group ').slice(1).map((teil) => ({
     html: teil,
     abgehakt: teil.startsWith('item-ticked'),
@@ -173,7 +180,7 @@ test('renderItems: "Abgehakt" ist die letzte Gruppe, zugeklappt, mit Zaehler im 
   assert.equal(abgehakt.zaehler, 2);
   assert.equal(abgehakt.versteckt, false);
   assert.equal(abgehakt.traegerVersteckt, true, 'der Abschnitt startet zugeklappt');
-  assert.match(abgehakt.html, /data-ticked-toggle\s+aria-expanded="false" aria-controls="shopping-ticked-rows"/);
+  assert.match(abgehakt.html, /<button(?=[^>]*\sdata-ticked-toggle[\s>])(?=[^>]*\saria-expanded="false")(?=[^>]*\saria-controls="shopping-ticked-rows")[^>]*>/);
   assert.match(abgehakt.html, /aria-labelledby="shopping-ticked-label shopping-ticked-count"/,
     'Wort UND Zahl benennen den Knopf - zugeklappt ist die Zahl alles, was er ueber den Inhalt sagt');
   assert.match(abgehakt.html, /id="shopping-ticked-label">shopping\.tickedSection</);
@@ -450,7 +457,7 @@ test('Die Rueckmeldung nennt den Artikel, mit seinem Namen von der Zeile und gen
   f.name.value = 'tee <grün> & co';
   await aufrufe(() => f.absenden(), { 'PATCH /shopping/items/2': { data: null } });
   // Der Loader-Stub von t() haengt die Parameter an den Schluessel. Der Toast
-  // setzt seinen Text ueber textContent (utils/toast-show.js): ein esc() hier
+  // setzt seinen Text ueber textContent (utils/toast-show.ts): ein esc() hier
   // stuende als "&lt;gruen&gt;" auf dem Schirm.
   assert.deepEqual(toasts, [['shopping.itemBackToast{"name":"Tee <grün> & Co"}', 'info']]);
 });
@@ -495,7 +502,7 @@ test('Eine von Hand GEWAEHLTE Kategorie wird geschrieben, und die Liste baut neu
   // einzelnen Zeile fragt ihn nur ab.
   let neubau = 0;
   const liste5 = {
-    dataset: {}, replaceChildren() { neubau += 1; }, insertAdjacentHTML() {},
+    dataset: {}, ownerDocument: litDocument, replaceChildren() { neubau += 1; }, insertAdjacentHTML() {},
     querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
   };
   const base = f.container.querySelector;
@@ -638,8 +645,9 @@ test('Das Dropdown markiert Namen, die abgehakt auf der offenen Liste stehen - u
   const input = { value: 'kar', addEventListener(type, fn) { listeners[type] = fn; } };
   const dropdown = {
     hidden: true,
-    replaceChildren() { html = ''; },
-    insertAdjacentHTML(_pos, markup) { html += markup; },
+    ownerDocument: litDocument,
+    /** @param {...Node} nodes */
+    replaceChildren(...nodes) { html = nodesMarkup(nodes); },
     querySelectorAll: () => [],
   };
   const els = { '#item-name-input': input, '#autocomplete-dropdown': dropdown };
@@ -657,4 +665,135 @@ test('Das Dropdown markiert Namen, die abgehakt auf der offenen Liste stehen - u
   assert.equal(zeilen.length, 2);
   assert.match(zeilen[0], /data-name="Karotten"[\s\S]*autocomplete-item__state">shopping\.itemStateChecked</);
   assert.doesNotMatch(zeilen[1], /autocomplete-item__state/, 'Kartoffeln stehen offen auf der Liste');
+});
+
+// -------------------------------------------------------------------------
+// Geplanter Laden, Filter & Gruppierung (#2825)
+// -------------------------------------------------------------------------
+
+const STORES = [
+  { id: 10, name: 'Bäcker' },
+  { id: 20, name: 'Supermarkt' },
+];
+
+test('planned_store_id (#2825): Filter nach Laden, "Ohne Laden" und Sanitize nach Loeschung', () => {
+  const items = [
+    item(1, 'Brötchen', 'Obst', { planned_store_id: 10 }),
+    item(2, 'Milch', 'Milch', { planned_store_id: 20 }),
+    item(3, 'Zwiebeln', 'Obst', { planned_store_id: null }),
+    item(4, 'Alte Zuordnung', 'Obst', { planned_store_id: 999 }),
+  ];
+  zustand(items, { stores: STORES, shopFilter: 'all', groupMode: 'aisle' });
+
+  assert.deepEqual(shopping.filterItemsByShop(items, 'all').map((i) => i.id), [1, 2, 3, 4]);
+  assert.deepEqual(shopping.filterItemsByShop(items, 10).map((i) => i.id), [1]);
+  assert.deepEqual(shopping.filterItemsByShop(items, 20).map((i) => i.id), [2]);
+  assert.deepEqual(shopping.filterItemsByShop(items, 'none').map((i) => i.id), [3, 4], 'geloeschter Laden zaehlt als ohne Laden');
+  assert.equal(shopping.sanitizeShopFilter(999, STORES), 'all', 'geloeschter gespeicherter Filter faellt auf all zurueck');
+  assert.equal(shopping.sanitizeShopFilter(10, STORES), 10);
+  assert.equal(shopping.sanitizeShopFilter('none', STORES), 'none');
+});
+
+test('planned_store_id (#2825): Gruppierung "Nach Laden" haelt Gang-Reihenfolge und Abgehakt am Ende', () => {
+  const items = [
+    item(1, 'Käse', 'Milch', { planned_store_id: 20, sort_order: 1 }),
+    item(2, 'Äpfel', 'Obst', { planned_store_id: 20, sort_order: 2 }),
+    item(3, 'Brötchen', 'Obst', { planned_store_id: 10, sort_order: 1 }),
+    item(4, 'Kaffee', 'Milch', { planned_store_id: null, sort_order: 1 }),
+    item(5, 'Butter', 'Milch', { planned_store_id: 20, is_checked: 1, sort_order: 1 }),
+  ];
+  zustand(items, { stores: STORES, shopFilter: 'all', groupMode: 'shop' });
+
+  const { groups, ticked } = shopping.listShopSections(items);
+  assert.deepEqual(groups.map(([key]) => key), ['store:10', 'store:20', 'none']);
+  assert.deepEqual(groups[0][2].map((i) => i.id), [3]);
+  // Innerhalb Supermarkt: Obst (sort_order 0) vor Milch (sort_order 1)
+  assert.deepEqual(groups[1][2].map((i) => i.id), [2, 1]);
+  assert.deepEqual(groups[2][2].map((i) => i.id), [4]);
+  assert.deepEqual(ticked.map((i) => i.id), [5]);
+
+  const html = markupOf(shopping.renderItems());
+  assert.match(html, /data-shop-group="store:10"/);
+  assert.match(html, /data-shop-group="store:20"/);
+  assert.match(html, /data-shop-group="none"/);
+  assert.match(html, /item-ticked/);
+  assert.doesNotMatch(html, /data-category=/, 'keine Gang-Sortiergruppen in der Laden-Ansicht');
+});
+
+test('planned_store_id (#2825): kleines Label auf der Zeile und Speicher je Nutzer/Liste', () => {
+  const withPlanned = item(1, 'Brötchen', 'Obst', { planned_store_id: 10 });
+  const withoutPlanned = item(2, 'Äpfel', 'Obst', { planned_store_id: null });
+  zustand([withPlanned, withoutPlanned], { stores: STORES, shopFilter: 'all', groupMode: 'aisle' });
+
+  const htmlWith = markupOf(shopping.renderItem(withPlanned));
+  const htmlWithout = markupOf(shopping.renderItem(withoutPlanned));
+  assert.match(htmlWith, /shopping-item__planned-store[\s\S]*Bäcker/);
+  assert.doesNotMatch(htmlWithout, /shopping-item__planned-store/);
+
+  shopping.saveShopFilter(7, 5, 10);
+  shopping.saveGroupMode(7, 5, 'shop');
+  assert.equal(shopping.loadShopFilter(7, 5), 10);
+  assert.equal(shopping.loadGroupMode(7, 5), 'shop');
+  assert.equal(shopping.loadShopFilter(8, 5), 'all', 'getrennt je Nutzer');
+  assert.equal(shopping.loadGroupMode(7, 6), 'aisle', 'getrennt je Liste');
+});
+
+test('planned_store_id (#2825): Umsortieren unter Filter laesst die ausgeblendeten Zeilen an ihrem Platz', async () => {
+  zustand([
+    item(1, 'Apfel', 'Obst', { planned_store_id: 10 }),
+    item(2, 'Birne', 'Obst', { planned_store_id: 20 }),
+    item(3, 'Mango', 'Obst', { planned_store_id: 10 }),
+    item(4, 'Kiwi', 'Obst', { planned_store_id: 20 }),
+    item(5, 'Feige', 'Obst', { planned_store_id: 10, is_checked: 1 }),
+  ], { stores: STORES, shopFilter: 10 });
+  const zeile = (/** @type {number} */ id) => ({ dataset: { swipeId: String(id) }, querySelector: () => null });
+  const rowsEl = { querySelectorAll: (/** @type {string} */ sel) => (sel === ':scope > .swipe-row' ? [zeile(3), zeile(1)] : []) };
+  const groupEl = { dataset: { category: 'Obst' }, querySelector: (/** @type {string} */ sel) => (sel === '.row-carrier' ? rowsEl : null) };
+
+  const liste = await aufrufe(async () => {
+    shopping.persistItemOrder(groupEl, nullContainer(), null);
+    await new Promise((r) => setTimeout(r, 0));
+  }, { 'PATCH /shopping/5/items/reorder': { data: shopping.state.items } });
+
+  assert.deepEqual(liste[0].body.order, [3, 2, 1, 4, 5]);
+});
+
+test('planned_store_id (#2825): die Leiste erscheint erst, wenn die Liste einen geplanten Laden nutzt, mit genau dessen Chips', () => {
+  zustand([item(1, 'Apfel', 'Obst', { store_id: 10 })], { stores: STORES });
+  assert.equal(markupOf(shopping.renderShopControls()).includes('shopping-controls'), false, 'nur gekauft-bei zaehlt nicht');
+
+  zustand([item(1, 'Apfel', 'Obst', { planned_store_id: 20 })], { stores: STORES });
+  const html = markupOf(shopping.renderShopControls());
+  assert.match(html, /data-shop-filter="20"/);
+  assert.doesNotMatch(html, /data-shop-filter="10"/, 'ein Laden ohne geplanten Artikel hat keinen Chip');
+  assert.match(html, /data-shop-filter="none"/);
+});
+
+test('planned_store_id (#2825): unter einem Laden-Filter traegt ein neuer Artikel diesen Laden', () => {
+  zustand([], { stores: STORES, shopFilter: 20 });
+  assert.deepEqual(shopping.plannedStoreForNewItem(), { planned_store_id: 20 });
+  zustand([], { stores: STORES, shopFilter: 'none' });
+  assert.deepEqual(shopping.plannedStoreForNewItem(), {});
+  zustand([], { stores: STORES });
+  assert.deepEqual(shopping.plannedStoreForNewItem(), {});
+});
+
+test('planned_store_id (#2825): ein Feed mit unbekanntem geplantem Laden holt die Laeden nach', async () => {
+  zustand([item(1, 'Apfel', 'Obst')], { stores: [STORES[0]] });
+  const fresh = [item(1, 'Apfel', 'Obst', { planned_store_id: 20 })];
+  const liste = await aufrufe(async () => {
+    await shopping.refreshFromFeed(nullContainer(), 5, new AbortController().signal);
+  }, {
+    'GET /shopping': { data: [LISTE] },
+    'GET /shopping/5/items': { data: fresh, categories: CATEGORIES },
+    'GET /shopping/stores': { data: STORES },
+  });
+  assert.ok(liste.some((a) => a.path === '/shopping/stores'));
+  assert.equal(shopping.plannedStoreName(shopping.state.items[0]), 'Supermarkt');
+});
+
+test('planned_store_id (#2825): ein fremder Planwechsel baut die Ansicht neu', () => {
+  const previous = [item(1, 'Apfel', 'Obst', { planned_store_id: 10 })];
+  const fresh = [item(1, 'Apfel', 'Obst', { planned_store_id: 20 })];
+  assert.equal(shopping.liveRefreshPlan(previous, fresh).rebuild, true);
 });

@@ -1,40 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getPermissions, setPermissions } from '../public/permissions.js';
+import { getPermissions, setPermissions } from '../public/permissions.ts';
+/** @typedef {import('../public/pages/calendar/state.ts').CalendarEvent} CalendarEvent */
+/** @typedef {import('../public/pages/calendar/state.ts').CalendarLocalCalendar} CalendarLocalCalendar */
+/** @typedef {import('../public/pages/calendar/event-form.ts').CalendarEventDetail} CalendarEventDetail */
+/** @typedef {import('../public/pages/calendar/series-scope.ts').ApiErrorLike} ApiErrorLike */
 
-const { __test: calendar } = await import('../public/pages/calendar.js');
+const { __test: calendar } = await import('../public/pages/calendar/index.ts');
 
 test('the default local calendar displays its saved name', () => {
   assert.equal(
-    calendar.localCalendarDisplayName({ id: 1, name: 'Yuvomi', is_default: true }),
+    calendar.localCalendarDisplayName(/** @type {Pick<CalendarLocalCalendar, 'name'>} */ (/** @type {unknown} */ ({ id: 1, name: 'Yuvomi', is_default: true }))),
     'Yuvomi',
   );
 });
 
 test('renamed and additional calendars display their saved names', () => {
   assert.equal(
-    calendar.localCalendarDisplayName({ id: 1, name: 'Renamed default', is_default: true }),
+    calendar.localCalendarDisplayName(/** @type {Pick<CalendarLocalCalendar, 'name'>} */ (/** @type {unknown} */ ({ id: 1, name: 'Renamed default', is_default: true }))),
     'Renamed default',
   );
   assert.equal(
-    calendar.localCalendarDisplayName({ id: 2, name: 'Work', is_default: false }),
+    calendar.localCalendarDisplayName(/** @type {Pick<CalendarLocalCalendar, 'name'>} */ (/** @type {unknown} */ ({ id: 2, name: 'Work', is_default: false }))),
     'Work',
   );
   assert.equal(
-    calendar.localCalendarDisplayName({ id: 2, name: 'Yuvomi', is_default: false }),
+    calendar.localCalendarDisplayName(/** @type {Pick<CalendarLocalCalendar, 'name'>} */ (/** @type {unknown} */ ({ id: 2, name: 'Yuvomi', is_default: false }))),
     'Yuvomi',
   );
 });
 
 test('one local calendar adds neither an event name nor a destination picker', () => {
   const before = calendar.localCalendarState.localCalendars;
-  const event = { local_calendar_id: 1, local_calendar_name: 'Yuvomi' };
+  const event = /** @type {CalendarEvent} */ (/** @type {unknown} */ ({ local_calendar_id: 1, local_calendar_name: 'Yuvomi' }));
   try {
-    calendar.localCalendarState.localCalendars = [{ id: 1, name: 'Yuvomi', is_default: true }];
+    calendar.localCalendarState.localCalendars = /** @type {CalendarLocalCalendar[]} */ (/** @type {unknown} */ ([{ id: 1, name: 'Yuvomi', is_default: true }]));
     assert.equal(calendar.eventLocalCalendarDisplayName(event), '');
-    assert.equal(calendar.eventLocalCalendarDisplayName({ cal_name: 'External' }), 'External');
+    assert.equal(calendar.eventLocalCalendarDisplayName(/** @type {CalendarEvent} */ (/** @type {unknown} */ ({ cal_name: 'External' }))), 'External');
     assert.doesNotMatch(calendar.buildEventModalContent({ mode: 'create', date: '2035-05-01' }), /id="event-local-calendar"/);
-    calendar.localCalendarState.localCalendars.push({ id: 2, name: 'Work' });
+    calendar.localCalendarState.localCalendars.push(/** @type {CalendarLocalCalendar} */ (/** @type {unknown} */ ({ id: 2, name: 'Work' })));
     assert.equal(calendar.eventLocalCalendarDisplayName(event), 'Yuvomi');
     assert.match(calendar.buildEventModalContent({ mode: 'create', date: '2035-05-01' }), /id="event-local-calendar"/);
   } finally { calendar.localCalendarState.localCalendars = before; }
@@ -49,8 +53,8 @@ test('calendar manager rows keep edit and more visible, with labelled feed and d
       for (const isDefault of [true, false]) {
         for (const hasFeed of [true, false]) {
           setPermissions({ admin, modules: { calendar: 'write' } });
-          const html = calendar.renderLocalCalendarRow({ id: 7, name: 'Family', color: '#336699',
-            is_default: isDefault, feed_url: hasFeed ? 'http://lan/feed/calendar/token.ics' : null });
+          const html = calendar.renderLocalCalendarRow(/** @type {CalendarLocalCalendar} */ (/** @type {unknown} */ ({ id: 7, name: 'Family', color: '#336699',
+            is_default: isDefault, feed_url: hasFeed ? 'http://lan/feed/calendar/token.ics' : null })));
           const buttons = html.match(/<button\b[^>]*>/g) ?? [];
           const visible = buttons.filter(button => !button.includes('role="menuitem"'));
           assert.ok(visible.length <= 2, 'at most the row body and the menu remain outside the menu');
@@ -82,7 +86,7 @@ test('calendar ordering menus disable boundaries and moving saves the complete o
   const permissions = getPermissions();
   const apiStub = globalThis.__apiStub;
   const calls = [];
-  const rows = [1, 2, 3].map(id => ({ id, name: `Calendar ${id}`, color: '#336699', sort_order: 40 }));
+  const rows = /** @type {CalendarLocalCalendar[]} */ (/** @type {unknown} */ ([1, 2, 3].map(id => ({ id, name: `Calendar ${id}`, color: '#336699', sort_order: 40 }))));
   try {
     calendar.localCalendarState.localCalendars = rows;
     setPermissions({ admin: false, modules: { calendar: 'write' } });
@@ -128,8 +132,8 @@ test('copying a calendar feed works without Clipboard API and exposes the link i
   let succeeds = true;
   const textarea = { style: {}, focus() {}, select() {}, remove() { removed = true; } };
   globalThis.document = { createElement: () => textarea, body: { appendChild() {} },
-    activeElement: { focus() { restoredFocus = true; } }, execCommand(command) { copied.push([command, textarea.value]); return succeeds; } };
-  globalThis.window = { yuvomi: { showToast() {} } };
+    activeElement: /** @type {Element} */ (/** @type {unknown} */ ({ focus() { restoredFocus = true; } })), execCommand(command) { copied.push([command, textarea.value]); return succeeds; } };
+  globalThis.window = { yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast() {} })) };
   globalThis.__promptModal = (...args) => {
     assert.equal(removed, true, 'temporary input is removed before opening the modal');
     assert.equal(restoredFocus, true, 'focus is restored before opening the modal');
@@ -179,7 +183,7 @@ test('deleting a calendar names the iCloud upload only while the default calenda
   } } };
   globalThis.document = { querySelector: (selector) => (selector.includes('.modal-panel') ? panel : null),
     querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  globalThis.window = { yuvomi: { showToast() {} } };
+  globalThis.window = { yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast() {} })) };
   globalThis.__apiStub = {
     get: async () => ({ data: served }),
     delete: async (...args) => { deleted.push(args); return { data: true }; },
@@ -216,12 +220,135 @@ test('deleting a calendar names the iCloud upload only while the default calenda
   }
 });
 
+// #3133: the dialog that asks what happens to the events. The manager opens it
+// over itself; this drives it the way the user does, on stand-ins for the
+// controls it wires up.
+/**
+ * @typedef {object} DeleteDialog
+ * @property {string} content
+ * @property {(panel: { querySelector: (selector: string) => unknown }) => void} onSave
+ */
+
+/**
+ * @typedef {object} DeleteChoiceHandles
+ * @property {string} content
+ * @property {{ hidden: boolean }} hint
+ * @property {(mode: string) => void} choose
+ * @property {(id: number) => void} pick
+ */
+
+/** A form control with the one event the dialog listens for. */
+function control(value = '', checked = false) {
+  /** @type {Record<string, () => void>} */
+  const listeners = {};
+  return {
+    value,
+    checked,
+    disabled: false,
+    addEventListener(/** @type {string} */ type, /** @type {() => void} */ handler) { listeners[type] = handler; },
+    change() { listeners.change?.(); },
+  };
+}
+
+/**
+ * @param {{ uploads: boolean }} options  whether the default calendar uploads to iCloud
+ * @param {(handles: DeleteChoiceHandles) => void} run
+ */
+async function withDeleteChoice({ uploads }, run) {
+  const served = [
+    { id: 1, name: 'Yuvomi', color: '#007AFF', is_default: true, uploads_to_icloud: uploads, event_count: 0 },
+    { id: 2, name: 'School', color: '#336699', is_default: false, uploads_to_icloud: false, event_count: 3 },
+    { id: 3, name: 'Work', color: '#112233', is_default: false, uploads_to_icloud: false, event_count: 0 },
+  ];
+  const host = /** @type {{ __openModal?: (options: DeleteDialog) => void }} */ (/** @type {unknown} */ (globalThis));
+  const previousOpen = host.__openModal;
+  try {
+    await withManager({ get: async () => ({ data: served }) }, async ({ click, asks }) => {
+      await click('calendar-delete');
+      /** @type {DeleteDialog[]} */
+      const dialogs = [];
+      host.__openModal = (options) => { dialogs.push(options); };
+      void asks[asks.length - 1]();
+      const [dialog] = dialogs;
+      const radios = [control('move', true), control('delete')];
+      const select = control('1');
+      const hint = { hidden: false };
+      const form = { ...control(), querySelectorAll: () => radios };
+      /** @type {Record<string, unknown>} */
+      const parts = {
+        '#local-calendar-delete-form': form,
+        '#local-calendar-delete-target': select,
+        '#local-calendar-delete-icloud-hint': hint,
+      };
+      dialog.onSave({ querySelector: (selector) => parts[selector] ?? control() });
+      const choose = (/** @type {string} */ mode) => {
+        for (const radio of radios) radio.checked = radio.value === mode;
+        radios.find((radio) => radio.checked)?.change();
+      };
+      const pick = (/** @type {number} */ id) => { select.value = String(id); select.change(); };
+      run({ content: dialog.content, hint, choose, pick });
+    });
+  } finally {
+    if (previousOpen === undefined) delete host.__openModal; else host.__openModal = previousOpen;
+  }
+}
+
+test('the delete choice says that events you may not delete move to the default calendar (#3133)', async () => {
+  await withDeleteChoice({ uploads: false }, ({ content }) => {
+    // Stated as a rule, without a count: a count would tell how many private events of others sit here.
+    assert.match(content, /<p[^>]*id="local-calendar-delete-kept-hint"[^>]*>calendar\.localCalendarDeleteKeptHint<\/p>/);
+    assert.match(content, /<input[^>]*value="delete"[^>]*aria-describedby="local-calendar-delete-kept-hint"/);
+  });
+});
+
+test('the move target select has an accessible name (#3133)', async () => {
+  await withDeleteChoice({ uploads: false }, ({ content }) => {
+    const labelledBy = content.match(/<select[^>]*aria-labelledby="([^"]+)"/)?.[1];
+    assert.ok(labelledBy, 'the select names the element that labels it');
+    assert.match(content, new RegExp(`id="${labelledBy}"[^>]*>calendar\\.localCalendarDeleteMoveLabel<`));
+  });
+});
+
+test('the iCloud hint of the delete choice follows the action and the target (#3133)', async () => {
+  await withDeleteChoice({ uploads: true }, ({ content, hint, choose, pick }) => {
+    assert.equal(hint.hidden, false, 'move to the default calendar, which uploads');
+    pick(3);
+    assert.equal(hint.hidden, true, 'move to a calendar that stays local');
+    pick(1);
+    assert.equal(hint.hidden, false, 'back to the default calendar');
+    choose('delete');
+    assert.equal(hint.hidden, false, 'delete still moves the kept events to the default calendar');
+    choose('move');
+    pick(3);
+    assert.equal(hint.hidden, true);
+    choose('delete');
+    assert.equal(hint.hidden, false, 'the target picked for "move" does not matter for "delete"');
+    assert.match(content, /id="local-calendar-delete-icloud-hint"/);
+  });
+  await withDeleteChoice({ uploads: false }, ({ content }) => {
+    assert.doesNotMatch(content, /localCalendarDeleteIcloudHint/, 'no connection, no hint');
+  });
+});
+
 // #1909: die Verwaltung sagt den Satz der App, nie den des Servers. Ein Fehler
 // wie ihn api.js wirft: Status, Rumpf mit dem (hier deutschen) Servertext.
 function apiError(status, body) {
   return Object.assign(new Error(body.error), { name: 'ApiError', status, data: body });
 }
 
+/**
+ * @typedef {object} ManagerHandles
+ * @property {(action: string) => unknown} click
+ * @property {() => unknown} submit
+ * @property {Array<[string, string]>} toasts
+ * @property {unknown[][]} gets
+ * @property {Array<() => Promise<unknown>>} asks  was jede Frage ueber der Verwaltung oeffnen wuerde
+ */
+
+/**
+ * @param {Record<string, unknown>} api
+ * @param {(handles: ManagerHandles) => Promise<void>} run
+ */
 async function withManager(api, run) {
   const previous = { document: globalThis.document, window: globalThis.window, apiStub: globalThis.__apiStub,
     confirmOverModal: globalThis.__confirmOverModal, askOverModal: globalThis.__askOverModal, calendars: calendar.localCalendarState.localCalendars };
@@ -232,7 +359,7 @@ async function withManager(api, run) {
   const panel = { dataset: {}, addEventListener(type, handler) { handlers[type] = handler; }, querySelector: () => null, querySelectorAll: () => [] };
   globalThis.document = { querySelector: (selector) => (selector.includes('.modal-panel') ? panel : null),
     querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} };
-  globalThis.window = { yuvomi: { showToast(message, type) { toasts.push([message, type]); } } };
+  globalThis.window = { yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast(message, type) { toasts.push([message, type]); } })) };
   const served = [
     { id: 1, name: 'Yuvomi', color: '#007AFF', is_default: true },
     { id: 2, name: 'School', color: '#336699', is_default: false },
@@ -241,8 +368,11 @@ async function withManager(api, run) {
   globalThis.__confirmOverModal = async () => true;
   // Seit R24 (E6) fragen Anlegen und Bearbeiten im Blatt ueber der Verwaltung
   // (askOverModal); hier antwortet das Blatt mit einem gueltigen Namen.
+  /** @type {{ name: string, color: string } | null} */
   let sheetAnswer = null;
-  globalThis.__askOverModal = async () => sheetAnswer;
+  /** @type {Array<() => Promise<unknown>>} */
+  const asks = [];
+  globalThis.__askOverModal = async (/** @type {() => Promise<unknown>} */ ask) => { asks.push(ask); return sheetAnswer; };
   calendar.setContainerForTest({ querySelector: () => null, querySelectorAll: () => [] });
   try {
     setPermissions({ admin: false, modules: { calendar: 'write' } });
@@ -261,11 +391,11 @@ async function withManager(api, run) {
       sheetAnswer = { name: 'Work', color: '#112233' };
       return handlers.click({ target: { closest: (selector) => (selector === '.js-calendar-add' ? {} : null) } });
     };
-    await run({ click, submit, toasts, gets });
+    await run({ click, submit, toasts, gets, asks });
   } finally {
     calendar.localCalendarState.localCalendars = previous.calendars;
     setPermissions(permissions);
-    calendar.setContainerForTest(null);
+    calendar.setContainerForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (null)));
     globalThis.document = previous.document; globalThis.window = previous.window;
     if (previous.apiStub === undefined) delete globalThis.__apiStub; else globalThis.__apiStub = previous.apiStub;
     if (previous.confirmOverModal === undefined) delete globalThis.__confirmOverModal;
@@ -278,10 +408,10 @@ async function withManager(api, run) {
 const GONE = apiError(404, { error: 'Kalender nicht gefunden', code: 404, reason: 'calendar_calendar_not_found' });
 
 test('a calendar that is gone says the app sentence and reloads the manager (#1909)', async () => {
-  for (const [action, api] of [
+  for (const [action, api] of /** @type {Array<[string, Record<string, unknown>]>} */ ([
     ['save', { put: async () => { throw GONE; } }],
     ['calendar-enable-feed', { post: async () => { throw GONE; } }],
-  ]) {
+  ])) {
     await withManager(api, async ({ click, toasts, gets }) => {
       await click(action);
       assert.deepEqual(toasts, [['calendar.errorCalendarGone', 'danger']], action);
@@ -331,12 +461,30 @@ test('the manager names an invalid name, a changed order and an export only an a
 
 test('renaming a calendar has the same length limit as creating one (#1909)', async () => {
   // Seit R24 (E6) benennt EIN Blatt beim Anlegen und Bearbeiten - mit einem Feld.
-  const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../public/pages/calendar.js', import.meta.url), 'utf8');
-  const sheet = src.slice(src.indexOf('function localCalendarSheet('), src.indexOf('\n}\n', src.indexOf('function localCalendarSheet(')));
-  assert.match(sheet, /<input class="form-input" id="local-calendar-name" maxlength="80" required/);
-  assert.match(src, /askOverModal\(\(\) => localCalendarSheet\(\)\)/, 'Anlegen nimmt dasselbe Blatt');
-  assert.match(src, /askOverModal\(\(\) => localCalendarSheet\(calendar\)\)/, 'Umbenennen ebenso');
+  // Gemessen wird das Blatt, das der Klick wirklich ueber der Verwaltung oeffnet.
+  await withManager({ post: async () => ({ data: {} }), put: async () => ({ data: {} }) }, async ({ click, submit, asks }) => {
+    await submit();
+    await click('save');
+    assert.equal(asks.length, 2, 'Anlegen und Umbenennen fragen je ueber der Verwaltung');
+    /** @typedef {{ content?: string }} SheetOptions */
+    /** @type {SheetOptions[]} */
+    const sheets = [];
+    const host = /** @type {{ __openModal?: (options: SheetOptions) => void }} */ (/** @type {unknown} */ (globalThis));
+    const previousOpen = host.__openModal;
+    host.__openModal = (options) => { sheets.push(options); };
+    try {
+      for (const ask of asks) void ask();
+    } finally {
+      if (previousOpen === undefined) delete host.__openModal; else host.__openModal = previousOpen;
+    }
+    const nameField = (/** @type {SheetOptions | undefined} */ options) => {
+      const tag = /<input\b[^>]*\bid="local-calendar-name"[^>]*>/.exec(String(options?.content ?? ''))?.[0] ?? '';
+      return { maxlength: /\bmaxlength="(\d+)"/.exec(tag)?.[1], required: /\brequired\b/.test(tag), value: /\bvalue="([^"]*)"/.exec(tag)?.[1] };
+    };
+    const [created, renamed] = sheets.map(nameField);
+    assert.deepEqual(created, { maxlength: '80', required: true, value: '' }, 'Anlegen: leeres Pflichtfeld mit der Grenze');
+    assert.deepEqual(renamed, { maxlength: '80', required: true, value: 'School' }, 'Umbenennen: dasselbe Feld mit dem alten Namen');
+  });
 });
 
 // #1909, Termine: Speichern, Zuruecksetzen und Loeschen sagen den Satz der App,
@@ -349,11 +497,12 @@ test('saving an event says the app sentence, never the server text (#1909)', () 
     [apiError(400, { error: 'recurrence_rule: the rule has no occurrence on or after the start date.', code: 400, reason: 'calendar_series_no_occurrence' }), 'calendar.errorSeriesNoOccurrence'],
     [apiError(400, { error: 'Die Folgeserie enthält ab ihrem Startdatum keinen Termin.', code: 400, reason: 'empty_successor_series' }), 'calendar.errorSeriesNoOccurrence'],
     [apiError(400, { error: 'recurrence_rule: the series ends before the start date.', code: 400, reason: 'calendar_series_ends_before_start' }), 'calendar.recurrenceEndBeforeStart'],
+    [apiError(400, { error: 'end_datetime: the end cannot be before the start.', code: 400, reason: 'calendar_end_before_start' }), 'calendar.endBeforeStart'],
     // Ohne eigenen Satz: der allgemeine der Stelle.
     [apiError(400, { error: 'Titel: Gib einen gültigen Text ein.', code: 400 }), 'calendar.saveError'],
     [apiError(400, { error: 'Die Einzelausnahme konnte nicht geändert werden.', code: 400, reason: 'invalid_override_fields' }), 'calendar.saveError'],
   ];
-  for (const [err, key] of cases) assert.equal(calendar.calendarSaveErrorMessage(err), key, err.data.error);
+  for (const [err, key] of cases) assert.equal(calendar.calendarSaveErrorMessage(/** @type {ApiErrorLike} */ (/** @type {unknown} */ (err))), key, err.data.error);
 });
 
 test('an event that is gone counts as deleted, every other failure stays one (#1909)', async () => {
@@ -384,8 +533,8 @@ test('the three event delete paths: gone is done, any other failure says the app
     events: calendar.localCalendarState.events };
   const toasts = [];
   let expire = null;
-  globalThis.window = { yuvomi: { showToast(message, type) { toasts.push([message, type]); } } };
-  // Der Undo-Toast (utils/ux.js, im Loader ersetzt): sein Ablauf schreibt.
+  globalThis.window = { yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast(message, type) { toasts.push([message, type]); } })) };
+  // Der Undo-Toast (utils/undo-delete.ts, im Loader ersetzt): sein Ablauf schreibt.
   globalThis.__undoStub = ({ commit, restore }) => {
     expire = async () => { try { await commit({ keepalive: false }); } catch (err) { restore(err); } };
   };
@@ -423,7 +572,7 @@ test('the three event delete paths: gone is done, any other failure says the app
     }
   } finally {
     calendar.localCalendarState.events = previous.events;
-    calendar.setContainerForTest(null);
+    calendar.setContainerForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (null)));
     globalThis.window = previous.window;
     if (previous.apiStub === undefined) delete globalThis.__apiStub; else globalThis.__apiStub = previous.apiStub;
     if (previous.undoStub === undefined) delete globalThis.__undoStub; else globalThis.__undoStub = previous.undoStub;
@@ -437,11 +586,11 @@ test('resetting an ICS event shows the feed values without a page reload (D#2330
     events: calendar.localCalendarState.events };
   const toasts = [];
   const bodyLookups = [];
-  globalThis.window = { yuvomi: { showToast(message, type) { toasts.push([message, type]); } } };
-  globalThis.document = { ...previous.document, body: {}, activeElement: {} };
+  globalThis.window = { yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast(message, type) { toasts.push([message, type]); } })) };
+  globalThis.document = { ...previous.document, body: /** @type {HTMLElement} */ (/** @type {unknown} */ ({})), activeElement: /** @type {Element} */ (/** @type {unknown} */ ({})) };
   calendar.setContainerForTest({ isConnected: true, querySelectorAll: () => [],
     querySelector: (selector) => { if (selector === '#cal-body') bodyLookups.push(selector); return null; } });
-  const local = { id: 51, title: 'Lokal', start_datetime: '2035-05-02T15:00', external_source: 'ics', user_modified: 1 };
+  const local = /** @type {CalendarEvent} */ (/** @type {unknown} */ ({ id: 51, title: 'Lokal', start_datetime: '2035-05-02T15:00', external_source: 'ics', user_modified: 1 }));
   const feed = { ...local, title: 'Feed', start_datetime: '2035-05-02T09:00', user_modified: 0 };
   try {
     for (const restored of [true, false]) {
@@ -464,7 +613,7 @@ test('resetting an ICS event shows the feed values without a page reload (D#2330
     }
   } finally {
     calendar.localCalendarState.events = previous.events;
-    calendar.setContainerForTest(null);
+    calendar.setContainerForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (null)));
     globalThis.window = previous.window;
     globalThis.document = previous.document;
     if (previous.apiStub === undefined) delete globalThis.__apiStub; else globalThis.__apiStub = previous.apiStub;
@@ -477,14 +626,14 @@ test('resetting an ICS event shows the feed values without a page reload (D#2330
 test('after an ICS reset in the agenda pane the selected row takes the focus (D#2330)', async () => {
   const previous = { window: globalThis.window, apiStub: globalThis.__apiStub, document: globalThis.document,
     events: calendar.localCalendarState.events };
-  const local = { id: 52, title: 'Lokal', start_datetime: '2035-05-02T15:00', external_source: 'ics', user_modified: 1 };
-  globalThis.window = { yuvomi: { showToast() {} } };
+  const local = /** @type {CalendarEvent} */ (/** @type {unknown} */ ({ id: 52, title: 'Lokal', start_datetime: '2035-05-02T15:00', external_source: 'ics', user_modified: 1 }));
+  globalThis.window = { yuvomi: /** @type {YuvomiApi} */ (/** @type {Partial<YuvomiApi>} */ ({ showToast() {} })) };
   try {
     for (const [label, holder, expected] of [['body', 'body', 1], ['another element', 'other', 0]]) {
       let focused = 0;
       const row = { focus() { focused += 1; } };
       const body = {};
-      globalThis.document = { ...previous.document, body, activeElement: holder === 'body' ? body : {} };
+      globalThis.document = { ...previous.document, body: /** @type {HTMLElement} */ (/** @type {unknown} */ (body)), activeElement: /** @type {Element} */ (/** @type {unknown} */ (holder === 'body' ? body : {})) };
       calendar.setContainerForTest({ isConnected: true, querySelectorAll: () => [],
         querySelector: (selector) => (selector === calendar.AGENDA_SELECTED_ROW ? row : null) });
       calendar.localCalendarState.events = [{ ...local }];
@@ -494,11 +643,11 @@ test('after an ICS reset in the agenda pane the selected row takes the focus (D#
         get: async () => ({ data: [] }),
       };
       await calendar.resetIcsEvent(local, async () => {});
-      assert.equal(focused, expected, label);
+      assert.equal(focused, expected, /** @type {string} */ (/** @type {unknown} */ (label)));
     }
   } finally {
     calendar.localCalendarState.events = previous.events;
-    calendar.setContainerForTest(null);
+    calendar.setContainerForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (null)));
     globalThis.window = previous.window;
     globalThis.document = previous.document;
     if (previous.apiStub === undefined) delete globalThis.__apiStub; else globalThis.__apiStub = previous.apiStub;
@@ -516,18 +665,18 @@ test('the event form names the iCloud upload under the calendar picker while the
   };
   try {
     for (const uploads of [true, false, undefined]) {
-      calendar.localCalendarState.localCalendars = [
+      calendar.localCalendarState.localCalendars = /** @type {CalendarLocalCalendar[]} */ (/** @type {unknown} */ ([
         { id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: uploads },
         { id: 2, name: 'School', is_default: false, uploads_to_icloud: false },
-      ];
+      ]));
       const html = calendar.buildEventModalContent({ mode: 'create', date: '2035-05-01' });
       assert.match(html, /id="event-local-calendar-upload-hint" hidden>calendar\.localCalendarUploadsHint</,
         'the line is part of the picker and starts hidden');
 
       const select = fakeSelect();
       const hint = { id: 'event-local-calendar-upload-hint', hidden: true };
-      const panel = { querySelector: (sel) => (sel === '#event-local-calendar' ? select
-        : sel === '#event-local-calendar-upload-hint' ? hint : null) };
+      const panel = /** @type {HTMLElement} */ (/** @type {unknown} */ ({ querySelector: (sel) => (sel === '#event-local-calendar' ? select
+        : sel === '#event-local-calendar-upload-hint' ? hint : null) }));
 
       select.value = '1';
       calendar.syncLocalCalendarUploadHint(panel);
@@ -554,7 +703,7 @@ test('with a single local calendar the event form names the iCloud upload under 
   };
   try {
     for (const uploads of [true, false]) {
-      calendar.localCalendarState.localCalendars = [{ id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: uploads }];
+      calendar.localCalendarState.localCalendars = /** @type {CalendarLocalCalendar[]} */ (/** @type {unknown} */ ([{ id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: uploads }]));
       const html = calendar.buildEventModalContent({ mode: 'create', date: '2035-05-01' });
       assert.doesNotMatch(html, /id="event-local-calendar"/, 'no picker with one calendar');
       const hintAt = html.indexOf('id="event-local-calendar-upload-hint"');
@@ -563,8 +712,8 @@ test('with a single local calendar the event form names the iCloud upload under 
 
       const hint = { ...fakeEl(), id: 'event-local-calendar-upload-hint' };
       const syncTarget = fakeEl('');
-      const panel = { querySelector: (sel) => (sel === '#event-local-calendar-upload-hint' ? hint
-        : sel === '#event-sync-target' ? syncTarget : null) };
+      const panel = /** @type {HTMLElement} */ (/** @type {unknown} */ ({ querySelector: (sel) => (sel === '#event-local-calendar-upload-hint' ? hint
+        : sel === '#event-sync-target' ? syncTarget : null) }));
       calendar.syncLocalCalendarUploadHint(panel);
       assert.equal(hint.hidden, !uploads, `uploads: ${uploads}`);
 
@@ -577,11 +726,242 @@ test('with a single local calendar the event form names the iCloud upload under 
     }
 
     // Ein schon zu einem anderen Anbieter gespiegelter Termin bekommt die Zeile nicht.
-    calendar.localCalendarState.localCalendars = [{ id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: true }];
-    const mirrored = calendar.buildEventModalContent({ mode: 'edit', event: {
+    calendar.localCalendarState.localCalendars = /** @type {CalendarLocalCalendar[]} */ (/** @type {unknown} */ ([{ id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: true }]));
+    const mirrored = calendar.buildEventModalContent({ mode: 'edit', event: /** @type {CalendarEventDetail} */ (/** @type {unknown} */ ({
       id: 3, title: 'Termin', start_datetime: '2035-05-01T10:00', end_datetime: '2035-05-01T11:00',
       external_source: 'apple', assigned_users: [],
-    } });
+    })) });
     assert.doesNotMatch(mirrored, /id="event-local-calendar-upload-hint"/);
   } finally { calendar.localCalendarState.localCalendars = before; }
+});
+
+// Zur aelteren iCloud-Verbindung geht nur, was alle sehen: das Formular sagt
+// an der Sichtbarkeit, was mit dem Termin geschieht.
+test('the event form says what happens in iCloud when not everyone sees the event', () => {
+  const before = calendar.localCalendarState.localCalendars;
+  const cast = (/** @type {unknown} */ value) => /** @type {any} */ (value);
+  const event = (/** @type {object} */ more) => cast({ id: 3, title: 'Termin', start_datetime: '2035-05-01T10:00', end_datetime: '2035-05-01T11:00', assigned_users: [], ...more });
+  const open = (/** @type {object} */ more) => calendar.buildEventModalContent({ mode: 'edit', event: event(more) });
+  try {
+    calendar.localCalendarState.localCalendars = cast([{ id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: true }]);
+    const created = calendar.buildEventModalContent(cast({ mode: 'create', date: '2035-05-01' }));
+    assert.match(created, /id="modal-visibility-icloud-hint" role="status" hidden>calendar\.visibilityStaysLocalHint</);
+    assert.doesNotMatch(created, /modal-icloud-remove/);
+
+    const mirrored = open({ external_source: 'apple', external_calendar_id: 'a@test' });
+    assert.match(mirrored, /id="event-icloud-remove" hidden>/);
+    assert.match(mirrored, /<input type="checkbox"[^>]*id="modal-icloud-remove"[^>]*aria-describedby="modal-icloud-remove-hint"/);
+    assert.doesNotMatch(mirrored, /role="switch"[^>]*id="modal-icloud-remove"/, 'a choice for this one save, no lasting state');
+    assert.doesNotMatch(mirrored, /id="modal-icloud-remove"[^>]*checked/, 'off at first');
+    assert.doesNotMatch(mirrored, /modal-visibility-icloud-hint/, 'it does not stay in Yuvomi, it is in iCloud');
+    assert.doesNotMatch(open({ external_source: 'apple', external_calendar_id: 'a@test::20350501' }), /modal-icloud-remove/, 'one changed occurrence shares the entry of its series');
+    const waiting = open({ external_source: 'apple', external_calendar_id: 'a@test', icloud_removal_pending: true });
+    assert.match(waiting, /id="event-icloud-remove" hidden>[^]*id="modal-icloud-remove-pending" role="status">calendar\.icloudRemovePendingHint</);
+    assert.doesNotMatch(waiting, /id="modal-icloud-remove"/, 'it is on its way already');
+    const refused = open({ external_source: 'apple', external_calendar_id: 'a@test', icloud_removal_refused: true });
+    assert.match(refused, /id="modal-icloud-remove"/, 'iCloud refused: it can be asked for again');
+    assert.match(refused, /id="modal-icloud-remove-hint">calendar\.icloudRemoveRefusedHint</);
+    for (const source of ['caldav', 'google', 'ics']) assert.doesNotMatch(open({ external_source: source }), /modal-icloud-remove|modal-visibility-icloud-hint/);
+
+    const parts = {
+      '#modal-visibility': { value: 'all' }, '#event-sync-target': { value: '' }, '#modal-icloud-remove': { checked: true },
+      '#event-local-calendar-upload-hint': { id: 'u', hidden: true }, '#modal-visibility-icloud-hint': { hidden: true }, '#event-icloud-remove': { hidden: true },
+    };
+    const panel = cast({ querySelector: (/** @type {keyof typeof parts} */ sel) => parts[sel] ?? null });
+    const shown = (/** @type {string} */ visibility, target = '') => {
+      parts['#modal-visibility'].value = visibility;
+      parts['#event-sync-target'].value = target;
+      calendar.syncLocalCalendarUploadHint(panel);
+      return [!parts['#event-local-calendar-upload-hint'].hidden, !parts['#modal-visibility-icloud-hint'].hidden,
+        !parts['#event-icloud-remove'].hidden, calendar.wantsIcloudRemoval(panel)];
+    };
+    assert.deepEqual(shown('all'), [true, false, false, false], 'a checkbox nobody sees any more asks for nothing');
+    for (const visibility of ['private', 'assignees']) {
+      assert.deepEqual(shown(visibility), [false, true, true, true]);
+      assert.deepEqual(shown(visibility, 'caldav:4|https://dav.example.org/cal/').slice(0, 2), [false, false]);
+      assert.deepEqual(shown(visibility, 'outlook:4|x').slice(0, 2), [false, false], 'with an Outlook target it does leave Yuvomi');
+    }
+
+    calendar.localCalendarState.localCalendars = cast([{ id: 1, name: 'Yuvomi', is_default: true, uploads_to_icloud: false }]);
+    assert.deepEqual(shown('private').slice(0, 2), [false, false], 'no connection, no line');
+    assert.doesNotMatch(open({ external_source: 'apple', external_calendar_id: 'a@test' }), /modal-icloud-remove/, 'nor a checkbox');
+  } finally { calendar.localCalendarState.localCalendars = before; }
+});
+
+/**
+ * Opens the sheet the click would open over the manager and answers it: `fill`
+ * gets the form fields, the promise resolves with what the manager sends.
+ * @param {CalendarLocalCalendar} stored
+ * @param {(fields: Record<string, any>) => void} fill
+ * @param {{ users?: { id: number, display_name: string }[] }} [options]
+ */
+async function saveSheet(stored, fill, { users = [{ id: 1, display_name: 'Ann' }, { id: 2, display_name: 'Ben' }] } = {}) {
+  /** @type {unknown[][]} */
+  const puts = [];
+  const host = /** @type {Record<string, any>} */ (/** @type {unknown} */ (globalThis));
+  const saved = { open: host.__openModal, picker: host.__renderUserMultiSelect, selected: host.__getSelectedUserIds, users: calendar.state.users };
+  let html = '';
+  /** @type {number[]} */
+  let checked = [];
+  calendar.state.users = /** @type {any} */ (users);
+  try {
+    await withManager({ put: async (/** @type {unknown[]} */ ...args) => { puts.push(args); return { data: {} }; } }, async ({ click }) => {
+      calendar.localCalendarState.localCalendars = [stored];
+      host.__renderUserMultiSelect = (/** @type {unknown} */ _users, /** @type {number[]} */ ids) => { checked = [...ids]; return '<div class="user-ms" data-ms-name="calendar_people"></div>'; };
+      host.__getSelectedUserIds = () => checked;
+      host.__openModal = (/** @type {any} */ options) => {
+        html = options.content;
+        const listeners = /** @type {Record<string, Function>} */ ({});
+        const option = /<select\b[^>]*id="local-calendar-visibility"[\s\S]*?<\/select>/.exec(html)?.[0];
+        const fields = /** @type {Record<string, any>} */ ({
+          '#local-calendar-form': { addEventListener: (/** @type {string} */ type, /** @type {Function} */ fn) => { listeners[type] = fn; } },
+          '#local-calendar-name': { value: stored.name },
+          '#local-calendar-color': { value: stored.color },
+          '.user-ms': html.includes('class="user-ms"') ? {} : null,
+          '#local-calendar-visibility': option ? { value: /value="(\w+)"\s+selected/.exec(option)?.[1] } : null,
+        });
+        const panel = { querySelector: (/** @type {string} */ selector) => fields[selector] ?? null, querySelectorAll: () => [], addEventListener() {} };
+        options.onSave(panel);
+        fill({ ...fields, people: (/** @type {number[]} */ ids) => { checked = ids; } });
+        listeners.submit({ preventDefault() {} });
+      };
+      const ask = host.__askOverModal;
+      host.__askOverModal = (/** @type {() => Promise<unknown>} */ open) => open();
+      try { await click('save'); } finally { host.__askOverModal = ask; }
+    });
+  } finally {
+    calendar.state.users = saved.users;
+    for (const [key, value] of Object.entries({ __openModal: saved.open, __renderUserMultiSelect: saved.picker, __getSelectedUserIds: saved.selected })) {
+      if (value === undefined) delete host[key]; else host[key] = value;
+    }
+  }
+  return { html, puts };
+}
+
+const SCHOOL = /** @type {CalendarLocalCalendar} */ (/** @type {unknown} */ ({ id: 2, name: 'School', color: '#336699', is_default: false, default_assignee_user_ids: [2], default_visibility: 'all' }));
+
+test('the calendar sheet sets the people and the visibility of new events (#3793)', async () => {
+  const both = await saveSheet(SCHOOL, (fields) => {
+    fields.people([1, 2]);
+    fields['#local-calendar-visibility'].value = 'assignees';
+  });
+  assert.deepEqual(both.puts, [['/calendar/calendars/2', { default_assignee_user_ids: [1, 2], default_visibility: 'assignees' }]]);
+  assert.match(both.html, /calendar\.localCalendarNewEventsHint/, 'the sheet says that existing events stay');
+
+  const cleared = await saveSheet({ ...SCHOOL, default_visibility: 'private' }, (fields) => {
+    assert.equal(fields['#local-calendar-visibility'].value, 'private', 'the stored value is selected');
+    fields.people([]);
+  });
+  assert.deepEqual(cleared.puts, [['/calendar/calendars/2', { default_assignee_user_ids: [] }]]);
+
+  const untouched = await saveSheet(SCHOOL, () => {});
+  assert.deepEqual(untouched.puts, [], 'nothing changed, nothing sent');
+});
+
+test('the calendar sheet leaves presets alone that it cannot show (#3793)', async () => {
+  const formerMember = await saveSheet({ ...SCHOOL, default_assignee_user_ids: [2, 99] }, (fields) => { fields['#local-calendar-name'].value = 'School 2'; });
+  assert.deepEqual(formerMember.puts, [['/calendar/calendars/2', { name: 'School 2' }]]);
+
+  const alone = await saveSheet({ ...SCHOOL, default_visibility: 'private' }, (fields) => {
+    assert.equal(fields['#local-calendar-visibility'], null);
+    fields['#local-calendar-name'].value = 'School 2';
+  }, { users: [{ id: 1, display_name: 'Ann' }] });
+  assert.deepEqual(alone.puts, [['/calendar/calendars/2', { name: 'School 2' }]]);
+  assert.doesNotMatch(alone.html, /user-ms|localCalendarNewEventsHint/, 'a household of one has nobody to choose');
+});
+
+/** Runs `fn` with `document` and the state of the page put back afterwards. */
+async function withCalendarPage(/** @type {Record<string, unknown>} */ state, /** @type {unknown} */ apiStub, /** @type {(doc: any) => Promise<void>} */ fn) {
+  const { FakeDocument } = await import('./fake-dom.js');
+  const g = /** @type {any} */ (globalThis);
+  const before = { document: g.document, CSS: g.CSS, __apiStub: g.__apiStub, window: g.window };
+  const saved = { ...calendar.localCalendarState };
+  const doc = new FakeDocument();
+  g.document = doc;
+  g.CSS = { escape: (/** @type {string} */ v) => v };
+  g.window ??= {};
+  g.__apiStub = apiStub;
+  Object.assign(calendar.localCalendarState, state);
+  try { await fn(doc); } finally {
+    Object.assign(calendar.localCalendarState, saved);
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete g[name]; else g[name] = value;
+  }
+}
+
+test('the live refresh brings the list of own calendars too, and a failure keeps the one on screen (#3941)', async () => {
+  const { reloadRangeQuietly } = await import('../public/pages/calendar/data.ts');
+  const event = { id: 1, title: 'Math', start_datetime: '2035-05-02T09:00', local_calendar_id: 2, local_calendar_name: 'Sports' };
+  const old = [{ id: 1, name: 'Yuvomi', is_default: true }, { id: 2, name: 'School' }];
+  const fresh = [{ id: 1, name: 'Yuvomi', is_default: true }, { id: 2, name: 'Sports' }, { id: 3, name: 'Work' }];
+  /** @type {() => any} */
+  let answer = () => ({ data: { data: fresh }, fromCache: false });
+  const getWithSource = async (/** @type {string} */ path) => {
+    if (path === '/calendar/calendars') return answer();
+    return { data: { data: path.startsWith('/calendar?') ? [event] : [] }, fromCache: false };
+  };
+  const reload = () => reloadRangeQuietly('2035-05-01', '2035-05-31', () => false);
+  const names = () => calendar.localCalendarState.localCalendars.map((row) => row.name);
+  await withCalendarPage({ view: 'month', cursor: '2035-05-02', localCalendars: old, events: [] }, { getWithSource, get: async () => ({ data: [] }) }, async () => {
+    answer = () => { throw Object.assign(new Error('500'), { status: 500 }); };
+    await assert.rejects(reload(), 'asked again later');
+    assert.deepEqual(names(), ['Yuvomi', 'School']);
+    answer = () => ({ data: { data: fresh }, fromCache: true });
+    await assert.rejects(reload(), /offline copy/, 'an old copy of the list is no new state');
+    assert.deepEqual(names(), ['Yuvomi', 'School']);
+    answer = () => { throw Object.assign(new Error('403'), { status: 403 }); };
+    assert.equal(await reload(), true, 'without access to the list the events still come');
+    assert.deepEqual(names(), ['Yuvomi', 'School']);
+    answer = () => ({ data: { data: fresh }, fromCache: false });
+    assert.equal(await reload(), true);
+    assert.deepEqual(names(), ['Yuvomi', 'Sports', 'Work']);
+    assert.equal(calendar.eventLocalCalendarDisplayName(/** @type {any} */ (event)), 'Sports');
+  });
+});
+
+test('the focused day of the month keeps the focus when an entry is added to it (#3937)', async () => {
+  const { keepPlace } = await import('../public/utils/keep-place.ts');
+  const day = '2035-05-02';
+  await withCalendarPage({ view: 'month', cursor: day, today: day, events: [], tasks: [], holidays: [] }, { get: async () => ({ data: [] }) }, async (doc) => {
+    doc.body.insertAdjacentHTML('beforeend', '<div class="page"></div>');
+    const root = doc.querySelector('.page');
+    const draw = () => {
+      root.replaceChildren();
+      root.insertAdjacentHTML('beforeend', [day, '2035-05-03'].map((date) => calendar.renderMonthDay(date, true, { focusable: true })).join(''));
+    };
+    draw();
+    const cell = () => root.querySelector(`.month-day[data-date="${day}"]`);
+    assert.equal(cell().dataset.total, '0');
+    cell().focus();
+    calendar.localCalendarState.events = /** @type {any} */ ([{ id: 1, title: 'Math', start_datetime: `${day}T09:00`, end_datetime: `${day}T10:00` }]);
+    await keepPlace(root, draw);
+    assert.equal(cell().dataset.total, '1', 'reach: the new entry is counted');
+    assert.equal(doc.activeElement, cell());
+  });
+});
+
+test('the agenda column names its occurrence: the focus does not move on to "Delete" of another one (#3937)', async () => {
+  const { keepPlace } = await import('../public/utils/keep-place.ts');
+  const { showAgendaDetail } = await import('../public/pages/calendar/views/agenda.ts');
+  const on = (/** @type {string} */ start) => ({ id: 9, title: 'Swim', start_datetime: start, recurrence_rule: 'FREQ=WEEKLY' });
+  const [first, second] = /** @type {any[]} */ ([on('2035-05-02T09:00'), on('2035-05-09T09:00')]);
+  await withCalendarPage({ view: 'agenda', cursor: '2035-05-02', events: [first, second] }, { get: async () => ({ data: [] }) }, async (doc) => {
+    doc.body.insertAdjacentHTML('beforeend', '<div class="page"></div>');
+    const root = doc.querySelector('.page');
+    const draw = () => {
+      root.replaceChildren();
+      root.insertAdjacentHTML('beforeend', '<div class="split-view__body"></div>');
+      const body = root.querySelector('.split-view__body');
+      showAgendaDetail('9.2035-05-09', body);
+      body.replaceChildren();
+      body.insertAdjacentHTML('beforeend', '<button data-action="delete"></button>');
+    };
+    for (const [events, kept] of /** @type {Array<[any[], boolean]>} */ ([[[first, second], true], [[first], false]])) {
+      calendar.localCalendarState.events = [first, second];
+      draw();
+      root.querySelector('button').focus();
+      calendar.localCalendarState.events = events;
+      await keepPlace(root, draw);
+      assert.equal(doc.activeElement === root.querySelector('button'), kept, kept ? 'the same occurrence' : 'now another occurrence');
+    }
+  });
 });

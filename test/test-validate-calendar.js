@@ -10,9 +10,9 @@
  *          order of server/index.js (express.json, defaultEmptyBody, the
  *          dashboard, the calendar, the central error handler;
  *          test/calendar-app.js):
- *            - THE OWN CALLERS: the requests public/pages/calendar.js,
- *              settings/pages/personal-calendar-subscriptions.js and
- *              personal-feeds.js send pass - booleans for the switches,
+ *            - THE OWN CALLERS: the requests public/pages/calendar/,
+ *              settings/pages/personal-calendar-subscriptions.ts and
+ *              personal-feeds.ts send pass - booleans for the switches,
  *              numbers for ids, `null` where the event form clears a field;
  *            - REFUSED: garbage per field is a 400 with `reason: 'validation'`
  *              and `fields`: a switch as text or 0/1 (`all_day: "yes"` made an
@@ -162,7 +162,7 @@ function assertRefused(res, path, label) {
   assert.ok(res.body.fields.some((/** @type {any} */ f) => f.path === path), `${label}: ${JSON.stringify(res.body.fields)}`);
 }
 
-// The body the event form sends (public/pages/calendar.js, saveEvent).
+// The body the event form sends (public/pages/calendar/event-save.ts, saveEvent).
 const UI_EVENT = {
   title: 'Zahnarzt', description: null, start_datetime: '2035-05-01T09:00', end_datetime: '2035-05-01T10:00',
   all_day: false, location: null, color: null, icon: 'calendar', assigned_to: [MEM],
@@ -216,7 +216,7 @@ test('the requests of the calendar page, its settings and the MCP tool pass', as
   assert.equal((await call('PUT', '/calendar/feed', { json: { showAssignees: true } })).status, 200);
   assert.equal((await call('PUT', '/calendar/feed', { json: { includeBirthdays: false } })).status, 200);
 
-  // personal-calendar-subscriptions.js: `shared` as a boolean since #2810.
+  // personal-calendar-subscriptions.ts: `shared` as a boolean since #2810.
   const sub = await call('POST', '/calendar/subscriptions', { json: { url: feedUrl, name: 'Verein', color: '#123456', shared: true, default_assignee_user_ids: [] } });
   assert.equal(sub.status, 201, JSON.stringify(sub.body));
   assert.equal((await call('PATCH', `/calendar/subscriptions/${sub.body.data.id}`, { json: { name: 'Verein neu', color: '#654321', shared: false } })).status, 200);
@@ -437,7 +437,7 @@ test('a check with a reason of its own keeps it: the schema carries only type an
 
 test('PUT keeps a stored recurrence rule of any length: the edit form sends it back unchanged', async () => {
   // A synced series (CalDAV, Google) stores its rule as the server sends it,
-  // without a length limit, and public/rrule-ui.js getRRuleValues() sends the
+  // without a length limit, and public/rrule-ui.ts getRRuleValues() sends the
   // stored rule back when its fields were not touched. The handler takes a
   // rule equal to the stored one unchecked (#756); the schema of the update
   // must not refuse it first (no `maxLength` there).
@@ -552,7 +552,8 @@ test('the value lists of the schemas are the constants the handlers read', () =>
   }
   assert.equal(VALID_SOURCES, fields.VALID_SOURCES, 'the route reads the one list');
   const source = spec.paths['/api/v1/calendar'].get.parameters.find((/** @type {any} */ p) => p.name === 'source');
-  assert.equal(source.schema.enum, undefined, 'another source is ignored, not refused');
+  assert.deepEqual(source.schema.enum, fields.VALID_SOURCES, 'the documented sources are the list the route reads');
+  assert.deepEqual(source['x-accepts'], { type: 'string' }, 'another source is ignored, not refused (#3035)');
   for (const value of fields.VALID_SOURCES) assert.match(source.description, new RegExp(`\`${value}\``));
   assert.deepEqual(validateCalendarName('x'.repeat(fields.CALENDAR_NAME_MAX + 1)).params, { limit: fields.CALENDAR_NAME_MAX });
   assert.equal(validateCalendarName('x'.repeat(fields.CALENDAR_NAME_MAX)).error, null);

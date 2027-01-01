@@ -6,6 +6,7 @@
 
 import express from 'express';
 import * as db from '../../db.js';
+import { withTx } from '../../db/tx.ts';
 import * as v from '../../api/formats.ts';
 import { defaultVisibilityFor } from './visibility-defaults.js';
 import {
@@ -34,19 +35,26 @@ function reportWritable(reportId, viewer) {
 }
 
 // GET /labs?user_id=&from=&to=
-router.get('/labs', validateRequest(), (req, res) => {
-  const viewer   = viewerId(req);
-  const personId = req.query.user_id ? parseInt(req.query.user_id, 10) : null;
+/**
+ * The rows of GET /labs; also read by GET /summary (summary.ts).
+ * @param {number} viewer
+ * @param {any} query
+ */
+export function listLabReports(viewer, query) {
+  const personId = query.user_id ? parseInt(query.user_id, 10) : null;
   const clause   = careAwareClause('r', viewer, personId);
   const params   = [...clause.params];
   let sql = `SELECT r.* FROM health_lab_reports r WHERE ${clause.sql}`;
 
-  if (req.query.from) { sql += ' AND r.report_date >= ?'; params.push(String(req.query.from)); }
-  if (req.query.to)   { sql += ' AND r.report_date <= ?'; params.push(String(req.query.to)); }
+  if (query.from) { sql += ' AND r.report_date >= ?'; params.push(String(query.from)); }
+  if (query.to)   { sql += ' AND r.report_date <= ?'; params.push(String(query.to)); }
   sql += ' ORDER BY r.report_date DESC, r.id DESC';
 
-  const reports = db.get().prepare(sql).all(...params).map(attachResults);
-  res.json({ data: reports });
+  return db.get().prepare(sql).all(...params).map(attachResults);
+}
+
+router.get('/labs', validateRequest(), (req, res) => {
+  res.json({ data: listLabReports(viewerId(req), req.query) });
 });
 
 // GET /labs/:id
@@ -125,7 +133,7 @@ router.post('/labs', validateRequest(), (req, res) => {
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
 
-  const tx = db.get().transaction(() => {
+  const reportId = withTx(db.get(), () => {
     const rep = insertReport.run(owner.ownerId, reportDate.value, labName.value, note.value,
       b.visibility || defaultVisibilityFor(db.get(), owner.ownerId, 'labs'));
     const reportId = rep.lastInsertRowid;
@@ -134,7 +142,6 @@ router.post('/labs', validateRequest(), (req, res) => {
     }
     return reportId;
   });
-  const reportId = tx();
 
   const report = attachResults(db.get().prepare('SELECT * FROM health_lab_reports WHERE id = ?').get(reportId));
   res.status(201).json({ data: report });

@@ -4,12 +4,15 @@
  * Abhängigkeiten: tsdav, server/db.js
  */
 
-import { runExternalJob } from '../utils/restore-state.js';
+import { endFollowOnContradictingDate, followContactBirthday } from './birthdays.js';
+import { runExternalJob, SKIPPED_FOR_RESTORE } from '../utils/restore-state.js';
+import { runSerialized } from '../utils/sync-lock.js';
 import { createLogger } from '../logger.js';
 const log = createLogger('CardDAV');
 
 import * as db from '../db.js';
-import { composeDisplayName, normalizeNameParts } from '../../public/utils/contact-name.js';
+import { withTx } from '../db/tx.ts';
+import { composeDisplayName, normalizeNameParts } from '../../public/shared/contact-name.ts';
 import { toE164, defaultCountryFromConfig } from '../utils/phone.js';
 import { mayChangeContactEmails } from './contact-identity.js';
 import { sameCredentialOrigin } from '../utils/credential-origin.js';
@@ -63,7 +66,7 @@ function splitVCardValue(value, separator) {
 
 /**
  * Erkennt Quoted-Printable-Transfer-Encoding (vCard 2.1) in den Property-
- * Parametern. Spiegelt public/utils/vcard.js#isQuotedPrintable.
+ * Parametern. Spiegelt public/utils/vcard.ts#isQuotedPrintable.
  * @param {Array<string>} params
  */
 function isQuotedPrintableParams(params) {
@@ -72,7 +75,7 @@ function isQuotedPrintableParams(params) {
 
 /**
  * Liest den CHARSET-Parameter (Default 'utf-8').
- * Spiegelt public/utils/vcard.js#charsetOf.
+ * Spiegelt public/utils/vcard.ts#charsetOf.
  * @param {Array<string>} params
  */
 function charsetOfParams(params) {
@@ -88,7 +91,7 @@ function charsetOfParams(params) {
  * "ş" (C5 9F) korrekt, statt buchstaeblich als "=C4=B1" zu erscheinen.
  * Soft-Line-Breaks (`=` am Zeilenende) werden zuvor entfernt; unbekanntes
  * Charset faellt auf UTF-8 zurueck. Spiegelt
- * public/utils/vcard.js#decodeQuotedPrintable.
+ * public/utils/vcard.ts#decodeQuotedPrintable.
  */
 function decodeQuotedPrintable(value, charset) {
   const joined = String(value == null ? '' : value).replace(/=\r?\n/g, '');
@@ -108,6 +111,29 @@ function decodeQuotedPrintable(value, charset) {
   } catch {
     return new TextDecoder('utf-8').decode(octets);
   }
+}
+
+/**
+ * DER BILDTYP EINER vCARD-3-PHOTO-ZEILE, GEGEN DIE ALLOWLIST (#2128).
+ *
+ * `TYPE=` kommt in jeder Schreibweise vor, die Exporteure sich gedacht haben:
+ * `TYPE=JPEG`, `TYPE=jpg`, `TYPE=image/jpeg`. Hier stand
+ * `image/${TYPE-Wert}` - aus `TYPE=image/jpeg` wurde damit
+ * `image/image/jpeg`, und das Foto war als data-URL unbrauchbar.
+ *
+ * Ein unbekannter Typ wird NICHT durchgelassen, sondern faellt auf jpeg
+ * zurueck: der Wert wandert in ein `data:`-Praefix, und was dort steht,
+ * bestimmt, wie ein Browser die Bytes liest.
+ *
+ * @param {string[]} params Die Parameter der PHOTO-Zeile
+ * @returns {string} Ein MIME-Typ von der Allowlist
+ */
+function photoMimeFromType(params) {
+  const raw = (params.find(p => /^TYPE=/i.test(p)) || '').replace(/^TYPE=/i, '').trim().toLowerCase();
+  const bare = raw.replace(/^image\//, '');
+  /** @type {Record<string, string>} */
+  const ALLOWED = { jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+  return ALLOWED[bare] || 'image/jpeg';
 }
 
 /**
@@ -136,7 +162,7 @@ function parseVCard(vCardText) {
     website: null,
     birthday: null,
     birthdayYearUnknown: false,
-    photo: null,
+    photo: /** @type {string | null} */ (null),
     nickname: null,
     notes: null,
     categories: null,
@@ -157,7 +183,10 @@ function parseVCard(vCardText) {
     const fullKey = line.substring(0, colonIndex);
     // Parse property and parameters
     const [prop, ...params] = fullKey.split(';');
-    const property = prop.toUpperCase();
+    // Eine Gruppe vor dem Namen (RFC 6350 3.3, `item1.EMAIL`) gehoert nicht zum
+    // Namen: Apple und Google haengen so ihr X-ABLabel an einen Wert.
+    // Verhaltensgleich zu public/utils/vcard.ts#PROPERTY_GROUP.
+    const property = prop.replace(/^[a-z0-9-]+\./i, '').toUpperCase();
 
     let value = line.substring(colonIndex + 1).trim();
 
@@ -251,9 +280,13 @@ function parseVCard(vCardText) {
       }
 
       case 'PHOTO':
-        // Handle base64 encoded photos
+        // vCard 3: ENCODING=BASE64 → normalise to data URL.
         if (params.some(p => p.toUpperCase().includes('ENCODING=BASE64') || p.toUpperCase().includes('ENCODING=B'))) {
-          // Photo might span multiple lines in old vCard format
+          vcard.photo = `data:${photoMimeFromType(params)};base64,${value}`;
+        } else if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(value)) {
+          // Dieselbe Allowlist wie vCard 3 (photoMimeFromType): SVG, bmp oder
+          // heic werden nicht gespeichert.
+          // vCard 4: PHOTO:data:image/jpeg;base64,…
           vcard.photo = value;
         }
         break;
@@ -335,7 +368,7 @@ function yearlessBirthday(month, day) {
  * MIT UHRZEIT: vCard 3.0 erlaubt `VALUE=date-time` (RFC 2426 3.1.5,
  * `1953-10-15T23:10:00Z`), vCard 4 `date-and-or-time` (RFC 6350 6.2.5,
  * `19531015T231000Z`). Es zaehlt das Datum, wie es dasteht.
- * Spiegel: public/utils/vcard.js#parseBirthdayValue.
+ * Spiegel: public/utils/vcard.ts#parseBirthdayValue.
  * @param {string} value - Birthday value from vCard
  * @param {Array<string>} [params] - Property parameters
  * @returns {{ date: string, yearUnknown: boolean }|null} ISO date (YYYY-MM-DD) or null
@@ -478,7 +511,7 @@ async function testConnection(cardavUrl, username, password) {
  * @param {string} password - Password
  * @returns {Promise<Object>} { accountId, addressbooks }
  */
-async function addAccount(name, cardavUrl, username, password) {
+async function addAccount(name, cardavUrl, username, password, { assertStillAllowed = () => {} } = {}) {
   try {
     // Validate inputs
     if (!name || !cardavUrl || !username || !password) {
@@ -487,6 +520,9 @@ async function addAccount(name, cardavUrl, username, password) {
 
     // Test connection first
     const { addressbooks } = await testConnection(cardavUrl, username, password);
+    // Die Gates der Route (Admin, Modul) gelten am Schreiben (#2947); ab hier
+    // kein await mehr bis zum Anlegen.
+    assertStillAllowed();
 
     // Check for duplicate
     const existing = db.get().prepare(
@@ -667,60 +703,98 @@ function deleteAccount(accountId) {
 // Addressbook Discovery & Selection
 // --------------------------------------------------------
 
+/** Das Konto verschwand, waehrend seine Adressbuecher abgefragt wurden (#2947). */
+class CardDAVAccountGoneError extends Error {
+  /** @param {number} accountId */
+  constructor(accountId) { super(`Account ${accountId} not found.`); this.name = 'CardDAVAccountGoneError'; }
+}
+
+/**
+ * Die gespeicherten Adressbuecher eines Kontos, in der Form von discoverAddressbooks().
+ * @param {ReturnType<typeof db.get>} database
+ * @param {number} accountId
+ */
+function storedAddressbooks(database, accountId) {
+  return database.prepare(`
+    SELECT id, addressbook_url AS url, addressbook_name AS name, enabled
+    FROM carddav_addressbook_selection WHERE account_id = ?
+  `).all(accountId).map((/** @type {any} */ row) => ({ id: row.id, url: row.url, name: row.name, enabled: row.enabled === 1 }));
+}
+
 /**
  * Discover addressbooks for an account (refresh from server)
  * @param {number} accountId - Account ID
  * @returns {Promise<Array<Object>>} Array of addressbook objects
  */
-async function discoverAddressbooks(accountId) {
+async function discoverAddressbooks(accountId, { assertStillAllowed = () => {} } = {}) {
   try {
-    const account = db.get().prepare('SELECT * FROM carddav_accounts WHERE id = ?').get(accountId);
+    const database = db.get();
+    const account = database.prepare('SELECT * FROM carddav_accounts WHERE id = ?').get(accountId);
     if (!account) {
       throw new Error(`Account ${accountId} not found.`);
     }
 
     const { addressbooks } = await testConnection(account.carddav_url, account.username, account.password);
 
-    // UPSERT into carddav_addressbook_selection
-    const result = [];
-    for (const abook of addressbooks) {
-      const abookName = calendarDisplayName(abook.displayName, 'Unnamed Addressbook');
-
-      // Check if exists
-      const existing = db.get().prepare(`
-        SELECT id, enabled FROM carddav_addressbook_selection
-        WHERE account_id = ? AND addressbook_url = ?
-      `).get(accountId, abook.url);
-
-      if (existing) {
-        // Update name only (preserve enabled state)
-        db.get().prepare(`
-          UPDATE carddav_addressbook_selection
-          SET addressbook_name = ?
-          WHERE id = ?
-        `).run(abookName, existing.id);
-
-        result.push({
-          id: existing.id,
-          url: abook.url,
-          name: abookName,
-          enabled: existing.enabled === 1
-        });
-      } else {
-        // Insert new (enabled by default)
-        const insertResult = db.get().prepare(`
-          INSERT INTO carddav_addressbook_selection (account_id, addressbook_url, addressbook_name, enabled)
-          VALUES (?, ?, ?, 1)
-        `).run(accountId, abook.url, abookName);
-
-        result.push({
-          id: insertResult.lastInsertRowid,
-          url: abook.url,
-          name: abookName,
-          enabled: true
-        });
+    // NACH DEM AWAIT NOCH EINMAL (#2947): waehrend der Abfrage kann das Konto
+    // geloescht oder auf einen anderen Server umgestellt worden sein. Geloescht:
+    // dieselbe Antwort wie vorher ("nicht gefunden") statt eines Fremdschluessel-
+    // fehlers. Umgestellt: die Liste stammt vom alten Server und wird nicht
+    // gespeichert; es bleibt, was fuer das Konto schon gespeichert ist.
+    const result = withTx(database, () => {
+      // Die Gates der Route (Admin, Modul) gelten am Schreiben (#2947).
+      assertStillAllowed();
+      const current = database.prepare('SELECT carddav_url, username, password FROM carddav_accounts WHERE id = ?').get(accountId);
+      if (!current) throw new CardDAVAccountGoneError(accountId);
+      if (current.carddav_url !== account.carddav_url || current.username !== account.username
+          || current.password !== account.password) {
+        log.info(`Account ${accountId} changed during discovery - the result of the old server is not stored.`);
+        return null;
       }
-    }
+
+      // UPSERT into carddav_addressbook_selection
+      const stored = [];
+      for (const abook of addressbooks) {
+        const abookName = calendarDisplayName(abook.displayName, 'Unnamed Addressbook');
+
+        // Check if exists
+        const existing = database.prepare(`
+          SELECT id, enabled FROM carddav_addressbook_selection
+          WHERE account_id = ? AND addressbook_url = ?
+        `).get(accountId, abook.url);
+
+        if (existing) {
+          // Update name only (preserve enabled state)
+          database.prepare(`
+            UPDATE carddav_addressbook_selection
+            SET addressbook_name = ?
+            WHERE id = ?
+          `).run(abookName, existing.id);
+
+          stored.push({
+            id: existing.id,
+            url: abook.url,
+            name: abookName,
+            enabled: existing.enabled === 1
+          });
+        } else {
+          // Insert new (enabled by default)
+          const insertResult = database.prepare(`
+            INSERT INTO carddav_addressbook_selection (account_id, addressbook_url, addressbook_name, enabled)
+            VALUES (?, ?, ?, 1)
+          `).run(accountId, abook.url, abookName);
+
+          stored.push({
+            id: insertResult.lastInsertRowid,
+            url: abook.url,
+            name: abookName,
+            enabled: true
+          });
+        }
+      }
+      return stored;
+    });
+    if (!result) return storedAddressbooks(database, accountId);
 
     log.info(`Discovered ${addressbooks.length} addressbooks for account ${accountId}.`);
 
@@ -776,11 +850,11 @@ function toggleAddressbook(addressbookId, enabled) {
  * Der Sync als Job, der nach aussen schreibt: waehrend eines Restores beginnt
  * er nicht, und ein laufender wird abgewartet (Codex-Befund in #1431).
  */
-function sync() {
-  return runExternalJob(() => runCarddavSync());
+function sync(options = {}) {
+  return runExternalJob(() => runCarddavSync(options));
 }
 
-async function runCarddavSync() {
+async function runCarddavSync(options = {}) {
   const accounts = getAllAccounts();
 
   if (accounts.length === 0) {
@@ -793,8 +867,10 @@ async function runCarddavSync() {
 
   for (const account of accounts) {
     try {
-      const { synced } = await syncAccount(account.id);
-      syncedContacts += synced;
+      const result = await syncAccount(account.id, options);
+      // Ein Restore begann, waehrend der Lauf am Riegel des Kontos wartete.
+      if (result === SKIPPED_FOR_RESTORE) continue;
+      syncedContacts += result.synced;
       successfulAccounts++;
     } catch (err) {
       // syncAccount loggt bereits; hier nur weitermachen statt abbrechen.
@@ -814,8 +890,9 @@ async function runCarddavSync() {
  * Kontakte (Treffer über E-Mail/Telefon) und hängt ihnen eine `carddav_uid` an.
  * Solche Kontakte (`carddav_origin = 'merged'`) tragen lokal gepflegte Daten, die
  * remote nie existiert haben, und werden deshalb nur **entkoppelt** statt gelöscht —
- * sie bleiben als rein lokale Kontakte bestehen. Nur rein aus CardDAV entstandene
- * Kontakte (`'remote'`) werden wirklich gelöscht.
+ * sie bleiben als rein lokale Kontakte bestehen. Dasselbe gilt für den Kontakt eines
+ * Kontos (`family_user_id`), gleich welcher Herkunft. Nur rein aus CardDAV entstandene
+ * Kontakte (`'remote'`) ohne Konto werden wirklich gelöscht.
  *
  * Bestandskontakte aus der Zeit vor Migration v89 tragen 'merged' und werden damit
  * bewusst konservativ behandelt: ihre Herkunft ist nicht mehr rekonstruierbar.
@@ -832,7 +909,7 @@ async function runCarddavSync() {
  */
 export function pruneRemovedContacts(database, accountId, addressbookUrl, seenUids) {
   const local = database.prepare(`
-    SELECT id, carddav_uid, carddav_origin FROM contacts
+    SELECT id, carddav_uid, carddav_origin, family_user_id FROM contacts
     WHERE carddav_account_id = ? AND carddav_addressbook_url = ? AND carddav_uid IS NOT NULL
   `).all(accountId, addressbookUrl);
 
@@ -861,7 +938,8 @@ export function pruneRemovedContacts(database, accountId, addressbookUrl, seenUi
   for (const contact of stale) {
     // Alles außer einem nachweislich rein remote entstandenen Kontakt wird nur
     // entkoppelt — im Zweifel lieber eine Karteileiche als verlorene Nutzerdaten.
-    if (contact.carddav_origin === 'remote') {
+    // Der Kontakt eines Kontos (`family_user_id`) bleibt immer bestehen.
+    if (contact.carddav_origin === 'remote' && !contact.family_user_id) {
       del.run(contact.id);
       deleted++;
     } else {
@@ -876,14 +954,30 @@ export function pruneRemovedContacts(database, accountId, addressbookUrl, seenUi
 /**
  * Sync all enabled addressbooks for an account
  * @param {number} accountId - Account ID
+ * @param {{ createClient?: Function }} [options] - createClient setzen nur Tests
  * @returns {Promise<Object>} { synced, errors }
  */
-async function syncAccount(accountId) {
+function syncAccount(accountId, { createClient = createCardDAVClient } = {}) {
   // Use mock if set (for testing)
   if (_syncAccountMock) {
     return _syncAccountMock(accountId);
   }
 
+  // Ein Lauf je Konto, nie zwei gleichzeitig (#2943). Der Prune loescht, was
+  // in der Liste DIESES Laufs fehlt: lief ein zweiter Lauf (Stundenlauf und
+  // "Jetzt synchronisieren") dazwischen und importierte einen Kontakt, den der
+  // Server inzwischen hat, raeumte der erste ihn mit seiner aelteren Liste
+  // wieder ab, samt allem, was an der Zeile hing. Ein Aufruf waehrend eines
+  // Laufs wartet auf genau einen Nachlauf; waehrend eines Restores beginnt
+  // keiner (SKIPPED_FOR_RESTORE, server/utils/sync-lock.js).
+  return runSerialized(`carddav:${accountId}`, 'sync', () => runSyncAccount(accountId, createClient));
+}
+
+/**
+ * @param {number} accountId
+ * @param {Function} createClient
+ */
+async function runSyncAccount(accountId, createClient) {
   try {
     const account = db.get().prepare('SELECT * FROM carddav_accounts WHERE id = ?').get(accountId);
     if (!account) {
@@ -892,8 +986,9 @@ async function syncAccount(accountId) {
 
     log.info(`Syncing CardDAV account ${accountId} ("${account.name}")...`);
 
-    // Create tsdav client
-    const client = await createCardDAVClient(account);
+    // Create tsdav client (`createClient` setzen nur Tests: ohne ihn spricht
+    // tsdav HTTP mit dem Server)
+    const client = await createClient(account);
 
     // Get enabled addressbooks for this account
     const enabledAddressbooks = db.get().prepare(`
@@ -1072,7 +1167,8 @@ async function fetchVCardsResilient(client, addressBook) {
  */
 async function syncAddressbook(accountId, addressbookUrl, client = null, serverAddressbook = null) {
   try {
-    const account = db.get().prepare('SELECT * FROM carddav_accounts WHERE id = ?').get(accountId);
+    const conn = db.get();
+    const account = conn.prepare('SELECT * FROM carddav_accounts WHERE id = ?').get(accountId);
     if (!account) {
       throw new Error(`Account ${accountId} not found.`);
     }
@@ -1102,6 +1198,19 @@ async function syncAddressbook(accountId, addressbookUrl, client = null, serverA
       // festhalten kann - im Log allein sieht sie niemand (#534).
       const label = calendarDisplayName(serverAddressbook?.displayName, addressbookUrl);
       return { synced: 0, errors: 1, errorMessage: `${label}: ${err.message}` };
+    }
+
+    // Die Auswahl wurde vor dem Abruf gelesen; waehrend er lief, kann jemand
+    // das Adressbuch abgeschaltet oder das Konto geloescht haben (#2943). Ab
+    // hier laeuft der Abgleich ohne weiteres Warten bis zum Prune, also gilt
+    // die Auswahl, wie sie jetzt steht.
+    const stillSelected = conn.prepare(`
+      SELECT 1 FROM carddav_addressbook_selection
+      WHERE account_id = ? AND addressbook_url = ? AND enabled = 1
+    `).get(accountId, addressbookUrl);
+    if (!stillSelected) {
+      log.debug(`Addressbook ${addressbookUrl} was switched off during the fetch, skipping.`);
+      return { synced: 0, errors: 0, deleted: 0, decoupled: 0 };
     }
 
     let synced = 0;
@@ -1405,13 +1514,17 @@ function updateContact(contactId, vcard, fillAll = false) {
   maybeUpdate('notes', 'notes', vcard.notes);
   maybeUpdate('categories', 'category', resolvedCategory);
 
-  if (updates.length === 0) return;
+  const conn = db.get();
+  if (fillAll) endFollowOnContradictingDate(conn, contactId, vcard);
+  if (updates.length > 0) {
+    values.push(contactId);
+    conn.prepare(`
+      UPDATE contacts SET ${updates.join(', ')} WHERE id = ?
+    `).run(...values);
+  }
 
-  values.push(contactId);
-
-  db.get().prepare(`
-    UPDATE contacts SET ${updates.join(', ')} WHERE id = ?
-  `).run(...values);
+  // Whatever date the contact holds now reaches its imported birthday (#2124).
+  followContactBirthday(conn, contactId);
 }
 
 /**
@@ -1451,12 +1564,33 @@ function updateContactMultiValues(contactId, vcard) {
   const primaryKeys = (rows, key) => new Set(rows.filter((r) => r.is_primary).map(key));
   const without     = (list, taken, key) => (list ?? []).filter((e) => !taken.has(key(e)));
 
+  // Der vCard-Import und das Formular benennen Hauptnummer und Hauptadresse
+  // anders als die Karte (`home` gegen `home,voice`). Steht der Wert dort unter
+  // keiner gleichen Bezeichnung, ist EIN Eintrag mit ihm derselbe: der
+  // wortgleiche, sonst der erste in anderer Schreibweise. Nur einer - eine Nummer
+  // unter zwei Bezeichnungen behaelt die zweite. Was hier als derselbe gilt, wird
+  // nicht gespeichert, deshalb enger als beim Finden des Kontakts: E.164 nur fuer
+  // Ziffern und Trennzeichen, denn toE164 laesst eine Durchwahl und Buchstaben fallen.
+  const defaultCountry = defaultCountryFromConfig(conn) ?? undefined;
+  const samePhone = (/** @type {string} */ value) =>
+    (/^[+\d\s\-/.()[\]]+$/.test(value) ? toE164(value, defaultCountry) : null) ?? value;
+  const sameEmail = (/** @type {string} */ value) => value.toLowerCase();
+  /** @typedef {{ label?: string | null, value: string, is_primary?: number }} LabelledValue */
+  const withoutPrimary = (/** @type {LabelledValue[]} */ rows, /** @type {LabelledValue[]} */ list, /** @type {(value: string) => string} */ spelling) =>
+    rows.filter((r) => r.is_primary).reduce((rest, primary) => {
+      const other = rest.filter((e) => keyOf(e) !== keyOf(primary));
+      if (other.length < rest.length) return other;
+      const exact = rest.findIndex((e) => e.value === primary.value);
+      const same = exact !== -1 ? exact : rest.findIndex((e) => spelling(e.value) === spelling(primary.value));
+      return rest.filter((_, i) => i !== same);
+    }, list ?? []);
+
   const incoming = {
     ...vcard,
-    phones:    without(vcard.phones,    primaryKeys(phones, keyOf),           keyOf),
+    phones:    withoutPrimary(phones, vcard.phones, samePhone),
     emails:    emailsLocked
       ? emails.filter((r) => !r.is_primary)
-      : without(vcard.emails,    primaryKeys(emails, keyOf),           keyOf),
+      : withoutPrimary(emails, vcard.emails, sameEmail),
     addresses: without(vcard.addresses, primaryKeys(addresses, addressKeyOf), addressKeyOf),
   };
 
@@ -1474,7 +1608,7 @@ function updateContactMultiValues(contactId, vcard) {
     return;
   }
 
-  const transaction = conn.transaction(() => {
+  withTx(conn, () => {
     // Delete non-primary entries
     conn.prepare('DELETE FROM contact_phones WHERE contact_id = ? AND is_primary = 0').run(contactId);
     if (!emailsLocked) conn.prepare('DELETE FROM contact_emails WHERE contact_id = ? AND is_primary = 0').run(contactId);
@@ -1483,8 +1617,6 @@ function updateContactMultiValues(contactId, vcard) {
     // Insert new entries from vCard
     insertContactMultiValues(contactId, emailsLocked ? { ...incoming, emails: [] } : incoming);
   });
-
-  transaction();
 }
 
 /**
@@ -1571,6 +1703,7 @@ export {
 
   // Addressbook Discovery
   discoverAddressbooks,
+  CardDAVAccountGoneError,
   toggleAddressbook,
 
   // Contact Sync

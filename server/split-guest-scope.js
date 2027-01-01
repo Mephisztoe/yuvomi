@@ -31,10 +31,10 @@
 
 /**
  * Konto-Routen, die ein Gast mit Sitzung braucht. Mehr ruft der Gast-Client
- * nicht: die schmale Navigation (public/router.js, `navItems`) fuehrt nur zu
+ * nicht: die schmale Navigation (public/shell/router/nav-items.ts) fuehrt nur zu
  * den geteilten Ausgaben, Einstellungen erreicht er nicht.
  *
- *   - `GET /auth/me` startet die App: der Auth-Guard in public/router.js fragt
+ *   - `GET /auth/me` startet die App: der Auth-Guard in utils/router-navigate.ts fragt
  *     sie als erstes. Sie liefert die EIGENE Zeile, die Namensliste des
  *     Haushalts ist fuer einen Gast leer (`initialsRoster`).
  *   - `POST /auth/logout` beendet die eigene Sitzung.
@@ -46,13 +46,14 @@
  *
  * Bewusst NICHT darin: die Kontoliste und jede Verwaltung fremder Konten,
  * Tokens, Einladungen, Geraete, OIDC-Verknuepfung, Profil (E-Mail und Telefon
- * eines Gasts sind Sache des Gruppenverwalters, routes/split-expenses.js) und
+ * eines Gasts sind Sache des Gruppenverwalters, routes/split-expenses/) und
  * die Selbstbedienung an Passwort, Sitzungen und zweitem Faktor - fuer keine
  * davon gibt es im Gast-Client eine Oberflaeche. Das Passwort eines Gasts
  * setzt der Verwalter seiner Gruppe neu.
  */
 const SPLIT_GUEST_SESSION_ROUTES = [
   ['GET', '/auth/me'],
+  ['GET', '/auth/me/sign-in-changes'],
   ['POST', '/auth/logout'],
   ['POST', '/auth/changelog-seen'],
 ];
@@ -69,6 +70,9 @@ const SPLIT_GUEST_SESSION_ROUTES = [
  */
 const AUTH_PUBLIC_ROUTES = [
   ['POST', '/auth/login'],
+  ['GET', '/auth/passkeys/config'],
+  ['POST', '/auth/passkeys/login/options'],
+  ['POST', '/auth/passkeys/login/verify'],
   ['POST', '/auth/2fa/verify'],
   ['POST', '/auth/setup'],
   ['GET', '/auth/oidc/config'],
@@ -90,7 +94,7 @@ export const SPLIT_GUEST_AUTH_ROUTES = Object.freeze(
  * Darf ein Ausgaben-Gast diesen Pfad mit dieser Methode erreichen?
  *
  * Die geteilten Ausgaben ganz, mit jeder Methode - welche Gruppe er darin
- * sieht, entscheidet routes/split-expenses.js. Von `/auth` nur die Liste oben.
+ * sieht, entscheidet routes/split-expenses/. Von `/auth` nur die Liste oben.
  * `/version` und `/changelog` stehen nicht hier: server/index.js beantwortet
  * sie fuer jedes Konto VOR dem Gast-Gate, ein Eintrag waere toter Code.
  *

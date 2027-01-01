@@ -2,10 +2,91 @@ import { op, jsonBody, idParam, withCaseReasons } from '../helpers.js';
 import { PASSWORD_MAX } from '../../services/auth-fields.js';
 
 const TOO_MANY = { description: 'Too many attempts' };
+/** Counted per address and, across addresses, per account (server/auth/limits.ts). */
+const TOO_MANY_ACCOUNT = { description: 'Too many attempts from this address, or for this account from any address. The limit of an account ends after 15 minutes at the latest.' };
 const SCHEMA_REFUSAL = 'or the request does not match the documented schema (`reason: "validation"` with the fields)';
 
-export function authPaths() {
-  return withCaseReasons('auth', CASE_REASONS, {
+/**
+ * The host helper accepts OpenAPI objects at runtime; its inferred defaults are null.
+ * @typedef {{summary:string,tag:string,auth:boolean,stateChanging:boolean,description:string,requestBody?:object,params?:object[],responses:Record<string,object>}} PasskeyOperation
+ */
+const passkeyOp = /** @type {(options:PasskeyOperation)=>ReturnType<typeof op>} */ (/** @type {unknown} */ (op));
+
+/** `/api/v1/auth/passkeys/config` to `/api/v1/auth/passkeys/login/verify`. */
+function authPasskeyPaths() {
+  return {
+    '/api/v1/auth/passkeys/config': {
+      get: passkeyOp({ summary: "Read passkey availability", tag: 'Auth', auth: false, stateChanging: false,
+        description: "Returns enabled and login_enabled; no sign-in or configured origin is required to read availability.",
+        responses: { 200: { description: "Availability in data" }, 403: { description: "Device or token restriction" }, 500: { description: "Configuration lookup failed" } },
+      }),
+    },
+    '/api/v1/auth/passkeys': {
+      get: passkeyOp({ summary: "List your own passkeys", tag: 'Auth', auth: true, stateChanging: false,
+        description: "Requires a browser session. Returns enabled, enrollment_allowed, second_factor_required and named credentials. browser_session_required (403).",
+        responses: { 200: { description: "Own passkeys in data" }, 401: { description: "Not signed in" }, 403: { description: "Browser, device, guest or token restriction" }, 500: { description: "Credential lookup failed" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/reauth/options': {
+      post: passkeyOp({ summary: "Begin passkey confirmation for the signed-in account", tag: 'Auth', auth: true, stateChanging: true,
+        description: "Requires CSRF and a browser session. Five-minute user-bound challenge; cannot complete anonymous sign-in. Origin or credential restriction; browser_session_required, passkey_reauth_required or passkey_policy (403), passkey_unavailable (409), passkey_failed (400 or 403).",
+        requestBody: jsonBody('#/components/schemas/PasskeyOptionsRequest'),
+        responses: { 200: { description: "Authentication options in data" }, 400: { description: "No usable credential" }, 401: { description: "Not signed in" }, 403: { description: "Origin, browser, account or policy refusal" }, 409: { description: "Passkeys unavailable" }, 429: { description: "Too many attempts" }, 500: { description: "Unexpected authentication failure" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/reauth/verify': {
+      post: passkeyOp({ summary: "Confirm identity without leaving account settings", tag: 'Auth', auth: true, stateChanging: true,
+        description: "Refreshes authenticatedAt and, after MFA, mfaVerifiedAt while preserving identity, session ID and CSRF. Accepts a password or passkey proof. Enter a TOTP or recovery code as well when two-factor authentication is enabled. Origin or credential restriction; browser_session_required, passkey_reauth_required or passkey_policy (403), passkey_unavailable (409), passkey_failed (400 or 403).",
+        requestBody: jsonBody('#/components/schemas/PasskeyReauthenticationRequest'),
+        responses: { 200: { description: "Confirmation accepted" }, 400: { description: "Invalid proof or second factor" }, 401: { description: "Not signed in" }, 403: { description: "Origin, browser, account or policy refusal" }, 409: { description: "Passkeys unavailable" }, 429: TOO_MANY_ACCOUNT, 500: { description: "Unexpected authentication failure" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/register/options': {
+      post: passkeyOp({ summary: "Begin passkey registration", tag: 'Auth', auth: true, stateChanging: true,
+        description: "Requires CSRF and recent browser proof. Origin or credential restriction; browser_session_required, passkey_reauth_required or passkey_policy (403), passkey_unavailable (409), passkey_failed (400 or 403).",
+        requestBody: jsonBody('#/components/schemas/PasskeyOptionsRequest'),
+        responses: { 200: { description: "Registration options in data" }, 400: { description: "Cannot begin registration" }, 401: { description: "Not signed in" }, 403: { description: "Origin, recent proof, account or policy refusal" }, 409: { description: "Passkeys unavailable" }, 500: { description: "Unexpected authentication failure" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/register/verify': {
+      post: passkeyOp({ summary: "Register a passkey for the signed-in account", tag: 'Auth', auth: true, stateChanging: true,
+        description: "Requires CSRF and recent browser proof. Eligibility and recovery handle are checked again after verification. Origin or credential restriction; browser_session_required, passkey_reauth_required or passkey_policy (403), passkey_unavailable (409), passkey_failed (400 or 403).",
+        requestBody: jsonBody('#/components/schemas/PasskeyRegistrationRequest'),
+        responses: { 200: { description: "Passkey registered" }, 400: { description: "Invalid credential or name" }, 401: { description: "Not signed in" }, 403: { description: "Origin, recent proof, account or policy refusal" }, 409: { description: "Passkeys unavailable" }, 500: { description: "Unexpected authentication failure" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/{id}': {
+      delete: passkeyOp({ summary: "Remove your own passkey", tag: 'Auth', auth: true, stateChanging: true,
+        params: [idParam()],
+        description: "Requires CSRF and recent browser proof. Ends other browser sessions and native device credentials; keeps remaining passkeys. browser_session_required and passkey_reauth_required (403); passkey_unavailable (409).",
+        responses: { 200: { description: "data.ok and data.ended (other sessions/devices ended)" }, 400: { description: "Path ID does not match the request schema" }, 401: { description: "Not signed in" }, 403: { description: "Origin, browser or recent proof refusal" }, 404: { description: "Passkey not found" }, 409: { description: "Passkeys unavailable" }, 500: { description: "Removal failed" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/login/options': {
+      post: passkeyOp({ summary: "Begin username-less passkey sign-in", tag: 'Auth', auth: false, stateChanging: false,
+        description: "Requires the configured BASE_URL Origin. Counts every response against a dedicated per-IP limit (at most 20/minute). Anonymous sessions and challenges expire after five minutes; clients can only evict their own anonymous challenges. passkey_unavailable (409), passkey_failed (400 or 403), passkey_policy (403).",
+        requestBody: jsonBody('#/components/schemas/PasskeyOptionsRequest'),
+        responses: { 200: { description: "Discoverable authentication options in data" }, 400: { description: "Cannot begin authentication" }, 403: { description: "Origin, device, token or native sign-in policy refusal" }, 409: { description: "Passkeys unavailable" }, 429: { description: "Too many requests, including successful options requests" }, 500: { description: "Unexpected authentication failure" } },
+      }),
+    },
+    '/api/v1/auth/passkeys/login/verify': {
+      post: passkeyOp({ summary: "Verify passkey sign-in", tag: 'Auth', auth: false, stateChanging: false,
+        description: "Requires the configured BASE_URL Origin and single-use session-bound credential proof. Returns LoginResponse, also when two-factor authentication is enabled, if the passkey was added while it was enabled and the verified result confirms user verification: it then replaces the code. A passkey added before two-factor authentication was enabled returns TwoFactorChallengeResponse. passkey_failed (400 or 403), passkey_unavailable (409), passkey_policy and account_cannot_sign_in (403).",
+        requestBody: jsonBody('#/components/schemas/PasskeyLoginRequest'),
+        responses: { 200: { description: "Sign-in accepted or second factor required", content: {
+          'application/json': { schema: { oneOf: [
+            { $ref: '#/components/schemas/LoginResponse' },
+            { $ref: '#/components/schemas/TwoFactorChallengeResponse' },
+          ] } },
+        } }, 400: { description: "Invalid or expired credential proof" }, 403: { description: "Origin, account or policy refusal" }, 409: { description: "Passkeys unavailable" }, 429: { description: "Too many attempts" }, 500: { description: "Unexpected authentication failure" } },
+      }),
+    },
+  };
+}
+
+/** `/api/v1/auth/login` to `/api/v1/auth/logout-others`. */
+function authSignInPaths() {
+  return {
     '/api/v1/auth/login': {
       post: op({
         summary: 'Login with username and password',
@@ -31,7 +112,7 @@ export function authPaths() {
           400: { $ref: '#/components/responses/BadRequest' },
           401: { $ref: '#/components/responses/Unauthorized' },
           403: { $ref: '#/components/responses/Forbidden' },
-          429: { description: 'Too many attempts' },
+          429: TOO_MANY_ACCOUNT,
           500: { $ref: '#/components/responses/InternalServerError' },
         },
       }),
@@ -54,7 +135,7 @@ export function authPaths() {
           400: { description: 'The body does not match the documented schema, for example a code that is not text or longer than 64 characters (`reason: "validation"`)' },
           401: { description: 'Invalid code, or no pending sign-in' },
           403: { description: 'The account may no longer sign in, for example because it was deactivated in the meantime (`reason: "account_cannot_sign_in"`). No recovery code is spent.' },
-          429: { description: 'Too many attempts' },
+          429: TOO_MANY_ACCOUNT,
           500: { $ref: '#/components/responses/InternalServerError' },
         },
       }),
@@ -75,6 +156,7 @@ export function authPaths() {
           + 'Not active until confirmed via /auth/2fa/enable. Fails with 409 if two-factor is already enabled.',
         responses: {
           200: { description: 'Secret, otpauth URI and QR code' },
+          403: { $ref: '#/components/responses/Forbidden' },
           409: { description: 'Two-factor authentication is already enabled' },
         },
       }),
@@ -90,6 +172,7 @@ export function authPaths() {
         responses: {
           200: { description: 'Recovery codes' },
           400: { description: `Invalid code, ${SCHEMA_REFUSAL}` },
+          403: { $ref: '#/components/responses/Forbidden' },
           409: { description: 'No pending setup, or already enabled' },
           429: TOO_MANY,
         },
@@ -108,7 +191,7 @@ export function authPaths() {
         responses: {
           200: { description: 'New two-factor state' },
           400: { description: `Invalid code, ${SCHEMA_REFUSAL}` },
-          429: TOO_MANY,
+          429: TOO_MANY_ACCOUNT,
           403: { description: 'The household requires two-factor authentication' },
           409: { description: 'Two-factor authentication is not enabled' },
         },
@@ -125,7 +208,7 @@ export function authPaths() {
         responses: {
           200: { description: 'New recovery codes' },
           400: { description: `Invalid code, ${SCHEMA_REFUSAL}` },
-          429: TOO_MANY,
+          429: TOO_MANY_ACCOUNT,
           409: { description: 'Two-factor authentication is not enabled' },
         },
       }),
@@ -181,6 +264,12 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+/** `/api/v1/auth/oidc/config` to `/api/v1/auth/oidc/link/start`. */
+function authOidcPaths() {
+  return {
     '/api/v1/auth/oidc/config': {
       get: op({
         summary: 'Get sign-in availability',
@@ -228,6 +317,7 @@ export function authPaths() {
           + 'Two or more matching accounts redirect to /login?error=oidc_email_ambiguous; a single matching member account that has a password redirects to /login?error=oidc_link_required, and that member links SSO while signed in (POST /api/v1/auth/oidc/link/start). '
           + 'Neither case creates or links an account, whatever OIDC_ALLOW_SIGNUP says. '
           + 'With OIDC_ALLOW_SIGNUP=false an identity that matches no existing account is redirected to /login?error=oidc_signup_disabled instead of being provisioned. '
+          + 'Before setup (no account exists yet) no account is provisioned either, and the callback redirects to /setup, so the first account stays the administrator created there. '
           + 'A link run started while signed in (POST /api/v1/auth/oidc/link/start) redirects to /settings/personal/account?oidc_linked=1, or on refusal to /settings/personal/account?oidc_link_error=<reason>: `user_gone` (the account no longer exists or can no longer sign in), `already_linked` (the account is linked to another identity), `sub_taken` (the identity is linked to another account).',
         responses: {
           302: { description: 'Redirect to app or login error page' },
@@ -242,11 +332,13 @@ export function authPaths() {
       }),
       delete: op({
         summary: 'Remove the OIDC link of the current account',
+        description: 'Also ends the other browser sessions and the signed-in devices of the account. The current session stays.',
         tag: 'Auth',
         stateChanging: true,
         responses: {
           200: { description: 'The link is removed' },
           401: { $ref: '#/components/responses/Unauthorized' },
+          403: { $ref: '#/components/responses/Forbidden' },
           404: { description: 'The account no longer exists' },
           409: { description: 'Not linked, or the account has no password and would lose its only way in' },
           500: { $ref: '#/components/responses/InternalServerError' },
@@ -258,7 +350,7 @@ export function authPaths() {
         summary: 'Start linking an OIDC account to the current account',
         tag: 'Auth',
         stateChanging: true,
-        description: 'Returns the provider authorization URL for the browser to follow. Deliberately a POST with CSRF protection: as a plain link, a forged request could attach an attacker-owned identity to the signed-in session.',
+        description: 'Returns the provider authorization URL for the browser to follow. Deliberately a POST with CSRF protection: as a plain link, a forged request could attach an attacker-owned identity to the signed-in session. Only a browser session can start it, not an API token.',
         responses: {
           200: { description: 'Authorization URL to follow' },
           404: { description: 'OIDC is not configured' },
@@ -266,6 +358,12 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+/** `/api/v1/auth/setup` to `/api/v1/auth/reset-password/check`. */
+function authSetupAndResetPaths() {
+  return {
     '/api/v1/auth/setup': {
       post: op({
         summary: 'Initial setup: create first admin',
@@ -384,6 +482,12 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+/** `/api/v1/auth/invites` to `/api/v1/auth/invites/accept`. */
+function authInvitePaths() {
+  return {
     '/api/v1/auth/invites': {
       get: op({
         summary: 'List pending invitations',
@@ -477,6 +581,12 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+/** `/api/v1/auth/me` to `/api/v1/auth/me/avatar/gravatar`. */
+function authOwnAccountPaths() {
+  return {
     '/api/v1/auth/me': {
       get: op({
         summary: 'Get current authenticated user',
@@ -491,6 +601,22 @@ export function authPaths() {
           500: { $ref: '#/components/responses/InternalServerError' },
         },
       }),
+    },
+    '/api/v1/auth/me/sign-in-changes': {
+      get: {
+        ...passkeyOp({
+          summary: 'Read your recent sign-in method changes', tag: 'Auth', auth: true, stateChanging: false,
+          description: 'The last 50 changes of the signed-in account, newest first. Requires a browser session.',
+          responses: {
+            200: { description: 'Recent changes', content: {
+              'application/json': { schema: { $ref: '#/components/schemas/SignInChangesResponse' } },
+            } },
+            401: { $ref: '#/components/responses/Unauthorized' },
+            403: { $ref: '#/components/responses/Forbidden' },
+          },
+        }),
+        security: [{ cookieAuth: [] }],
+      },
     },
     '/api/v1/auth/onboarding-seen': {
       post: op({
@@ -527,6 +653,8 @@ export function authPaths() {
           200: { description: 'Password changed; the other sessions and signed-in devices of the account are ended, the calling one stays.' },
           400: { description: `A wrong \`current_password\` (\`reason: "wrong_password"\`), a new password shorter than 8 characters, ${SCHEMA_REFUSAL}` },
           401: { $ref: '#/components/responses/Unauthorized' },
+          403: { $ref: '#/components/responses/Forbidden' },
+          429: { description: 'Too many attempts with a wrong `current_password` for this account; free again after 15 minutes at the latest' },
           500: { $ref: '#/components/responses/InternalServerError' },
         },
       }),
@@ -542,6 +670,7 @@ export function authPaths() {
           200: { description: 'Successful response' },
           400: { $ref: '#/components/responses/BadRequest' },
           401: { $ref: '#/components/responses/Unauthorized' },
+          403: { $ref: '#/components/responses/Forbidden' },
           409: { description: 'The email address already belongs to another account (`reason: "email_in_use"`)' },
           500: { $ref: '#/components/responses/InternalServerError' },
         },
@@ -605,12 +734,19 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+/** `/api/v1/auth/users` to `/api/v1/auth/users/{id}`. */
+function authUserPaths() {
+  return {
     '/api/v1/auth/users': {
       get: op({
         summary: 'List family users',
         tag: 'Auth',
         description: 'Lists every account except wall displays: user administration, and the way clients name a person a record already stores. '
           + 'It is not a picker source: pickers read `GET /api/v1/family/members`. '
+          + '`phone`, `email` and `birth_date` follow the read rights to contacts and calendar, as there. '
           + 'A deactivated account (see `DELETE /api/v1/auth/users/{id}`) stays in this list, sorted after the active ones, '
           + 'with `deactivated_at` set to the moment it was deactivated; the field is `null` for an active account. '
           + 'Within the active and within the deactivated accounts the list follows the household member order (see `GET /api/v1/family/members`): '
@@ -647,6 +783,7 @@ export function authPaths() {
           200: { description: 'User updated' },
           400: { $ref: '#/components/responses/BadRequest' },
           401: { $ref: '#/components/responses/Unauthorized' },
+          403: { $ref: '#/components/responses/Forbidden' },
           404: { description: 'No member with this ID (`reason: "members_member_not_found"`)' },
           409: { description: 'Username already taken' },
           500: { $ref: '#/components/responses/InternalServerError' },
@@ -682,6 +819,7 @@ export function authPaths() {
                   properties: {
                     ok: { type: 'boolean', enum: [true] },
                     outcome: { type: 'string', enum: ['deactivated', 'deleted'] },
+                    open_tasks: { type: 'integer', minimum: 0, description: 'Only after deactivating: the open tasks still assigned to the account that the caller can see.' },
                     traces: {
                       type: 'array',
                       description: 'Columns that reference the account from shared data. Empty when the account was deleted.',
@@ -708,6 +846,50 @@ export function authPaths() {
         },
       }),
     },
+    '/api/v1/auth/users/{id}/reactivate': {
+      post: op({
+        summary: 'Reactivate a deactivated user',
+        operationId: 'reactivateUser',
+        description: 'Brings a deactivated account back as a member and keeps `role: "member"` (even if the account was formerly an administrator). '
+          + 'Nothing that deactivation ended is restored automatically: sessions, API tokens, feed addresses, recovery codes, '
+          + 'push subscriptions, personal notification channels, unsent reminders, open invitations, pairing codes, personal DMS tokens, '
+          + 'outgoing health care grants, and paused pocket-money plans stay as they are, and cancelled money requests stay cancelled. '
+          + 'Incoming care grants where others care for this person remain in place. Existing sign-in credentials (password hash, '
+          + 'passkeys, authenticator secret, and SSO binding) were kept on deactivation and work again right away; an administrator can reset the password '
+          + 'afterwards via `PATCH /api/v1/auth/users/{id}`. Wall displays are managed under `/api/v1/displays` and answer 404 here.',
+        tag: 'Auth',
+        admin: true,
+        stateChanging: true,
+        params: [idParam('id', 'User ID')],
+        responses: {
+          200: {
+            description: 'Account reactivated',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    user: { $ref: '#/components/schemas/User' },
+                  },
+                },
+              },
+            },
+          },
+          400: { $ref: '#/components/responses/BadRequest' },
+          401: { $ref: '#/components/responses/Unauthorized' },
+          403: { $ref: '#/components/responses/Forbidden' },
+          404: { description: 'No member with this ID (`reason: "members_member_not_found"`)' },
+          409: { description: 'The account is already active (`reason: "account_already_active"`)' },
+          500: { $ref: '#/components/responses/InternalServerError' },
+        },
+      }),
+    },
+  };
+}
+
+/** `/api/v1/auth/devices` to `/api/v1/auth/users/{id}/devices/sign-out`. */
+function authDevicePaths() {
+  return {
     '/api/v1/auth/devices': {
       get: op({
         summary: 'List your signed-in devices',
@@ -823,7 +1005,7 @@ export function authPaths() {
     '/api/v1/auth/users/{id}/devices/sign-out': {
       post: op({
         summary: 'Sign a member out of all devices',
-        description: 'Ends the member\'s signed-in devices and browser sessions, for example after a lost phone in a household without passwords. The answer says nothing about what ended: how many devices somebody has stays their own. Integration tokens stay. An administrator signing out themselves keeps the current session.',
+        description: 'Ends the member\'s signed-in devices and browser sessions, for example after a lost phone in a household without passwords. The answer says nothing about what ended: how many devices somebody has stays their own. Integration tokens stay. Calendar feeds that are on get a new address, so subscriptions have to be set up again. An administrator signing out themselves keeps the current session.',
         tag: 'Auth',
         admin: true,
         params: [idParam('id', 'User ID')],
@@ -838,11 +1020,17 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+/** `/api/v1/auth/api-tokens` to `/api/v1/auth/api-tokens/{id}/remove`. */
+function authApiTokenPaths() {
+  return {
     '/api/v1/auth/api-tokens': {
       get: op({ summary: 'List API tokens', tag: 'Auth', admin: true }),
       post: op({
         summary: 'Create API token',
-        description: 'Creates a credential whose creator remains the audit owner. An administrator may select a non-guest family member as its subject; token requests then use that member identity and permissions.',
+        description: 'Needs a signed-in browser session, not a token. Creates a credential whose creator remains the audit owner. An administrator may select a non-guest family member as its subject; token requests then use that member identity and permissions.',
         tag: 'Auth',
         admin: true,
         stateChanging: true,
@@ -894,40 +1082,68 @@ export function authPaths() {
         },
       }),
     },
+  };
+}
+
+export function authPaths() {
+  return withCaseReasons('auth', CASE_REASONS, {
+    ...authPasskeyPaths(),
+    ...authSignInPaths(),
+    ...authOidcPaths(),
+    ...authSetupAndResetPaths(),
+    ...authInvitePaths(),
+    ...authOwnAccountPaths(),
+    ...authUserPaths(),
+    ...authDevicePaths(),
+    ...authApiTokenPaths(),
   });
 }
 
 // #2267: die Gruende, die die Anmelde- und Kontorouten neben `error` senden.
 const INVALID_CODE = '`invalid_code` (400, the code is wrong or expired)';
 const NOT_ENABLED = '`not_enabled` (409, two-factor authentication is not turned on)';
+const HA_REASONS = '`members_ha_user_id_invalid` (400, a Home Assistant user ID is 32 hexadecimal characters), '
+  + '`members_ha_user_id_taken` (409, this Home Assistant user is already bound to another member)';
 const DEACTIVATED_SUBJECT = '`account_deactivated` (400, the chosen account is deactivated)';
 const USERNAME_INVALID = '`members_username_invalid` (400, 3-64 letters, numbers, dots, hyphens or underscores)';
 const USERNAME_TAKEN = '`members_username_taken` (409, another account has this username)';
 const SSO_ONLY_REASONS = '`members_sso_email_required` (400, an account without a password needs an email address), '
   + '`members_sso_email_ambiguous` (400, that email address already belongs to another member)';
+/** @param {string} when */
+const APPOINTS = (when) => `\`browser_session_required\` (403, ${when} needs a signed-in browser session, an API token is refused; a field sent back unchanged is no change)`;
+const ADMIN_SIGN_IN = 'changing the password, SSO only, the Home Assistant binding or the email address of an administrator';
 const CASE_REASONS = {
+  '/api/v1/auth/me/password': { patch: '`browser_session_required` (403, an administrator changes the own password only in a signed-in browser session, an API token is refused)' },
+  '/api/v1/auth/me/profile': { patch: APPOINTS('changing the email address of an administrator') },
+  '/api/v1/auth/me/sign-in-changes': { get: '`browser_session_required` (403, only a signed-in browser session can read sign-in changes)' },
   '/api/v1/auth/login': {
-    post: '`account_cannot_sign_in` (403, the account is deactivated or may not sign in), `password_login_disabled` (403, password login is turned off for this instance)',
+    post: '`account_cannot_sign_in` (403, the account is deactivated or may not sign in), `password_login_disabled` (403, password login is turned off for this instance), `json_required` (403, a browser sent a form; it signs in with JSON)',
   },
-  '/api/v1/auth/2fa/enable': { post: INVALID_CODE },
+  '/api/v1/auth/2fa/enable': { post: `${INVALID_CODE}, `
+    + '`browser_session_required` (403, only a signed-in browser session can set up two-factor authentication, not an API token), '
+    + '`no_pending_setup` (409, no setup was started), `already_enabled` (409, two-factor authentication is already turned on)' },
   // #1909: was die Anmeldeseite und das Konto-Blatt unterscheiden.
   '/api/v1/auth/2fa/verify': { post: '`two_factor_no_pending_sign_in` (401, no sign-in is waiting for a code, or it has expired), `account_cannot_sign_in` (403, the account is deactivated or may not sign in)' },
-  '/api/v1/auth/2fa/setup': { post: '`already_enabled` (409, two-factor authentication is already turned on)' },
-  '/api/v1/auth/oidc/link/start': { post: '`oidc_not_configured` (404, SSO is not set up on this instance), `oidc_already_linked` (409, the account is already linked)' },
-  '/api/v1/auth/oidc/link': { delete: '`oidc_not_linked` (409, the account is not linked), `oidc_password_required` (409, the account has no password, so the link is its only way in), `last_sso_admin` (409, the last administrator linked to SSO cannot unlink while password login is off)' },
+  '/api/v1/auth/2fa/setup': { post: '`browser_session_required` (403, only a signed-in browser session can set up two-factor authentication, not an API token), `already_enabled` (409, two-factor authentication is already turned on)' },
+  '/api/v1/auth/oidc/link/start': { post: '`browser_session_required` (403, only a signed-in browser session can link), `oidc_not_configured` (404, SSO is not set up on this instance), `oidc_already_linked` (409, the account is already linked)' },
+  '/api/v1/auth/oidc/link': { delete: '`browser_session_required` (403, an administrator removes the own link only in a signed-in browser session, an API token is refused), `oidc_not_linked` (409, the account is not linked), `oidc_password_required` (409, the account has no password, so the link is its only way in), `last_sso_admin` (409, the last administrator linked to SSO cannot unlink while password login is off)' },
   '/api/v1/auth/2fa/disable': { post: `${INVALID_CODE}, ${NOT_ENABLED}` },
   '/api/v1/auth/2fa/recovery-codes': { post: `${INVALID_CODE}, ${NOT_ENABLED}` },
   '/api/v1/auth/logout-others': { post: '`browser_session_required` (403, only a signed-in browser session can sign out the other sessions, not an API token)' },
   '/api/v1/auth/setup': { post: '`setup_completed` (403, setup has already been completed)' },
   // #1909: was ein Admin beim Anlegen, Bearbeiten und Einladen eines Mitglieds erreicht.
-  '/api/v1/auth/invites': { post: `${USERNAME_INVALID}, ${USERNAME_TAKEN}` },
-  '/api/v1/auth/users': { post: `${USERNAME_INVALID}, ${USERNAME_TAKEN}, ${SSO_ONLY_REASONS}` },
+  '/api/v1/auth/invites': { post: `${USERNAME_INVALID}, ${USERNAME_TAKEN}, ${APPOINTS('inviting an administrator')}` },
+  '/api/v1/auth/users': { post: `${USERNAME_INVALID}, ${USERNAME_TAKEN}, ${SSO_ONLY_REASONS}, ${HA_REASONS}, ${APPOINTS('creating an administrator')}` },
   '/api/v1/auth/users/{id}': {
-    patch: '`account_deactivated` (400, a deactivated account cannot become an administrator), '
+    patch: `${APPOINTS(`making a member an administrator, or ${ADMIN_SIGN_IN},`)}, `
+      + '`account_deactivated` (400, a deactivated account cannot become an administrator), '
       + '`members_member_not_found` (404, the member no longer exists), '
-      + `${USERNAME_INVALID}, ${USERNAME_TAKEN}, ${SSO_ONLY_REASONS}, `
+      + `${USERNAME_INVALID}, ${USERNAME_TAKEN}, ${SSO_ONLY_REASONS}, ${HA_REASONS}, `
+      + '`members_ha_unlink_no_password` (400, removing the Home Assistant binding would leave an account without a '
+      + 'password with no way in), '
       + '`last_admin` (400, at least one system admin must remain), '
-      + '`last_sso_admin` (400, the last administrator linked to SSO cannot be demoted while password login is off)',
+      + '`last_sso_admin` (400, the last administrator linked to SSO cannot be demoted, or lose its Home Assistant '
+      + 'binding, while password login is off)',
   },
   // #1909: dazu, was das Formular der Seite API-Zugriff erreicht.
   '/api/v1/auth/api-tokens': {
@@ -949,5 +1165,9 @@ const CASE_REASONS = {
   },
   '/api/v1/auth/devices/{id}': { delete: '`session_required` (403, an API token cannot manage a person\'s devices)' },
   '/api/v1/auth/devices/current': { delete: '`device_credential_required` (403, only a signed-in device can sign itself out here)' },
+  '/api/v1/auth/users/{id}/reactivate': {
+    post: '`members_member_not_found` (404, the member no longer exists), '
+      + '`account_already_active` (409, the account is already active)',
+  },
   '/api/v1/auth/users/{id}/devices/sign-out': { post: '`browser_session_required` (403, only a signed-in browser session can do this)' },
 };

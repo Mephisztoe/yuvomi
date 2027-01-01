@@ -85,7 +85,7 @@ One rule, one place, so a future change cannot be forgotten in a copy:
   (`canWriteFor()`, `careAwareClause()`, `writableClause()`) lives in `server/authorize/care.ts`.
   Grants are per person, managed by admins, and every member can read their own.
 - **Invitations:** `INVITE_PRESETS` in `server/authorize/catalog.ts`, default `restricted`, and the
-  invite handler in `server/auth.js`, where a *missing* field means the narrow template so
+  invite handler in `server/auth/routes/invites.ts`, where a *missing* field means the narrow template so
   that an older client cannot invite with full access by accident.
 
 ### What would reopen it
@@ -156,7 +156,7 @@ document visibility SQL into one file, and that file's header records why.
 
 Since phase 2 (B1 to B4) the SQL visibility rules and the module verdict stand in
 `server/authorize/`, and `server/authorize/index.ts` is its one door. Three guards in
-`npm run lint` keep them there (B5): `RIGHTS-SQL` reports a visibility literal in SQL anywhere
+`npm run lint` keep them there (B5): `RIGHTS-SQL` reports a visibility or scope literal in SQL anywhere
 else under `server/`, and the few that stay - a write, never a read - are listed in
 `lint-baseline-reasons.json` with their reason; `RIGHTS-MODULE` fails on a module level
 (`x.modules.y`) compared with `'none'` outside the permission module; and the import rule
@@ -205,7 +205,7 @@ head untouched - and only then did the jump stop, with the task rows still endin
 ### Where the rule lives
 
 - **The construction:** `app-page--full` on the page root, and `is-reading-measure` toggled
-  on that root per view (`public/pages/calendar.js`, `public/pages/tasks.js`).
+  on that root per view (`public/pages/calendar/`, `public/pages/tasks/views/chrome.ts`).
   `.app-page.is-reading-measure` in `public/styles/layout.css` sets the measure, and rows and
   filter rows cap themselves at it; the head reads nothing from it.
 - **The guards** in `test/test-frontend-audit.js`. "EIN Kopf, EINE Breite" recognises the
@@ -277,7 +277,7 @@ in this schema points at `users.id`, and a second table would make every new fea
   valid, so an old record keeps its staff member or guest and still saves. Split expenses are
   the one place guests belong: the candidates are members plus the guests of that group, and
   adding a group member refuses staff only.
-- `server/routes/housekeeping.js` (`createWorkerUser`) - a worker is a `users` row with a
+- `server/routes/housekeeping/workers.ts` (`createWorkerUser`) - a worker is a `users` row with a
   random password, role `member`, family role `other`.
 - `server/services/oidc.js` - the `$oidc$` placeholder: "this account has no password" is a
   state of the column itself, which is the pattern "can sign in" follows.
@@ -396,7 +396,7 @@ tasks move into them, and Housekeeping keeps the helper side (#787). The first s
 
 ### Where the rule lives
 
-- **The model:** migration 165 in `server/db.js` - `schedule_patterns` with `anchor_date` and
+- **The model:** migration 165 (`server/migrations/0165.ts`) - `schedule_patterns` with `anchor_date` and
   `cycle_length`, `schedule_pattern_days` for the ordered cycle, `schedule_overrides` for a
   single day. Described under "Schedule" in [SPEC.md](SPEC.md).
 - **The arithmetic, once:** `cyclePosition()` and `resolveEntries()` in
@@ -407,7 +407,7 @@ tasks move into them, and Housekeeping keeps the helper side (#787). The first s
   switch off; it does not own the rows.
 - **The same move elsewhere:** cycle reminders (migration 177) anchor to
   `cycle_reminder_anchors` for a stable reminder id, but reuse `predictCycle()` from
-  `public/utils/health-cycle.js` rather than keeping a second copy of the prediction maths.
+  `public/shared/health-cycle/` rather than keeping a second copy of the prediction maths.
 
 ### What counts as undoing it
 
@@ -453,12 +453,15 @@ answer is that Yuvomi may know what *you* said it is.
 
 Not in one function, because it is a rule about which columns get written at all. The visible
 consequences: `recipe_ingredients` keeps a quantity as free text and `pantry_items` keeps a number
-plus a unit, and the comment above `pantry_items.quantity` (`server/db.js`) says why - a stepper and
+plus a unit, and the comment above `pantry_items.quantity` (`server/migrations/0108.ts`) says why - a stepper and
 a minimum need a number. Bridging the two is a household statement, not a computation over a
-catalogue. Since migration 222 (#1335) that statement has a table of its own,
-`recipe_ingredient_pantry_matches`, and it is written on confirmation only:
-`PUT /recipes/:id/ingredient-match` in `server/routes/recipes.js` is the one route that creates a
-match.
+catalogue. Since migration 222 (#1335) that statement has a table of its own, and it is written on
+confirmation only: `PUT /recipes/:id/ingredient-match` in `server/routes/recipes.js` is the one
+route that creates a match. Since migration 288 (#1448, step 4) the table is
+`pantry_product_matches`, and the statement is the household's: "this wording means this product",
+confirmed once for every recipe that uses the wording. That is still the household's own word
+about its own wording and its own products, not an identity Yuvomi infers; the same wording in
+another recipe is the same statement, not a guess.
 
 ### What counts as undoing it
 
@@ -481,8 +484,9 @@ arithmetic over ingredients would be the catalogue. Entry 8 records where that p
 
 **Nutrition enters Yuvomi as a figure a person states about their own recipe or their own meal.
 Values per portion on a recipe, a daily target per person and a logged intake are the household's
-own data, and they are agreed and ticketed, not yet built. What stays declined is the step in
-between: turning "200 g flour"
+own data, and a recipe mirrored from Mealie brings the values its source states (#1329); #1328 is
+agreed and ticketed, not yet built. What stays declined is the step
+in between: turning "200 g flour"
 into grams of carbohydrate, which needs a table of facts about products that somebody would have
 to keep correct forever.**
 
@@ -524,16 +528,19 @@ Two consequences follow from the same reasoning rather than from taste:
 ### Where the rule lives
 
 Not in one function, for the same reason as entry 7: it is a rule about which columns get written
-at all. The first quarter of it exists: #1326 built the daily target, the logged intake and the
-dashboard progress, in `health_nutrition_targets` and `health_nutrition_entries`. #1327 to #1329
-are still ahead, so what follows is partly a description of the schema and partly what the rule
-requires of the tickets that remain:
+at all. Most of it exists: #1326 built the daily target, the logged intake and the dashboard
+progress, in `health_nutrition_targets` and `health_nutrition_entries`, and #1327 the values per
+portion on a recipe and "Log as eaten". #1329 fills those values for a recipe mirrored from Mealie: eight
+values per serving, copied, salt as sodium times 2.5, anything that is not a bare number left empty.
+Tandoor stays out until somebody has read a real answer of it.
+#1328 is still ahead, so what follows is partly
+a description of the schema and partly what the rule requires of the tickets that remain:
 
-- `recipe_ingredients.quantity` stays TEXT (`server/db.js`, migration 13), and no code path parses
+- `recipe_ingredients.quantity` stays TEXT (`server/migrations/0013.ts`), and no code path parses
   it into a number and a unit. `server/services/recipe-providers/mealie.js`
   (`flattenIngredient()`) deliberately flattens the provider's structured quantity, unit and food
   into that text, and the comment there says so.
-- Nutrition will live on `recipes` as a fixed set of nullable per-portion columns beside a servings
+- Nutrition lives on `recipes` as a fixed set of nullable per-portion columns beside a servings
   count, never on `recipe_ingredients`. NULL means "not stated" and must render as nothing, never
   as a zero, so a recipe nobody filled in does not claim to contain no fat.
 - The intake log and the daily target belong in Health as rows per person, under the `health` API
@@ -605,7 +612,7 @@ What this shape does for chores:
 - **The fixed key is the identity the deletion record needs.** @Kyrodan's condition in #736 was
   that a shipped chore somebody deleted must not come back with the next update of its set, and
   recognising it needs something to match on. Today's eight suggestions have nothing: they are
-  entries in the source (`TASK_TEMPLATES` in `server/routes/housekeeping.js`), and applying one
+  entries in the source (`TASK_TEMPLATES` in `server/routes/housekeeping/workers.ts`), and applying one
   stores the translated name and nothing else. The translation key cannot be the identity either: a
   rename drops it, on purpose, because the new name belongs to whoever typed it. So a shipped
   chore gets a fixed key of its own, the way the task, contact and inventory categories keep a
@@ -636,11 +643,11 @@ which nothing would bound.
 
 ### Where the rule lives
 
-- The five tables in `server/db.js`: `task_categories` and `contact_categories` (migrations 83 and
+- The five tables in `server/migrations/`: `task_categories` and `contact_categories` (migrations 83 and
   84), `inventory_categories` (143), `subscription_categories` and `subscription_payment_methods`
-  (170). A rename clears `label_key` in `server/routes/tasks.js`, `server/routes/contacts.js`,
+  (170). A rename clears `label_key` in `server/routes/tasks/categories.ts`, `server/routes/contacts.js`,
   `server/routes/inventory/categories.js` and `server/routes/subscriptions.js`, and the pages read
-  `label_key ? t(label_key) : name`, for instance `public/utils/task-fields.js`.
+  `label_key ? t(label_key) : name`, for instance `public/utils/task-fields.ts`.
 - The fixed key beside the pair, where there is one: `key` in the three category tables,
   `budget_subcategory_key` on the subscription categories. The payment methods have none.
 - The identity half alone: `family_document_folders.module_key`, resolved by `ensureModuleFolder()`
@@ -692,7 +699,7 @@ other:
 
 That last reason is the whole line. An explicit transfer names its target on its control - "to
 shopping list", "import meal plan" - so the page can ask the target's right there and leave the
-control out (rule 1 in the header of `public/utils/module-access.js`), and a refusal matches
+control out (rule 1 in the header of `public/utils/module-access.ts`), and a refusal matches
 something the person can see. A follow-on entry has no control of its own. Asking its module's
 right would make an action fail for a reason that, seen from the page it stands on, does not exist.
 
@@ -717,7 +724,7 @@ forgot to ask about.
 - `mayWriteModule()` in `server/authorize/modules.ts`, both axes in one call. The transfer routes ask it
   before any lookup that could answer 404, so a refusal does not confirm that an id exists: the
   `to-shopping-list` routes in `server/routes/meals.js` and `server/routes/recipes.js` for
-  `shopping`, `import-meal-plan` and the undo of a meal transfer in `server/routes/shopping.js` for
+  `shopping`, `import-meal-plan` and the undo of a meal transfer in `server/routes/shopping/` for
   `meals`, `PUT /recipes/:id/ingredient-match` for `pantry`, because it hooks a row of the pantry
   into a recipe, the housekeeping supply request with #1353, and a calendar attachment upload for
   `documents` (#1358, `attachmentUploadRefused()` in `server/routes/calendar/helpers.js`): the
@@ -738,13 +745,13 @@ forgot to ask about.
   both axes and checks the effect after each refusal, not only the status.
   `npm run test:split-expenses-routes` holds the member candidates and adding a contact,
   `npm run test:inventory-item-entries` the budget bookings of an inventory item.
-- The follow-on entries of a visit in `server/routes/housekeeping.js`: `createVisitCalendarEvent()`
+- The follow-on entries of a visit in `server/routes/housekeeping/visits.ts`: `createVisitCalendarEvent()`
   and `createPaymentTask()` at check-in, the completed task at payment, `updateVisitLinks()` and
   `deleteVisitLinks()` on edit and delete. None of them asks for more than `housekeeping`.
 - The same shape, older than the question: a task's status change books its points and takes them
   back through `syncTaskRewards()` in `server/services/rewards.js`, called from
-  `server/routes/tasks.js`, and asks nothing of `rewards`.
-- On the page: rule 8 in the header of `public/utils/module-access.js`.
+  `server/routes/tasks/`, and asks nothing of `rewards`.
+- On the page: rule 8 in the header of `public/utils/module-access.ts`.
 
 ### What counts as undoing it
 
@@ -929,6 +936,11 @@ The three parts of the rule answer the three ways the gate could leak once it is
   `not_writable` with no server path in the message. `setModuleEnabled(id, false)` takes the
   same lock without waiting: free, it writes `approved: false` under it; held, the household
   switch alone turns the module off and the record write is skipped with a warning in the log.
+  For a module from GitHub an approval also writes the commit as `approvedCommit`. On a
+  replace from the same repository, `installFilesUnlocked()` reads the commit last approved
+  from the old record before staging and writes it as `previousCommit` when the incoming
+  commit differs (#2064, entry 15): the base of the compare link. Neither binds the approval
+  to the commit.
 - The delete and the replace: `deleteModule()` and the record check in `installFilesUnlocked()`
   in `server/services/module-install.js`, 409 `not_web_installed` without a record, checked
   before the overwrite question. An unreadable record counts as none for both; `readModule()`
@@ -1056,6 +1068,11 @@ GlassWorm through malicious updates to extensions that had already been accepted
   the topic hint under "Preparing a module for installation".
 - No index file in the repository, no list of modules in the app, and no built-in source in
   Settings -> Modules -> Add custom module: the admin pastes an address they chose.
+- What makes the admin's own review easier instead (#2064): Details in Active modules show
+  the commit that was installed, linked to it on GitHub, and after a replace from the same
+  repository a link to GitHub's compare view from the commit last approved to the new one. That
+  shows the commit; it does not bind the approval to it, so it is not the second condition
+  below.
 
 ### What would reopen it
 
@@ -1092,9 +1109,9 @@ it before the data arrives.
 
 ### Where the rule lives
 
-- `contentSpanRows` and `TILE_GEOMETRY` in `public/utils/dashboard-widgets.js`: rows times row
-  height plus header and padding, in tracks of `--dashboard-row-unit` (4px). Each renderer in
-  `public/pages/dashboard.js` describes its content as a function of size (`tileSpanAttrs`,
+- `contentSpanRows` and `TILE_GEOMETRY` in `public/utils/dashboard-widgets.ts`: rows times row
+  height plus header and padding, in tracks of `--dashboard-row-unit` (4px). Each renderer under
+  `public/pages/dashboard/` describes its content as a function of size (`tileSpanAttrs`,
   `TILE_PARTS` for tiles that are not lists) and writes `data-span-rows`; `dashboard.css` turns
   `--tile-rows` into the span. A row in a tile has one fixed height from tablet width up, so its
   title stays on one line there.
@@ -1162,15 +1179,15 @@ grids, and the problem D6 solved - a head that never moved - is solved by the he
 
 ### Where the rule lives
 
-- `public/pages/schedule.js`: the head carries `page-toolbar--period page-toolbar--period-inline`
+- `public/pages/schedule/`: the head carries `page-toolbar--period page-toolbar--period-inline`
   and an empty center slot `.schedule-nav` that `renderOverviewNav()` fills on the overview;
   `renderOverview()` puts the grid in `#schedule-week-scroll` (`.page-scrollport`), every other
   tab scrolls in `.schedule-content.page-scrollport`. `public/styles/schedule.css` caps
   `.schedule-page` (`overflow: hidden`), so the shell's collapsing head runs in its "inner list"
-  architecture (`public/utils/ux.js`). On a phone the tools are the last head row, under the tabs:
+  architecture (`public/utils/collapsing-header.ts`). On a phone the tools are the last head row, under the tabs:
   next to the large title the name kept 125 of 184px, and above the tabs they would have moved the
   tabs on every switch to a tab without tools.
-- `scrollGridToNow()` in `public/utils/time-grid.js` aligns both grids to the current hour, from
+- `scrollGridToNow()` in `public/utils/time-grid.ts` aligns both grids to the current hour, from
   the earliest block in the morning, without counting the area behind the tab bar; the calendar's
   week and day and the shift overview call it.
 - `npm run test:schedule` ("Compare/Overview tab", "R22 D6", "R22-F", "R24 S7b") and
@@ -1214,9 +1231,16 @@ or a value of one of their enums is removed or given a new meaning only once the
 deliberate too: an installed app shows a new enum value as an unknown value, so the recorded list
 moves in the same PR as the value.
 
+A field added to one of these responses stays optional, even when the server always sends it.
+`client_api` does not move for an extension, so an app built against the newer spec still talks to
+older servers, and a new required field makes its decoder fail there (`familyStatuses` in v2.98.0,
+yuvomi-ios#59). Required is allowed only inside a field that is itself new and optional, because an
+older server leaves out the whole field. The recorded list therefore holds the optional fields too.
+
 ### Where the rule lives
 
-- `server/auth.js`: `POST /api/v1/auth/devices`, `DEVICE_AUTH_ROUTES`, and `requireAuth`, where a
+- `server/auth/routes/devices.ts` (`POST /api/v1/auth/devices`), `server/auth/tokens.ts`
+  (`DEVICE_AUTH_ROUTES`) and `server/auth/require-auth.ts` (`requireAuth`), where a
   device becomes a member whatever the person's role.
 - `apiTokenUsableSql()`: the one place that says when a credential still counts.
 - `invalidateUserSessions()`: the one way a session ends also ends the devices.
@@ -1304,8 +1328,8 @@ rather than the ends. By autumn 2026 the means were in the way: `index.html` car
 `modulepreload` lines, the service worker a hand-kept list of 368 paths that changed in 268 commits
 over 90 days, the server stripped comments at delivery time to keep the transport bearable, and
 the cold start of the calendar loaded 226 files. The architecture review of 7 and 8 November 2026
-([docs/plans/2026-11-08-architecture-roadmap.md](plans/2026-11-08-architecture-roadmap.md),
-decisions 3, 10 and 12) separated the two: a build is a tool, the guarantees are the promise.
+(decisions 3, 10 and 12 of the internal architecture roadmap) separated the two: a build is a tool,
+the guarantees are the promise.
 Measured on the first built release: 0 preload lines, the precache from the manifest, 103 files to
 the calendar's first paint instead of 226, median largest contentful paint on a slow connection
 2.9 s instead of 5.6 s, and no change on screen.
@@ -1324,8 +1348,11 @@ too.
 1. **Does it change what the browser loads from where?** A CDN, a font service, an update ping
    with an identifier: no, whatever it saves. Guarantee 1 and 2.
 2. **Does it add third-party code to the browser?** An issue first, then an exact pin, the
-   `IMPORTED_PACKAGES` list and the notices file. Hand copies under `public/vendor/` are the
-   old path and are not extended.
+   `IMPORTED_PACKAGES` list and the notices file. Code that must keep an address of its own
+   (a worker or a classic script loaded by URL) is not bundled but copied from the npm package
+   by the build: an entry in `PACKAGE_COPIES` (`scripts/build/static-files.ts`), the
+   `COPIED_PACKAGES` list, and the same pin and notices. A file copied into the repository by
+   hand is the old path and is not extended.
 3. **Does it change how markup is made?** `insertAdjacentHTML`, `replaceChildren()`, the DOM
    API and `esc()`; no virtual DOM, no component framework. A renderer that writes to the real
    DOM (phase 3 of the roadmap considers lit-html) is a question for that phase, not a loophole
@@ -1340,7 +1367,7 @@ too.
 - `scripts/check-build-determinism.mjs` on every pull request; `.github/workflows/release-assets.yml`
   builds the tarball in a job without a token and attests it in a second job.
 - `npm run test:module-facades` (the three facades and the MODULES.md example),
-  `npm run test:vendor-policy` (exact pins, `IMPORTED_PACKAGES`, notices),
+  `npm run test:vendor-policy` (exact pins, `IMPORTED_PACKAGES`, `COPIED_PACKAGES`, notices),
   `npm run test:static-copy-list` and `npm run test:sw-precache` (every shipped file is reached
   or named), `npm run test:dist-css` (no declaration lost in minification),
   `npm run test:frontend-audit` (no `innerHTML` assignment).
@@ -1368,8 +1395,8 @@ runtime this project does not install; this one is about the runtime it does). T
 script lines and 155 test headers, and type stripping became stable, which lets the build scripts
 and later the server run TypeScript as written. A floor below that would have meant two
 code paths. A floor above it would have dropped the LTS line every NAS image and YunoHost ship
-with. The decision is in the architecture roadmap (decision 1) and in the phase plan
-([docs/plans/2026-11-08-phase-1a-plan.md](plans/2026-11-08-phase-1a-plan.md), section B).
+with. The decision is in the architecture roadmap (decision 1) and in section B of the
+internal phase plan.
 
 ### How to sort the next case
 
@@ -1442,3 +1469,129 @@ design would build on.
 
 A credible design for end-to-end encrypted hosting, with search and reminders solved, discussed
 in a thread of its own. Not a request for a hosted plan, however often it comes.
+
+---
+
+## 23. A budget month may start on payday, and changing that day rewrites nothing
+
+**The household picks one start day (1 to 28, default 1) and every reader of "budget month"
+asks one helper which days `YYYY-MM` covers. Nothing stored depends on the day, so changing it
+recomputes and reverses without loss.**
+
+Discussions #1481 and #2039 asked for a month that runs from payday to payday (#2063).
+
+- **Naming.** A period is named by its start day: with 1 to 15 it carries the month it starts in,
+  with 16 to 28 the month it ends in. #1481 (27 Sep - 26 Oct, "October") and #2039 (6 Oct - 5 Nov,
+  "October") both come out as their threads expect. Naming it after the month that holds most of
+  its days was rejected: from day 16 two periods in a row would both be "March" and every year
+  would skip February. The date range stands next to the name whenever it is not the calendar month.
+- **Recompute, do not keep.** Category limits and the savings goal are one amount per category with
+  no month of their own, so they simply apply to the new periods. Month comparisons and past months
+  are regrouped. A stored history of start days would be a second definition of the month.
+- **The running period turns on the household's day.** Off the calendar month, a request without a
+  month takes the household time zone's day.
+- **Calendar facts stay calendar facts.** Booking dates, a loan's first month and due day and a
+  subscription's payment date are not rewritten; only the month they are listed under changes. The
+  loan contract, the dates of a recurring series, housekeeping, allowances and the monthly subscription
+  budget keep counting calendar months.
+- **A loan without a due day counts in budget months.** It knows a month and no day, so its installment
+  belongs to the budget month of the same name and is booked there: today while that month runs, a day
+  inside it once it is over. Paid ahead of its month it is dated today, like any advance payment.
+- **The server says which days it summed.** `period` in the summary and the plan is what the page shows
+  beside the name, so a page left open across a change of the day never names other days than its figures.
+
+### Where the rule lives
+
+- `public/shared/budget-period.ts`, the only place that turns a month into days, for server and
+  client. `server/services/budget-month-start.js` reads the household's setting
+  (`budget_month_start`, admin only, `server/settings/registry.ts`).
+- `npm run test:budget-month-start`.
+
+### What would reopen it
+
+Households that need closed months frozen as they were after moving the day, or a start day per
+member or per account.
+
+---
+
+## 24. A tile on the overview has one of four sizes
+
+**The size of a tile is picked from a fixed set - Small, Wide, Tall and Square - and there is no
+corner to drag it to any size. The size is the upper limit; the height below it comes from the
+tile's data (entry 16).**
+
+The question came up twice, from two directions:
+
+- **[PR #456](https://github.com/ulsklyc/yuvomi/pull/456), closed on 15 August 2026.** It added more sizes to the picker. The picker had gone the
+  opposite way in the meantime: many size choices times many widgets turn Customize into a series of
+  small decisions, for something a family is meant to set once.
+- **[D#966](https://github.com/ulsklyc/yuvomi/discussions/966), closed on 26 December 2026.** It asked for a corner to drag, so that the tasks
+  tile ends level with the bottom row. Entry 16 had changed the ground since: a tile is as tall as
+  what it shows, tiles pack below one another, and a neighbour closes a gap that would still open
+  up. A height dragged by hand would work against that. An earlier answer in the thread leaned
+  towards more shapes in the picker; the closing one settled on the fixed set.
+
+PR #456 argued that self-hosting is about control, so the ceiling should sit higher than in a hosted
+product, and D#966 weighed that argument again. What stays free is which tiles are shown, their order
+(dragged by the grip in Customize) and the size of each from the set.
+
+### Where the rule lives
+
+- `WIDGET_SIZE_PRESETS` in `public/utils/dashboard-widgets.ts` holds the four sizes, and Customize
+  offers exactly these. `nearestPreset()` maps every other stored size onto one of them.
+- The server still accepts sixteen sizes, `1x1` to `4x4` (`VALID_WIDGET_SIZES` in
+  `server/settings/values.ts`), so that a layout stored by an older version stays valid. That list
+  is not an offer.
+- `npm run test:dashboard-clarity` holds the four values and their names.
+
+### What would reopen it
+
+An arrangement on a current version that the four sizes cannot reach, shown with a screenshot and
+the sizes picked. The wish for more control alone has been weighed in both threads.
+
+---
+
+## 25. A module gets two functions from the app, handed to it
+
+**The app hands every entry of a third-party module a frozen object, `app`, with `navigate` and
+`showToast`. The global `window.yuvomi` keeps these two for modules that also run on older
+versions; everything else on it is internal and goes away after 90 days' notice.**
+
+The global was never decided as an interface. The router put its functions there for its own pages,
+and modules found them. When the build closed every import but the three facades (entry 20), it
+became the only way to a toast or to another page, and nothing said so. By December 2026 the app's
+own code had stopped reading it, which left the question of what it promises to everyone else.
+
+Measured on 28 December 2026 in the 18 public repositories with a `module.json`: five use the
+global, and all five use only `showToast` or `navigate`. The other 17 functions switch parts of the
+app (the order of the navigation, the session, the theme) and appear in none of them. Modules in
+private use cannot be seen, which is why the 17 leave with notice instead of at once.
+
+Three other shapes were weighed:
+
+- **A fourth facade to import.** On a version without that file the import fails and the module does
+  not load at all. Yuvomi does not check versions before it loads a module (MODULES.md,
+  "Compatibility Across Yuvomi Releases"), so a module has to be able to ask, and a missing field can
+  be asked for.
+- **The global alone, with a documented core.** It cannot know who calls. The object can: it ties a
+  toast to the module it was handed to, so a late success stays out of the next one.
+- **Promising all 19.** It would bind the router to its own switches for as long as modules exist.
+
+This is a contract, not a barrier: a module runs with the session of the member who opens it
+(entry 12), and no shape of this object changes that.
+
+### Where the rule lives
+
+- `public/shell/module-app.ts`: `moduleApp()` builds the object, `moduleGlobal()` the global, and one
+  constant holds the day the 17 leave.
+- [MODULES.md](../MODULES.md), "Talking To The App", is the promise to authors.
+- `npm run test:shell-slots` holds the names, the warning and the day: it compares the day with the
+  release dates in the CHANGELOG, so the release that must no longer carry the 17 is red with them.
+  `npm run test:extension-widgets`, `npm run test:settings-loading-browser` and
+  `npm run test:router-shell-browser` hold the three entries.
+- Lint `SHELL-GLOBAL` keeps the app's own code off the global.
+
+### What would reopen it
+
+A module that needs a third function, named in an issue with what it does and where it gets stuck.
+The object can grow by a name; it does not grow in advance.

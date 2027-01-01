@@ -48,13 +48,15 @@ const { sync: caldavSync } = await import('../server/services/caldav-sync.js');
 const { sync: appleSync } = await import('../server/services/apple-calendar.js');
 const { sync: icsSync } = await import('../server/services/ics-subscription.js');
 const { __test: google } = await import('../server/services/google-calendar.js');
+const { processDueNotifications } = await import('../server/services/notifications.js');
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
 const CAL = 'https://dav.example/cal-a/';
 const UID = 'moved-in-provider@example.org';
 
-let OWNER; let ANNA;
+/** @type {number} */ let OWNER;
+/** @type {number} */ let ANNA;
 let actingUser = null;
 
 // --------------------------------------------------------------------------
@@ -193,12 +195,12 @@ describe('#1377 - die Erinnerung wandert mit dem verschobenen Termin', () => {
   beforeEach(resetTables);
 
   it('Google: der zweite Sync mit verschobenem Start verschiebt remind_at', async () => {
-    google.upsertGoogleEvents([gTimed('gev-1', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-1', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-1');
     assert.ok(ev, 'importiert');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
 
-    google.upsertGoogleEvents([gTimed('gev-1', baseMs + MOVE)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-1', baseMs + MOVE)], null, '#4A90E2', {});
     assert.equal(eventBy('gev-1').start_datetime, zulu(baseMs + MOVE), 'der Termin selbst ist verschoben');
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), [naive(baseMs + MOVE - HOUR)],
       'eine Stunde vor dem NEUEN Beginn, nicht vor dem alten');
@@ -249,24 +251,24 @@ describe('#1377 - was beim Mitwandern gilt', () => {
   beforeEach(resetTables);
 
   it('ein unveraenderter Sync fasst die Erinnerung nicht an', async () => {
-    google.upsertGoogleEvents([gTimed('gev-2', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-2', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-2');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
     db.prepare("UPDATE reminders SET remind_at = '2000-01-01T00:00:00' WHERE entity_id = ?").run(ev.id);
 
-    google.upsertGoogleEvents([gTimed('gev-2', baseMs, { summary: 'Zahnarzt (neu)' })], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-2', baseMs, { summary: 'Zahnarzt (neu)' })], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), ['2000-01-01T00:00:00'],
       'nur eine Startaenderung verschiebt - ein neuer Titel nicht');
   });
 
   it('mehrere Vorlaeufe und die geerbten Zeilen anderer wandern alle um dieselbe Differenz', async () => {
-    google.upsertGoogleEvents([gTimed('gev-3', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-3', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-3');
     await setReminders(ev.id, [naive(baseMs - DAY), naive(baseMs - 15 * 60_000)]);
     db.prepare(`INSERT INTO reminders (entity_type, entity_id, remind_at, created_by, assigned_from)
       VALUES ('event', ?, ?, ?, ?)`).run(ev.id, naive(baseMs - HOUR), OWNER, ANNA);
 
-    google.upsertGoogleEvents([gTimed('gev-3', baseMs - MOVE)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-3', baseMs - MOVE)], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), [
       naive(baseMs - MOVE - DAY), naive(baseMs - MOVE - HOUR), naive(baseMs - MOVE - 15 * 60_000),
     ]);
@@ -279,11 +281,11 @@ describe('#1377 - was beim Mitwandern gilt', () => {
       id: 'gev-4', status: 'confirmed', summary: 'Ausflug',
       start: { date: start }, end: { date: dateKey(Date.parse(`${start}T00:00:00Z`) + DAY) },
     });
-    google.upsertGoogleEvents([allDay(day)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [allDay(day)], null, '#4A90E2', {});
     const ev = eventBy('gev-4');
     await setReminders(ev.id, [naive(baseMs - DAY)]);
 
-    google.upsertGoogleEvents([allDay(next)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [allDay(next)], null, '#4A90E2', {});
     assert.equal(eventBy('gev-4').start_datetime, next);
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), [naive(baseMs + 2 * DAY)],
       'drei Tage spaeter, gleiche Uhrzeit');
@@ -291,29 +293,29 @@ describe('#1377 - was beim Mitwandern gilt', () => {
 
   it('Google-Serie: der verschobene Master nimmt die Erinnerung der Serie mit', async () => {
     const series = (startMs) => gTimed('gev-5', startMs, { recurrence: ['RRULE:FREQ=WEEKLY'] });
-    google.upsertGoogleEvents([series(baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [series(baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-5');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
 
-    google.upsertGoogleEvents([series(baseMs + DAY)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [series(baseMs + DAY)], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), [naive(baseMs + DAY - HOUR)]);
   });
 
   it('eine schon zugestellte Erinnerung, die in die Zukunft wandert, meldet sich zur neuen Zeit wieder', async () => {
-    google.upsertGoogleEvents([gTimed('gev-6', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-6', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-6');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
     db.prepare("UPDATE reminders SET pushed_at = '2026-01-01T00:00:00Z', dismissed = 1 WHERE entity_id = ?")
       .run(ev.id);
 
-    google.upsertGoogleEvents([gTimed('gev-6', baseMs + MOVE)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-6', baseMs + MOVE)], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id), [
       { remind_at: naive(baseMs + MOVE - HOUR), pushed_at: null, dismissed: 0 },
     ], 'die neue Zeit ist neue Auskunft - wie beim Speichern im Dialog, der die Zeile frisch schreibt');
   });
 
   it('derselbe Zeitpunkt in anderer Schreibweise ist keine Verschiebung: der Zustellstand bleibt', async () => {
-    google.upsertGoogleEvents([gTimed('gev-9', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-9', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-9');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
     db.prepare("UPDATE reminders SET pushed_at = '2026-01-01T00:00:00Z', dismissed = 1 WHERE entity_id = ?")
@@ -321,7 +323,7 @@ describe('#1377 - was beim Mitwandern gilt', () => {
 
     // 10:00Z als 12:00+02:00: ein anderer String, derselbe Beginn.
     const sameInstant = `${naive(baseMs + 2 * HOUR)}+02:00`;
-    google.upsertGoogleEvents([gTimed('gev-9', baseMs, {
+    google.upsertGoogleEvents(db, [gTimed('gev-9', baseMs, {
       start: { dateTime: sameInstant, timeZone: 'Europe/Berlin' },
     })], null, '#4A90E2', {});
     assert.notEqual(eventBy('gev-9').start_datetime, ev.start_datetime,
@@ -333,13 +335,13 @@ describe('#1377 - was beim Mitwandern gilt', () => {
 
   it('eine zugestellte Erinnerung, die in die Vergangenheit wandert, meldet sich nicht ein zweites Mal', async () => {
     const pastMs = Date.now() - 10 * DAY;
-    google.upsertGoogleEvents([gTimed('gev-7', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-7', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-7');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
     db.prepare("UPDATE reminders SET pushed_at = '2026-01-01T00:00:00Z', dismissed = 1 WHERE entity_id = ?")
       .run(ev.id);
 
-    google.upsertGoogleEvents([gTimed('gev-7', pastMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-7', pastMs)], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id), [
       { remind_at: naive(pastMs - HOUR), pushed_at: '2026-01-01T00:00:00Z', dismissed: 1 },
     ], 'verschoben wird sie trotzdem, ihr Zustellstand bleibt');
@@ -361,13 +363,140 @@ describe('#1377 - was beim Mitwandern gilt', () => {
   });
 
   it('eine wartende lokale Bearbeitung (outbound_dirty) laesst Termin und Erinnerung stehen', async () => {
-    google.upsertGoogleEvents([gTimed('gev-8', baseMs)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-8', baseMs)], null, '#4A90E2', {});
     const ev = eventBy('gev-8');
     await setReminders(ev.id, [naive(baseMs - HOUR)]);
     db.prepare('UPDATE calendar_events SET outbound_dirty = 1 WHERE id = ?').run(ev.id);
 
-    google.upsertGoogleEvents([gTimed('gev-8', baseMs + MOVE)], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gTimed('gev-8', baseMs + MOVE)], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), [naive(baseMs - HOUR)]);
+  });
+});
+
+// --------------------------------------------------------------------------
+// Was wirklich ankommt: der echte Zustelllauf vor und nach dem Verschieben
+// --------------------------------------------------------------------------
+describe('eine verschobene Erinnerung wird zur neuen Zeit auch zugestellt', () => {
+  beforeEach(() => {
+    mock.timers.setTime(NOW);
+    resetTables();
+    for (const t of ['notification_deliveries', 'push_subscriptions']) db.prepare(`DELETE FROM ${t}`).run();
+    db.prepare(`INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
+      VALUES (?, 'https://push.example/a', 'p', 'a')`).run(ANNA);
+  });
+  after(() => mock.timers.setTime(NOW));
+
+  /** @type {string[]} */
+  let heard;
+  /** @type {{ tag: string, renotify?: boolean }[]} */
+  let pushed;
+  /** @type {{ listEnabledChannelsForUser: () => object[] }} */
+  const channelStore = { listEnabledChannelsForUser: () => [] };
+  // `channel_id` haengt am Schluessel `channels`; die Attrappe legt die Zeile an.
+  function seedChannel() {
+    db.prepare('DELETE FROM notification_channels').run();
+    const id = Number(db.prepare(`INSERT INTO notification_channels (provider, name, scope, config_json)
+      VALUES ('ntfy', 'Haushalt', 'household', '{}') RETURNING id`).get().id);
+    channelStore.listEnabledChannelsForUser = () => [{ id, provider: 'ntfy', scope: 'household' }];
+  }
+  /** @param {number} ms @param {{ pushService?: any, ntfy?: () => Promise<void> }} [fakes] */
+  async function deliverAt(ms, { pushService, ntfy } = {}) {
+    mock.timers.setTime(ms);
+    await processDueNotifications(db, {
+      now: new Date(ms),
+      channelStore,
+      pushService: pushService ?? {
+        /** @param {unknown} _db @param {number} _user @param {any} payload */
+        sendPushToUser: async (_db, _user, payload) => { heard.push('push'); pushed.push(payload); return 1; },
+      },
+      providers: /** @type {any} */ ({ ntfy: { send: ntfy ?? (async () => { heard.push('ntfy'); }) } }),
+    });
+  }
+
+  const oldDue = baseMs - HOUR + 60_000;
+  const newDue = baseMs + MOVE - HOUR + 60_000;
+  /** @param {string} id @param {number} startMs @param {object} [extra] */
+  const move = (id, startMs, extra) => google.upsertGoogleEvents(db, [gTimed(id, startMs, extra)], null, '#4A90E2', {});
+
+  /** @param {string} id */
+  async function imported(id) {
+    heard = [];
+    pushed = [];
+    seedChannel();
+    move(id, baseMs);
+    const ev = eventBy(id);
+    await setReminders(ev.id, [naive(baseMs - HOUR)]);
+    return ev;
+  }
+
+  it('nach dem ersten Klingeln verschoben: Push und Haushaltskanal melden sich zur neuen Zeit', async () => {
+    await imported('gev-20');
+    await deliverAt(oldDue);
+    assert.deepEqual(heard, ['push', 'ntfy']);
+
+    move('gev-20', baseMs + MOVE);
+    await deliverAt(oldDue + 60_000);
+    assert.deepEqual(heard, ['push', 'ntfy'], 'nicht sofort');
+    await deliverAt(newDue);
+    assert.deepEqual(heard, ['push', 'ntfy', 'push', 'ntfy']);
+    await deliverAt(newDue + 60_000);
+    assert.equal(heard.length, 4, 'und nur einmal');
+    // Dieselbe Zeile, dieselbe `tag`: ohne `renotify` ersetzt der Browser die
+    // noch stehende Meldung, ohne sich zu melden (#3734).
+    assert.equal(pushed[1].tag, pushed[0].tag);
+    assert.deepEqual(pushed.map((p) => p.renotify), [true, true]);
+  });
+
+  it('halb zugestellt (Kanal im Wiederholversuch) und verschoben: auch der Push kommt wieder', async () => {
+    await imported('gev-21');
+    await deliverAt(oldDue, { ntfy: async () => { throw new Error('down'); } });
+    assert.deepEqual(heard, ['push']);
+
+    move('gev-21', baseMs + MOVE);
+    await deliverAt(newDue);
+    assert.deepEqual(heard, ['push', 'push', 'ntfy']);
+  });
+
+  it('zwei Zugewiesene: der Haushaltskanal hoert auch die neue Zeit nur einmal', async () => {
+    const ev = await imported('gev-22');
+    db.prepare(`INSERT INTO reminders (entity_type, entity_id, remind_at, created_by, assigned_from)
+      VALUES ('event', ?, ?, ?, ?)`).run(ev.id, naive(baseMs - HOUR), OWNER, ANNA);
+    await deliverAt(oldDue);
+    move('gev-22', baseMs + MOVE);
+    await deliverAt(newDue);
+    assert.equal(heard.filter((h) => h === 'ntfy').length, 2, 'je Zeit einmal');
+  });
+
+  it('in die Vergangenheit verschoben klingelt nichts noch einmal', async () => {
+    await imported('gev-23');
+    await deliverAt(oldDue);
+    move('gev-23', baseMs - MOVE);
+    await deliverAt(oldDue + 60_000);
+    assert.deepEqual(heard, ['push', 'ntfy']);
+  });
+
+  it('nur anders geschrieben klingelt nichts noch einmal', async () => {
+    await imported('gev-24');
+    await deliverAt(oldDue);
+    move('gev-24', baseMs, {
+      start: { dateTime: `${naive(baseMs + 2 * HOUR)}+02:00`, timeZone: 'Europe/Berlin' },
+    });
+    await deliverAt(oldDue + 60_000);
+    assert.deepEqual(heard, ['push', 'ntfy']);
+  });
+
+  it('verschoben, waehrend der Push unterwegs ist: die neue Zeit kommt trotzdem', async () => {
+    await imported('gev-25');
+    /** @type {((sent: number) => void)[]} */
+    const inFlight = [];
+    const run = deliverAt(oldDue, {
+      pushService: { sendPushToUser: () => new Promise((resolve) => { inFlight.push(resolve); }) },
+    });
+    move('gev-25', baseMs + MOVE);
+    inFlight[0](1);
+    await run;
+    await deliverAt(newDue);
+    assert.deepEqual(heard, ['push', 'ntfy']);
   });
 });
 
@@ -382,12 +511,12 @@ describe('#1377 - ueber die Zeitumstellung (Europe/Berlin)', () => {
       id: 'gev-dst-1', status: 'confirmed', summary: 'Ausflug',
       start: { date: start }, end: { date: end },
     });
-    google.upsertGoogleEvents([allDay('2026-10-23', '2026-10-24')], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [allDay('2026-10-23', '2026-10-24')], null, '#4A90E2', {});
     const ev = eventBy('gev-dst-1');
     // Am Vortag 09:00 Sommerzeit (CEST, UTC+2) - so schreibt es der Dialog.
     await setReminders(ev.id, ['2026-10-22T07:00:00']);
 
-    google.upsertGoogleEvents([allDay('2026-10-27', '2026-10-28')], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [allDay('2026-10-27', '2026-10-28')], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), ['2026-10-26T08:00:00'],
       'am neuen Vortag 09:00 Winterzeit (CET, UTC+1) - nicht 10:00, was vier volle Tage ergaeben');
   });
@@ -398,11 +527,11 @@ describe('#1377 - ueber die Zeitumstellung (Europe/Berlin)', () => {
       start: { dateTime, timeZone: 'Europe/Berlin' },
       end: { dateTime: dateTime.replace('T10:', 'T11:'), timeZone: 'Europe/Berlin' },
     });
-    google.upsertGoogleEvents([timed('2026-10-23T10:00:00+02:00')], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [timed('2026-10-23T10:00:00+02:00')], null, '#4A90E2', {});
     const ev = eventBy('gev-dst-2');
     await setReminders(ev.id, ['2026-10-23T07:00:00']); // 09:00 CEST
 
-    google.upsertGoogleEvents([timed('2026-10-27T10:00:00+01:00')], null, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [timed('2026-10-27T10:00:00+01:00')], null, '#4A90E2', {});
     assert.deepEqual(remindersOf(ev.id).map((r) => r.remind_at), ['2026-10-27T08:00:00'],
       '09:00 CET: der Vorlauf bleibt 60 Minuten, die Uhrzeit folgt dem Termin');
   });

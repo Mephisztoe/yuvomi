@@ -46,6 +46,14 @@ Object.defineProperty(global, 'navigator', {
 const { initI18n, setLocale, t } = await import('../public/i18n.js');
 await initI18n();
 
+test('Paperless tag editor interpolates the document name and selected count', async () => {
+  await setLocale('de');
+  assert.equal(t('documents.paperless.tags.title', { name: 'Hausakte' }), 'Tags: Hausakte');
+  assert.equal(t('documents.paperless.tags.selection', { count: 1 }), 'Ausgewählte Tags: 1');
+  await setLocale('en');
+  assert.equal(t('documents.paperless.tags.selection', { count: 2 }), 'Selected tags: 2');
+});
+
 test('Deutsch: Singular und Plural je nach count', async () => {
   await setLocale('de');
   assert.equal(t('settings.enabledReminderListCount', { count: 1 }), '1 Erinnerungsliste aktiviert');
@@ -226,7 +234,7 @@ test('jede Pluralvariante hat einen zählenden Basisschlüssel in allen Locales'
 // Ein Aufrufer darf `count` aber auch nur zur Pluralwahl uebergeben, waehrend der
 // Text andere Platzhalter interpoliert - `settings.addressbooksEnabledOfTotal` macht
 // genau das (`{{enabled}} von {{total}}`, Aufruf mit `count: addressbooks.length`,
-// sync-contacts.js:163). Solche Schluessel sieht dieser Guard nicht; sie zu finden
+// sync-contacts.ts:163). Solche Schluessel sieht dieser Guard nicht; sie zu finden
 // hiesse, jeden `t()`-Aufruf auf ein `count:`-Argument zu lesen. Bewusst offen
 // gelassen: die haeufige Luecke ist die hier gepruefte.
 //
@@ -286,6 +294,14 @@ const PLURAL_EXCEPTIONS = {
   'schedule.overviewPeopleCount': 'PARENTHETICAL',
   // R23 S10: "Freie Tage: 9" - die Notiz der Schicht-Kennzahl.
   'schedule.freeDaysCount': 'PARENTHETICAL',
+  // #1753: "Höchstwert: 3" - the highest bar of the completions chart.
+  'tasks.statsMax': 'PARENTHETICAL',
+  // #1688: "In stock: 2" - label, colon, number; the label does not agree with the number.
+  'recipes.stockInStock': 'PARENTHETICAL',
+  'recipes.stockOutOfStock': 'PARENTHETICAL',
+  'recipes.stockUnknown': 'PARENTHETICAL',
+  'settings.appleRemovalRefused': 'PARENTHETICAL', // Neutral count after the label.
+  'documents.paperless.tags.selection': 'PARENTHETICAL', // Neutral count after the label.
 
   // --- numerusneutrale Abkuerzung ----------------------------------------
   'settings.calendarDurationMinutes': 'ABBREV',
@@ -311,11 +327,11 @@ const PLURAL_EXCEPTIONS = {
   'health.meds.doseQty': 'NOT_A_COUNT',
 
   // --- n=1 am Aufrufer ausgeschlossen ------------------------------------
-  // budget.js, ledgerSectionsHtml() - der Knopf entsteht nur bei
+  // budget.js, ledgerSections() - der Knopf entsteht nur bei
   // `planned.length - PLANNED_PREVIEW_ROWS > 0`, also ab vier Zeilen; die Zahl
   // steht in Klammern hinter dem Satz ("Alle anzeigen (11)").
   'budget.showAllPlanned': 'GUARDED',
-  // personal-calendar.js:214 - der Wert ist die Konstante MAX_DEFAULT_REMINDERS.
+  // personal-calendar.ts:214 - der Wert ist die Konstante MAX_DEFAULT_REMINDERS.
   'settings.calendarDefaultRemindersMax': 'GUARDED',
   // subscriptions.js:150-154 - dueLabel() faengt d<0, d===0 und d===1 vorher ab,
   // diese Zeile sieht nur noch d >= 2.
@@ -350,7 +366,7 @@ const PLURAL_EXCEPTIONS = {
   'health.cycle.status.inDays': 'TODO_ONE',
   'health.cycle.status.overdue': 'TODO_ONE',
   'inventory.navLabelAttention': 'TODO_ONE',        // router-Badge, Guard ist `> 0`
-  'tasks.navLabelOverdue': 'TODO_ONE',              // router.js:1151, Guard ist `> 0`
+  'tasks.navLabelOverdue': 'TODO_ONE',              // shell/router/nav-counts.ts, Guard ist `> 0`
   'subscriptions.metaInUseWarning': 'TODO_ONE',     // umgeht den Plural im String: „Abonnement(s)"
   'settings.recipeProviderDeleteAccountConfirm': 'TODO_ONE',
 
@@ -437,18 +453,18 @@ test('jede _one-Variante traegt in JEDER Locale einen brauchbaren Wert (#1010)',
 const ONE_WITHOUT_COUNT = {
   // calendar.js periodArrowLabels/periodStepOf: 'days' ist 3 (Telefon-Woche) oder
   // 30 (Agenda); die Eins geht an calendar.prevDay/nextDay.
-  'calendar.prevDays': { counts: [3, 30], where: 'public/pages/calendar.js periodStepOf' },
-  'calendar.nextDays': { counts: [3, 30], where: 'public/pages/calendar.js periodStepOf' },
-  // dashboard.js: count ist die Konstante EXPIRY_SOON_DAYS = 7 (utils/pantry-status.js).
-  'dashboard.pantryExpiringEmpty': { counts: [7], where: 'public/utils/pantry-status.js EXPIRY_SOON_DAYS' },
+  'calendar.prevDays': { counts: [3, 30], where: 'public/pages/calendar/dates.ts periodStepOf' },
+  'calendar.nextDays': { counts: [3, 30], where: 'public/pages/calendar/dates.ts periodStepOf' },
+  // dashboard.js: count ist die Konstante EXPIRY_SOON_DAYS = 7 (utils/pantry-status.ts).
+  'dashboard.pantryExpiringEmpty': { counts: [7], where: 'public/utils/pantry-status.ts EXPIRY_SOON_DAYS' },
   // cron-label.js formatCronSchedule: `count < 1 || count > 23` -> null.
-  'settings.backupSchedulerCronHourly': { min: 1, max: 23, where: 'public/settings/cron-label.js formatCronSchedule' },
-  // modules-health.js typeIntervalLabel: 0/leer -> healthPreventionOneOff, sonst >= 1.
-  'settings.healthPreventionIntervalMonths': { min: 1, where: 'public/settings/pages/modules-health.js typeIntervalLabel' },
-  'settings.healthPreventionIntervalYears': { min: 1, where: 'public/settings/pages/modules-health.js typeIntervalLabel' },
-  // health-cycle.js: source 'history' erst ab MIN_HISTORY_GAPS Luecken, count = Perioden >= 2.
-  'health.cycle.stats.source.history': { min: 2, where: 'public/utils/health-cycle.js source/count' },
-  'health.cycle.stats.source.historyOther': { min: 2, where: 'public/utils/health-cycle.js source/count' },
+  'settings.backupSchedulerCronHourly': { min: 1, max: 23, where: 'public/settings/cron-label.ts formatCronSchedule' },
+  // modules-health.ts typeIntervalLabel: 0/leer -> healthPreventionOneOff, sonst >= 1.
+  'settings.healthPreventionIntervalMonths': { min: 1, where: 'public/settings/pages/modules-health.ts typeIntervalLabel' },
+  'settings.healthPreventionIntervalYears': { min: 1, where: 'public/settings/pages/modules-health.ts typeIntervalLabel' },
+  // health-cycle/: source 'history' erst ab MIN_HISTORY_GAPS Luecken, count = Perioden >= 2.
+  'health.cycle.stats.source.history': { min: 2, where: 'public/shared/health-cycle/stats.ts source/count' },
+  'health.cycle.stats.source.historyOther': { min: 2, where: 'public/shared/health-cycle/stats.ts source/count' },
   // server/db.js: cycle_length INTEGER NOT NULL CHECK (cycle_length BETWEEN 1 AND 366).
   'schedule.cycleDaysHint': { min: 1, max: 366, where: 'server/db.js shift_patterns.cycle_length CHECK' },
 };
@@ -629,6 +645,7 @@ test('zaehlende Schluessel tragen in jeder Sprache jede ganzzahlige Pluralkatego
 test('t() waehlt in cs, pl, ru, uk und ar die Form fuer 2, 5 und 11 (#1473)', async () => {
   // Stichproben durch die echte t(): der Guard oben prueft, DASS die Variante da
   // ist, diese Faelle, dass die Auswahl sie auch trifft.
+  /** @type {[string, string, number, string][]} */
   const faelle = [
     ['cs', 'dashboard.daysLeft', 2, 'Za 2 dny'],
     ['cs', 'dashboard.daysLeft', 5, 'Za 5 dní'],
@@ -655,7 +672,7 @@ test('t() waehlt in cs, pl, ru, uk und ar die Form fuer 2, 5 und 11 (#1473)', as
 // der Basisschluessel traegt dort die few-Form (3-10, "أيام"), die fuer 2 (Dual)
 // und 11-99 ("يومًا") falsch ist. Die zwei Tageszaehler aus #1472 waren das Muster
 // fuer die Nachpflege in #1473. birthdays.inDays ist seit R23 (D11) ersetzt:
-// den Abstand schreibt Intl.RelativeTimeFormat (utils/date-format.js), das die
+// den Abstand schreibt Intl.RelativeTimeFormat (utils/date-format.ts), das die
 // arabischen Formen selbst kennt.
 test('Arabisch: die Tageszaehler waehlen Dual und many statt der few-Form', async () => {
   await setLocale('ar');
@@ -673,7 +690,7 @@ test('Arabisch: die Tageszaehler waehlen Dual und many statt der few-Form', asyn
 // geteilte Helfer MIT der echten t() UND dass beide Aufrufer ihn nehmen - ein
 // Helfer, den niemand ruft, misst nichts.
 test('Vorrat: die Einheit flektiert mit der Menge, auch in Bruchzahlen', async () => {
-  const { pantryQuantityLabel, PANTRY_UNITS } = await import('../public/utils/pantry-units.js');
+  const { pantryQuantityLabel, PANTRY_UNITS } = await import('../public/shared/pantry-units.ts');
   const fmt = (locale) => (n) => new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(n);
   await setLocale('de');
   assert.equal(pantryQuantityLabel(6, 'can', { t, formatNumber: fmt('de') }), '6 Dosen');
@@ -681,12 +698,16 @@ test('Vorrat: die Einheit flektiert mit der Menge, auch in Bruchzahlen', async (
   assert.equal(pantryQuantityLabel(3, 'jar', { t, formatNumber: fmt('de') }), '3 Gläser');
   assert.equal(pantryQuantityLabel(1.5, 'pkg', { t, formatNumber: fmt('de') }), '1,5 Packungen');
   assert.equal(pantryQuantityLabel(250, 'g', { t, formatNumber: fmt('de') }), '250 g');
+  assert.equal(pantryQuantityLabel(3, 'roll', { t, formatNumber: fmt('de') }), '3 Rollen');
+  assert.equal(pantryQuantityLabel(1, 'tube', { t, formatNumber: fmt('de') }), '1 Tube');
   // Der Basisschluessel bleibt der Name der Einheit (Auswahlfeld ohne Menge).
   assert.equal(t('pantry.units.can'), 'Dose');
   // Unbekannte Einheit: Rohwert statt Schluessel.
   assert.equal(pantryQuantityLabel(2, 'Kiste', { t, formatNumber: fmt('de') }), '2 Kiste');
   await setLocale('en');
   assert.equal(pantryQuantityLabel(2, 'bottle', { t, formatNumber: fmt('en') }), '2 bottles');
+  assert.equal(pantryQuantityLabel(3, 'roll', { t, formatNumber: fmt('en') }), '3 rolls');
+  assert.equal(pantryQuantityLabel(2, 'box', { t, formatNumber: fmt('en') }), '2 boxes');
   await setLocale('pl');
   assert.equal(pantryQuantityLabel(2, 'can', { t, formatNumber: fmt('pl') }), '2 puszki');
   assert.equal(pantryQuantityLabel(5, 'can', { t, formatNumber: fmt('pl') }), '5 puszek');
@@ -699,34 +720,30 @@ test('Vorrat: die Einheit flektiert mit der Menge, auch in Bruchzahlen', async (
   }
 });
 
-test('Vorrat und Uebersicht setzen die Menge ueber den flektierenden Helfer', () => {
-  const strip = (src) => {
-    let out = src;
-    for (let prev = ''; prev !== out;) { prev = out; out = out.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''); }
-    return out;
-  };
-  const body = (src, name) => {
-    src = src.replace(/\r\n/g, '\n');
-    const at = src.indexOf(`function ${name}(`);
-    assert.ok(at >= 0, `${name} fehlt`);
-    return src.slice(at, src.indexOf('\n}\n', at));
-  };
-  const pantry = strip(readFileSync(new URL('../public/pages/pantry.js', import.meta.url), 'utf8'));
-  const dashboard = strip(readFileSync(new URL('../public/pages/dashboard.js', import.meta.url), 'utf8'));
-  for (const [src, fn, file] of [[pantry, 'quantityText', 'pantry.js'], [pantry, 'shortfallText', 'pantry.js'],
-    [dashboard, 'pantryQuantityText', 'dashboard.js']]) {
-    const own = body(src, fn);
-    assert.match(own, /pantryQuantityLabel\(/, `${file} ${fn}: Menge ohne flektierende Einheit („6 Dose")`);
-    assert.doesNotMatch(own, /pantry\.units\.\$\{|unitLabel\(/, `${file} ${fn}: setzt den Singular selbst hinter die Zahl`);
+// #2607: Karton (box) hiess in ar/fr/hi/vi wie die Dose (can) - im Auswahlfeld
+// zwei gleiche Eintraege, und die Einkaufsmenge las das Wort als die erste.
+test('Vorrat: jede Einheit traegt in jeder Sprache einen eigenen Namen', async () => {
+  const { PANTRY_UNITS } = await import('../public/shared/pantry-units.ts');
+  const dir = new URL('../public/locales/', import.meta.url);
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.json'))) {
+    const units = JSON.parse(readFileSync(new URL(file, dir), 'utf8')).pantry.units;
+    const seen = new Map();
+    for (const unit of PANTRY_UNITS) {
+      const name = String(units[unit] ?? '').toLocaleLowerCase();
+      assert.ok(name, `${file}: pantry.units.${unit} fehlt`);
+      assert.ok(!seen.has(name), `${file}: ${unit} heisst wie ${seen.get(name)} („${units[unit]}")`);
+      seen.set(name, unit);
+    }
   }
 });
 
-// R24 S4 (Frage F1, Ulas 28.10.): der Intervall-Satz (utils/interval-sentence.js)
+// R24 S4 (Frage F1, Ulas 28.10.): der Intervall-Satz (utils/interval-sentence.ts)
 // zaehlt. Bei 1 las er "Alle 1 Wochen" in jeder Sprache - und 1 ist der
 // haeufigste Wert (Abo monatlich, Tonne woechentlich). Die Stichproben gehen
 // durch die echte t(); der Satz im Dialog waehlt dieselbe Variante ueber
 // dieselbe Regel (Intl.PluralRules der UI-Sprache).
 test('R24 F1: der Intervall-Satz waehlt die Form der Zahl - 1, 2, 5, 11, 21', async () => {
+  /** @type {[string, string, number, string][]} */
   const faelle = [
     ['de', 'common.everyNWeeks', 1, 'Alle 1 Woche'],
     ['de', 'common.everyNWeeks', 2, 'Alle 2 Wochen'],

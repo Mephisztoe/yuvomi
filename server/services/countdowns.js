@@ -31,7 +31,7 @@
  * und Aufgaben stehen hier, weil jemand sie markiert hat. Ein Dokument hat mit
  * seinem Ablaufdatum schon gesagt, dass es einen Stichtag hat; ein Häkchen wäre
  * eine zweite Angabe derselben Sache. Dafür steht es erst ab seinem Vorlauf hier
- * (`expiryDueSoon()` in public/utils/document-expiry.js), demselben Tag, an dem
+ * (`expiryDueSoon()` in public/shared/document-expiry.ts), demselben Tag, an dem
  * Erinnerung und Chip kommen (#1036). Sonst stünde jeder Pass zehn Jahre lang in
  * einer Kachel, die eine kurze Liste sein soll.
  *
@@ -57,8 +57,8 @@ import { DEFAULT_OVERDUE_GRACE_DAYS } from '../settings/values.ts';
 // Dieselbe Rangfolge wie im Kalender und auf der Uebersicht - eine Regel, eine
 // Datei. Der Server importiert oefter aus `public/utils/` (date, folder-tree,
 // currency-codes, ...), immer fuer abhaengigkeitsfreie geteilte Regeln.
-import { resolveEventColorOrNull } from '../../public/utils/event-color.js';
-import { expiryDueSoon } from '../../public/utils/document-expiry.js';
+import { resolveEventColorOrNull } from '../../public/shared/event-color.ts';
+import { expiryDueSoon } from '../../public/shared/document-expiry.ts';
 
 // So viele Countdowns liefert der Server. Die Kachel entscheidet wie überall
 // selbst, wie viele davon sie zeigt (`listRowCap` in pages/dashboard.js) - der
@@ -81,7 +81,7 @@ const LAST_DAY = '9999-12-29';
  * Über Date.UTC, nicht über lokale Date-Objekte: die Differenz zweier lokaler
  * Mitternachten ist an einer Zeitumstellung 23 bzw. 25 Stunden lang und ergibt
  * geteilt durch 86400000 nicht 1. Dieselbe Rechnung wie in
- * services/birthdays.js und public/utils/countdown.js.
+ * services/birthdays.js und public/utils/countdown.ts.
  */
 export function daysBetween(fromKey, toKey) {
   const from = parseKey(fromKey);
@@ -440,6 +440,8 @@ function taskCountdowns(d, { todayKey, graceDays, reader }) {
     SELECT t.id, t.title, t.due_date, t.is_recurring, t.recurrence_from_completion
     FROM tasks t
     WHERE t.countdown = 1
+      -- A routine does not count down (#1713); its switch stays stored.
+      AND t.is_routine = 0
       AND t.status != 'done'
       AND t.archived_at IS NULL
       AND t.due_date IS NOT NULL
@@ -479,6 +481,9 @@ function documentCountdowns(d, { userId, todayKey, graceDays }) {
       AND x.expires_at IS NOT NULL
       AND x.expires_at >= @floor
       AND ${visibleWhere('documents', 'x', '@me')}
+    -- Id order as before the index of migration 330; the + keeps the order from
+    -- choosing the plan.
+    ORDER BY +x.id
   `).all({ floor, me: userId });
 
   const out = [];

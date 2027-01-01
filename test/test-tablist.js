@@ -1,6 +1,6 @@
 /**
  * Test: manualActivation option of the shared tablist behaviour layer
- * Modul: /public/utils/tablist.js
+ * Modul: /public/utils/tablist.ts
  *
  * WARUM ALS VERHALTENSTEST UND NICHT ALS TEXTGUARD: Review of #1099, nice to
  * have. Ohne manualActivation aktiviert jeder Pfeiltastendruck den Tab
@@ -16,15 +16,20 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { PlainEvent, withStage } from './overview-harness/stage.js';
 
-// wireScrollFade() (utils/ux.js) braucht ResizeObserver/MutationObserver -
+// wireScrollFade() (utils/scroll-fade.ts) braucht ResizeObserver/MutationObserver -
 // no-op-Stubs, dasselbe Prinzip wie global.HTMLElement in test-popover-menu.js.
 global.ResizeObserver = class { observe() {} disconnect() {} };
 global.MutationObserver = class { observe() {} disconnect() {} };
 
-const { wireTablist } = await import('../public/utils/tablist.js');
+const { wireTablist } = await import('../public/utils/tablist.ts');
 
-/** Kleinstes Element, das die Selektorwege/Klassen von tablist.js bedient. */
+/**
+ * Kleinstes Element, das die Selektorwege/Klassen von tablist.ts bedient. Die
+ * Faelle haengen Felder an, darum ist es bewusst ohne feste Form.
+ * @returns {any}
+ */
 function el(tag, { tabId } = {}) {
   const classes = new Set();
   const attrs = {};
@@ -126,7 +131,7 @@ test('without manualActivation (default, every other wireTablist caller), ArrowR
 
 // R16 (Bewegung): der Reiterwechsel nennt seine Richtung in der Reihenfolge der
 // Leiste, damit der neue Inhalt von der Seite kommt, zu der man gewechselt hat
-// (utils/content-swap.js). Vorwaerts +1, rueckwaerts -1 - auch ueber den Umbruch
+// (utils/content-swap.ts). Vorwaerts +1, rueckwaerts -1 - auch ueber den Umbruch
 // der Pfeiltasten hinweg zaehlt die Lage in der Leiste, nicht die Taste.
 test('onChange carries the direction of the switch in tab order', () => {
   const { container, buttons } = makeTablist();
@@ -161,6 +166,7 @@ test('onChange carries the direction of the switch in tab order', () => {
 // strengste Fassung von Einrasten - haelt der aktive Reiter dort, haelt er bei
 // `proximity` erst recht). Die Reiterbreiten sind die gemessenen.
 // ---------------------------------------------------------------------------
+/** @type {Array<[id: string, start: number, end: number]>} */
 const BUDGET_TABS = [
   ['budget', 0, 82], ['accounts', 85, 148], ['plan', 151, 196], ['subscriptions', 199, 309],
   ['loans', 311, 388], ['reports', 391, 463], ['split-expenses', 465, 551],
@@ -254,3 +260,93 @@ for (const rtl of [false, true]) {
     assert.equal(Math.abs(container.scrollLeft), 0, 'going back to the first tab returns to the start');
   });
 }
+
+// R21: der erste Reiter des Schichtplans steht ohne Schichtart versteckt in der Leiste.
+test('a hidden tab is no target of the arrow keys, Home or End', () => {
+  const { container, buttons } = makeTablist();
+  buttons[1].hidden = true;
+  buttons[3].hidden = true;
+  global.document = /** @type {any} */ ({ activeElement: buttons[0] });
+  wireTablist(container, { activeId: 'shifts', manualActivation: true });
+
+  container.dispatch('keydown', keydown('ArrowRight'));
+  assert.equal(document.activeElement, buttons[2], 'ArrowRight skips the hidden tab');
+  container.dispatch('keydown', keydown('ArrowRight'));
+  assert.equal(document.activeElement, buttons[0], 'and wraps past the hidden last one');
+  container.dispatch('keydown', keydown('End'));
+  assert.equal(document.activeElement, buttons[2]);
+});
+
+test('#565: a tab out of sight is brought in by the scroll position of its own bar, no ancestor moves', () => {
+  // scrollIntoView() also scrolls an overflow:hidden ancestor, and nothing scrolls that one back.
+  const { container, buttons } = makeTablist();
+  container.clientWidth = 100;
+  container.scrollWidth = 400;
+  let asked = 0;
+  buttons.forEach((button, i) => {
+    button.getBoundingClientRect = () => ({ left: i * 100 - container.scrollLeft, right: (i + 1) * 100 - container.scrollLeft, top: 0, bottom: 20 });
+    button.scrollIntoView = () => { asked += 1; };
+  });
+  wireTablist(container, { activeId: 'overview', onChange: () => {} });
+  const start = container.scrollLeft;
+  assert.ok(start >= 300, `the last tab is in sight from the start: ${start}`);
+  container.dispatch('click', { target: buttons[0] });
+  assert.ok(container.scrollLeft < start, 'and a choice brings the first one back');
+  assert.equal(asked, 0);
+});
+
+// ------------------------------------------------------------------ Die Unterreiter (utils/sub-tabs.ts)
+
+/**
+ * Eine Leiste aus drei Reitern, gezeichnet; `chosen` sammelt, was sie dem Aufrufer meldet.
+ * @param {any} options @param {(drawn: any) => void | Promise<void>} fn
+ */
+async function withSubTabs(options, fn) {
+  await withStage({}, async (/** @type {any} */ { doc }) => {
+    const { renderSubTabs } = await import('../public/utils/sub-tabs.ts');
+    const anchor = doc.createElement('div');
+    doc.body.append(anchor);
+    /** @type {string[]} */
+    const chosen = [];
+    const bar = renderSubTabs(anchor, {
+      tabs: ['a', 'b', 'c'].map((id) => ({ id, label: id })), activeId: 'a', ariaLabel: 'Bereiche',
+      semantics: 'tabs', panelFor: () => null, onChange: (id) => chosen.push(id), ...options,
+    });
+    const tabs = /** @type {any} */ (bar.querySelectorAll('[data-tab-id]'));
+    const press = (/** @type {string} */ key) => {
+      const e = /** @type {any} */ (new PlainEvent('keydown', { bubbles: true, cancelable: true, key }));
+      doc.activeElement.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    tabs[0].focus();
+    await fn({ bar, tabs, chosen, press, focused: () => doc.activeElement.dataset.tabId });
+  });
+}
+
+test('Unterreiter als Tablist: die Pfeiltaste waehlt, Home und End springen an die Enden, am Rand geht es herum', async () => {
+  await withSubTabs({}, ({ bar, tabs, chosen, press, focused }) => {
+    assert.equal(bar.getAttribute('role'), 'tablist');
+    for (const [key, id] of [['ArrowRight', 'b'], ['End', 'c'], ['ArrowRight', 'a'], ['ArrowLeft', 'c'], ['Home', 'a']]) {
+      assert.equal(press(key), true, `${key} scrollt die Seite nicht`);
+      assert.equal(focused(), id, key);
+      assert.deepEqual(tabs.map((/** @type {any} */ tab) => tab.getAttribute('aria-selected')), ['a', 'b', 'c'].map((tab) => String(tab === id)), key);
+      assert.deepEqual(tabs.map((/** @type {any} */ tab) => tab.tabIndex), ['a', 'b', 'c'].map((tab) => (tab === id ? 0 : -1)), `${key}: EIN Halt in der Tab-Folge`);
+    }
+    assert.deepEqual(chosen, ['b', 'c', 'a', 'c', 'a']);
+    assert.equal(press('x'), false, 'andere Tasten gehoeren der Seite');
+  });
+});
+
+test('Unterreiter als Navigation: die Pfeiltaste bewegt nur den Fokus, geladen wird erst mit Klick', async () => {
+  await withSubTabs({ semantics: 'nav', hrefFor: (/** @type {string} */ id) => `/${id}` }, ({ bar, tabs, chosen, press, focused }) => {
+    assert.equal(bar.getAttribute('role'), null, 'Links sind keine Reiter');
+    for (const [key, id] of [['ArrowRight', 'b'], ['End', 'c'], ['Home', 'a'], ['ArrowLeft', 'c']]) {
+      press(key);
+      assert.equal(focused(), id, key);
+    }
+    assert.deepEqual(chosen, [], 'jeder Tastendruck laede sonst ein Modul');
+    assert.deepEqual(tabs.map((/** @type {any} */ tab) => tab.getAttribute('aria-current')), ['page', null, null]);
+    tabs[1].dispatchEvent(new PlainEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    assert.deepEqual(chosen, ['b']);
+  });
+});

@@ -4,7 +4,7 @@
  *          only, never from the files behind it.
  */
 
-export { actorForAccount, actorForUser, actorFromRequest, householdAudience, resolveRequestModuleAccess } from './actor.ts';
+export { actorForAccount, actorForUser, actorFromRequest, householdAudience, requestAsOfNow, resolveRequestModuleAccess } from './actor.ts';
 export type { Actor } from './types.ts';
 export type { Database } from './catalog.ts';
 export {
@@ -46,14 +46,17 @@ export {
   userForRequest,
   userHasCapability,
 } from './modules.ts';
+export type { PermissionRequest } from './modules.ts';
 // Row visibility (B3): one file per data type under rows/, one entry point for
 // "visible to this viewer" (rows/index.ts). The single-type fragments behind it are
 // not exported here.
 // rowVisible (B8b) is the same rule for one row a caller has already loaded.
 export { filterVisible, rowVisible, visibleWhere } from './rows/index.ts';
 export { canEditQuickLink } from './rows/quick-links.ts';
-export { normalizeVisibility, VISIBILITY_VALUES } from './rows/assignees.ts';
+export { normalizeVisibility, sameEventAudience, VISIBILITY_VALUES } from './rows/assignees.ts';
+export { householdTasksVisibleWhere, householdTaskVisible } from './rows/tasks.ts';
 export { categoryVisibleTo } from './rows/notes.ts';
+export { templateTaskVisibility } from './rows/task-templates.ts';
 export { icsSubscriptionSharedWhere } from './rows/ics-subscriptions.ts';
 export {
   asksHouseholdAudience,
@@ -61,10 +64,9 @@ export {
   HOUSEHOLD_AUDIENCE_SHOWS,
   householdAudienceAnswer,
   householdAudienceShows,
-  householdVisible,
-  householdVisibleWhere,
   modulesOutsideHouseholdAudience,
   openDisplayWallModules,
+  wallFamilyStatuses,
   wallMeals,
   wallPantryExpiring,
 } from './rows/household.ts';
@@ -87,6 +89,8 @@ export {
   ATTACHMENT_NARROW_ONLY,
   attachmentAccessMode,
   canManageDocument,
+  paperlessFolderAudienceWidens,
+  paperlessFolderMembers,
   documentClonePredicate,
   documentWidenPredicate,
   eventAudienceChanged,

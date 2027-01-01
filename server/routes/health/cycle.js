@@ -8,7 +8,7 @@
  *        (POST /cycle/import - Alles-oder-nichts, siehe dortiger Kommentar).
  *        Die
  *        Vorhersage-Logik (nächste Periode, Eisprung, fruchtbares Fenster) liegt
- *        bewusst in EINER Datei, public/utils/health-cycle.js, absichtlich
+ *        bewusst in EINER Datei, public/shared/health-cycle/, absichtlich
  *        DOM-frei geschrieben, damit sie auch außerhalb des Browsers läuft.
  *        Dieser Router speichert nur - aber server/services/cycle-reminders.js
  *        importiert dieselbe Datei für die Erinnerungs-Zeitpunkte, statt eine
@@ -26,16 +26,17 @@
 
 import express from 'express';
 import * as db from '../../db.js';
+import { withTx } from '../../db/tx.ts';
 import * as v from '../../api/formats.ts';
 import { cycleToCsv } from '../../services/health-export.js';
 import { syncCycleRemindersForUser, isEligibleCyclePartner, eligibleCyclePartners } from '../../services/cycle-reminders.js';
 // Die vier geschlossenen Wertelisten (CERVIX_MUCUS_VALUES/TEST_RESULT_VALUES/
-// INTIMACY_VALUES, CONTRACEPTION_VALUES) haben EIN Zuhause in health-cycle.js;
+// INTIMACY_VALUES, CONTRACEPTION_VALUES) haben EIN Zuhause in health-cycle/;
 // geprueft werden sie seit #2810 nur noch vom Schema vor der Route
 // (server/openapi/paths/health.js), das genau diese Listen importiert -
 // test/test-health-cycle.js haelt das am gebauten Dokument fest. Die Werte
 // fliessen hier in keinen Nachschlag, nur in die Spalte.
-import { normalizeSymptomEntries, BASAL_TEMP_UNITS } from '../../../public/utils/health-cycle.js';
+import { normalizeSymptomEntries, BASAL_TEMP_UNITS } from '../../../public/shared/health-cycle/vocabulary.ts';
 import { MAX_SYMPTOMS_COUNT } from '../../services/health-fields.js';
 import {
   log,
@@ -60,7 +61,7 @@ const router = express.Router();
 // waere dafuer die falsche Grundlage. Plausibilitaets-Grenzen sind grosszuegige
 // Koerpertemperatur-Baender, keine medizinische Norm.
 //
-// Die Einheiten selbst stehen in BASAL_TEMP_UNITS (health-cycle.js), derselben
+// Die Einheiten selbst stehen in BASAL_TEMP_UNITS (health-cycle/), derselben
 // Liste wie das Select des Tages-Logs und das OpenAPI-Dokument (#2810); jede
 // muss hier ihren Bereich haben.
 const BASAL_TEMP_RANGE = Object.freeze({ c: [34, 42], f: [93, 108] });
@@ -123,7 +124,7 @@ function replaceSymptoms(database, dayLogId, entries) {
 
 // Geschlossene Werte-Listen fuer die seit Migration 210 nullbaren Spalten
 // (kein CHECK auf der Spalte selbst, siehe dortiger Kommentar) - stehen in
-// health-cycle.js (EIN Zuhause statt dreier Kopien) und werden vom Schema vor
+// health-cycle/ (EIN Zuhause statt dreier Kopien) und werden vom Schema vor
 // der Route geprueft (#2810), nicht mehr hier.
 // intimacy, cervix_mucus, lh_test und pregnancy_test sind hart privat (siehe
 // GET /cycle/logs unten und docs/SPEC.md): INTIMACY_VALUES/CERVIX_MUCUS_VALUES/
@@ -132,7 +133,7 @@ function replaceSymptoms(database, dayLogId, entries) {
 /**
  * Gefuehle eines Tages (Mehrfachauswahl, seit Migration 211) normalisieren.
  * Anders als normalizeSymptomEntries() (offenes Schema, nur eine Format-Regex)
- * ist dies ein GESCHLOSSENES Set - MOOD_VALUES aus health-cycle.js, dieselbe
+ * ist dies ein GESCHLOSSENES Set - MOOD_VALUES aus health-cycle/, dieselbe
  * Quelle wie das Frontend-Preset - und ein unbekannter Wert ist ein Fehler
  * (400), kein still verworfener Eintrag: Gefuehle sind keine erweiterbare
  * Presets-Liste wie Symptome, sondern eine feste kleine Auswahl. Das Set und
@@ -188,16 +189,24 @@ function replaceFeelings(database, dayLogId, keys) {
 // ---- Perioden-Episoden ----
 
 // GET /cycle/periods?user_id=&from=&to=
-router.get('/cycle/periods', validateRequest(), (req, res) => {
-  const viewer   = viewerId(req);
-  const personId = req.query.user_id ? parseInt(req.query.user_id, 10) : null;
+/**
+ * The rows of GET /cycle/periods; also read by GET /summary (summary.ts).
+ * @param {number} viewer
+ * @param {any} query
+ */
+export function listCyclePeriods(viewer, query) {
+  const personId = query.user_id ? parseInt(query.user_id, 10) : null;
   const clause   = visibilityClause('p', viewer, personId);
   const params   = [...clause.params];
   let sql = `SELECT p.* FROM cycle_periods p WHERE ${clause.sql}`;
-  if (req.query.from) { sql += ' AND p.start_date >= ?'; params.push(String(req.query.from)); }
-  if (req.query.to)   { sql += ' AND p.start_date <= ?'; params.push(String(req.query.to)); }
+  if (query.from) { sql += ' AND p.start_date >= ?'; params.push(String(query.from)); }
+  if (query.to)   { sql += ' AND p.start_date <= ?'; params.push(String(query.to)); }
   sql += ' ORDER BY p.start_date DESC, p.id DESC';
-  res.json({ data: db.get().prepare(sql).all(...params) });
+  return db.get().prepare(sql).all(...params);
+}
+
+router.get('/cycle/periods', validateRequest(), (req, res) => {
+  res.json({ data: listCyclePeriods(viewerId(req), req.query) });
 });
 
 // POST /cycle/periods
@@ -276,14 +285,18 @@ router.delete('/cycle/periods/:id', validateRequest(), (req, res) => {
 // ---- Tages-Logs (Upsert je Person/Tag) ----
 
 // GET /cycle/logs?user_id=&from=&to=
-router.get('/cycle/logs', validateRequest(), (req, res) => {
-  const viewer   = viewerId(req);
-  const personId = req.query.user_id ? parseInt(req.query.user_id, 10) : null;
+/**
+ * The rows of GET /cycle/logs; also read by GET /summary (summary.ts).
+ * @param {number} viewer
+ * @param {any} query
+ */
+export function listCycleLogs(viewer, query) {
+  const personId = query.user_id ? parseInt(query.user_id, 10) : null;
   const clause   = visibilityClause('l', viewer, personId);
   const params   = [...clause.params];
   let sql = `SELECT l.* FROM cycle_day_logs l WHERE ${clause.sql}`;
-  if (req.query.from) { sql += ' AND l.log_date >= ?'; params.push(String(req.query.from)); }
-  if (req.query.to)   { sql += ' AND l.log_date <= ?'; params.push(String(req.query.to)); }
+  if (query.from) { sql += ' AND l.log_date >= ?'; params.push(String(query.from)); }
+  if (query.to)   { sql += ' AND l.log_date <= ?'; params.push(String(query.to)); }
   sql += ' ORDER BY l.log_date DESC, l.id DESC';
   const database = db.get();
   const rows = database.prepare(sql).all(...params);
@@ -296,7 +309,7 @@ router.get('/cycle/logs', validateRequest(), (req, res) => {
   // `IN (...)`).
   const symptomsByLog = symptomsForLogs(database, rows.map((row) => row.id));
   const feelingsByLog = feelingsForLogs(database, rows.map((row) => row.id));
-  res.json({ data: rows.map((row) => {
+  return rows.map((row) => {
     // Vier Felder sind hart privat: unabhängig von `visibility` nur für den
     // Eigentümer selbst sichtbar, auch wenn diese Zeile familienweit geteilt
     // ist - siehe Migration 210's Kommentar und docs/SPEC.md. Sex-Leben
@@ -311,7 +324,11 @@ router.get('/cycle/logs', validateRequest(), (req, res) => {
       feelings: feelingsByLog.get(row.id),
       ...(row.user_id === viewer ? { intimacy, cervix_mucus, lh_test, pregnancy_test } : {}),
     };
-  }) });
+  });
+}
+
+router.get('/cycle/logs', validateRequest(), (req, res) => {
+  res.json({ data: listCycleLogs(viewerId(req), req.query) });
 });
 
 // POST /cycle/logs  (Upsert: ein Eintrag je user_id + log_date)
@@ -357,7 +374,7 @@ router.post('/cycle/logs', validateRequest(), (req, res) => {
   const database = db.get();
   // Log-Zeile, ihre Symptome und ihre Gefühle zusammen, sonst könnte ein
   // Absturz dazwischen eine Teilmenge ohne die andere zurücklassen.
-  const dayLogId = database.transaction(() => {
+  const dayLogId = withTx(database, () => {
     database.prepare(`
       INSERT INTO cycle_day_logs (
         user_id, log_date, flow, note, visibility, basal_temp, basal_temp_unit,
@@ -379,7 +396,7 @@ router.post('/cycle/logs', validateRequest(), (req, res) => {
     replaceSymptoms(database, id, symptoms);
     if (feelingsProvided) replaceFeelings(database, id, feelings.keys);
     return id;
-  })();
+  });
 
   // Sofort wirksam statt erst beim naechsten periodischen Lauf: der
   // taegliche Eintrags-Hinweis (syncLogNudgeReminder) faellt weg, sobald
@@ -420,7 +437,7 @@ router.delete('/cycle/logs/:id', validateRequest(), (req, res) => {
 // ueberall sonst in diesem Modul. Die *hormonelle* Teilmenge (pill,
 // hormonal_iud, implant, injection, patch, ring) schaltet clientseitig die
 // Eisprung-/Fruchtbarkeitsvorhersage ab; Kupferspirale/Kondom/keine aendern
-// daran nichts - das entscheidet public/utils/health-cycle.js, nicht diese
+// daran nichts - das entscheidet public/shared/health-cycle/, nicht diese
 // Route. CONTRACEPTION_VALUES (aus CONTRACEPTION_TYPES abgeleitet) prueft das
 // Schema vor der Route (#2810).
 
@@ -441,11 +458,18 @@ function defaultCycleSettings(userId) {
 // Sync (isEligibleCyclePartner()/eligibleCyclePartners() in cycle-reminders.js,
 // EINE Regel statt einer zweiten Abschrift). Ohne dieses Feld muesste das
 // Frontend raten, wer eine Meldung tatsaechlich bekaeme.
-router.get('/cycle/settings', validateRequest(), (req, res) => {
-  const viewer = viewerId(req);
+/**
+ * The answer of GET /cycle/settings; also read by GET /summary (summary.ts).
+ * @param {number} viewer
+ */
+export function readCycleSettings(viewer) {
   const database = db.get();
   const row = database.prepare('SELECT * FROM cycle_settings WHERE user_id = ?').get(viewer);
-  res.json({ data: { ...(row || defaultCycleSettings(viewer)), eligible_partners: eligibleCyclePartners(database, viewer) } });
+  return { ...(row || defaultCycleSettings(viewer)), eligible_partners: eligibleCyclePartners(database, viewer) };
+}
+
+router.get('/cycle/settings', validateRequest(), (req, res) => {
+  res.json({ data: readCycleSettings(viewerId(req)) });
 });
 
 // PUT /cycle/settings
@@ -571,7 +595,7 @@ router.patch('/cycle/visibility', validateRequest(), (req, res) => {
   const visibility = req.body.visibility;
 
   const database = db.get();
-  const applyBulk = database.transaction((value) => {
+  const applyBulk = (value) => withTx(database, () => {
     const p = database.prepare('UPDATE cycle_periods  SET visibility = ? WHERE user_id = ?').run(value, viewer);
     const l = database.prepare('UPDATE cycle_day_logs SET visibility = ? WHERE user_id = ?').run(value, viewer);
     return { periods: p.changes, logs: l.changes };
@@ -768,7 +792,7 @@ router.post('/cycle/import', validateRequest(), (req, res) => {
   // Importdatei mit demselben start_date treffen dieselbe Regel: die erste
   // zaehlt, jede weitere gilt als "schon vorhanden" und wird ebenfalls
   // uebersprungen.
-  const { imported, skipped } = database.transaction(() => {
+  const { imported, skipped } = withTx(database, () => {
     const existingStarts = new Set(
       database.prepare('SELECT start_date FROM cycle_periods WHERE user_id = ?').all(viewer).map((r) => r.start_date)
     );
@@ -784,7 +808,7 @@ router.post('/cycle/import', validateRequest(), (req, res) => {
       importedCount++;
     }
     return { imported: importedCount, skipped: skippedCount };
-  })();
+  });
 
   // Sofort wirksam statt erst beim naechsten periodischen Lauf - gleiche
   // Erwartung wie nach jeder anderen Aenderung an cycle_periods in dieser

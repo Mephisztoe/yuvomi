@@ -38,9 +38,10 @@
  */
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readAuthSources } from './helpers/auth-sources.js';
 
 import { startTestServer, cookieHeader } from './server-ready.js';
+import { readFileSync } from './read-source.js';
 
 // Die Entscheidung aus D#1242 als Zahl, bewusst NICHT aus dem Servercode
 // importiert: der Test soll die Zusage messen, nicht die Konstante nachsprechen.
@@ -219,6 +220,36 @@ test('eine Sitzung von vor #1356 rueckt beim ersten Request auf 90 Tage vor', as
   assert.equal(storeExpiry(cookie), T0 + at + NINETY_DAYS, 'der Store zieht mit');
 });
 
+test('der Store schreibt den Ablauf hoechstens einmal je Minute neu', async () => {
+  // Ein Seitenaufruf schickt Dutzende Anfragen; jede schrieb die Sitzungszeile
+  // neu (SD-Karten). Die Zeile darf dafuer bis zu eine Minute hinter "letzte
+  // Anfrage + 90 Tage" liegen.
+  const cookie = cookieHeader((await login(0)).headers.get('set-cookie'));
+  /** @param {number} at */
+  const writes = async (at) => {
+    const reader = new db.constructor(db.name, { readonly: true });
+    try {
+      const before = reader.pragma('data_version', { simple: true });
+      await me(cookie, at);
+      return reader.pragma('data_version', { simple: true }) !== before;
+    } finally { reader.close(); }
+  };
+
+  assert.equal(await writes(59_000), false, 'innerhalb der Minute kein Schreibzugriff');
+  assert.equal(storeExpiry(cookie), T0 + NINETY_DAYS);
+  assert.equal(await writes(61_000), true, 'nach einer Minute zieht der Ablauf nach');
+  assert.equal(storeExpiry(cookie), T0 + 61_000 + NINETY_DAYS);
+
+  // The one path that issues a cookie without writing the row: at most a minute apart.
+  const legacy = await me(cookie.replace('yuvomi.sid=', 'oikos.sid='), 120_000);
+  const lead = expiryOf(setCookieLines(legacy, 'yuvomi.sid')[0], T0 + 120_000) - storeExpiry(cookie);
+  assert.ok(lead >= 0 && lead < 60_000, `cookie ends ${lead} ms after the row`);
+
+  // A clock set back moves the expiry back with it.
+  assert.equal(await writes(-1 * HOUR), true, 'die Uhr springt zurueck');
+  assert.equal(storeExpiry(cookie), T0 - HOUR + NINETY_DAYS);
+});
+
 test('eine faellige Auffrischung holt eine widerrufene Sitzung nicht zurueck', async () => {
   // DAS RENNEN AUS DEM REVIEW ZU #1407. Ein Request ist schon an `requireAuth`
   // vorbei und wartet in seinem Handler, waehrend die Sitzung widerrufen wird
@@ -304,9 +335,15 @@ test('keine ausgeschriebene Lebensdauer neben der Konstante', () => {
   // Kommentare werden VOR der Pruefung abgeschnitten, damit ein
   // `// SESSION_MAX_AGE_MS` hinter einem Literal nicht gruen macht; reine
   // Kommentarzeilen sind kein lebender Wert und fallen weg.
+  // Die Auth-Schicht liest der Scanner ganz (server/auth.js samt
+  // server/auth/, test/helpers/auth-sources.js), damit ein Umzug in ein Modul
+  // die Stelle nicht aus dem Blick nimmt.
   const abweichungen = [];
-  for (const datei of ['server/auth.js', 'server/middleware/csrf.js']) {
-    const quelle = readFileSync(new URL(`../${datei}`, import.meta.url), 'utf8');
+  const quellen = [
+    ...readAuthSources(),
+    { path: 'server/middleware/csrf.js', text: readFileSync(new URL('../server/middleware/csrf.js', import.meta.url), 'utf8') },
+  ];
+  for (const { path: datei, text: quelle } of quellen) {
     let imBlock = false;
     quelle.split('\n').forEach((zeile, i) => {
       let code = zeile;
@@ -321,12 +358,15 @@ test('keine ausgeschriebene Lebensdauer neben der Konstante', () => {
       if (start !== -1) { code = code.slice(0, start); imBlock = true; }
       code = code.replace(/\/\/.*$/, '');
       if (!/\bmaxAge\b/.test(code)) return;
-      if (/\bmaxAge\s*[:=?]/.test(code) && !code.includes('SESSION_MAX_AGE_MS')) {
+      // Anonymous passkey ceremonies deliberately use their challenge lifetime.
+      // test:passkeys checks short anonymous sessions and normal sessions after proof.
+      const anonymousPasskeyTTL = datei === 'server/auth/routes/passkeys.ts' && code.includes('passkeys.CHALLENGE_TTL_MS');
+      if (/\bmaxAge\s*[:=?]/.test(code) && !code.includes('SESSION_MAX_AGE_MS') && !anonymousPasskeyTTL) {
         abweichungen.push(`${datei}:${i + 1}: ${zeile.trim()}`);
       }
     });
   }
-  assert.deepEqual(abweichungen, [], 'jede maxAge-Zuweisung nennt SESSION_MAX_AGE_MS');
+  assert.deepEqual(abweichungen, [], 'session maxAge uses the normal lifetime or the named anonymous passkey lifetime');
 });
 
 // Der Offline-Abzug der Sitzung (#2293, public/sw.js) endet, wo die Sitzung

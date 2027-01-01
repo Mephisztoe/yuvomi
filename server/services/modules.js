@@ -1,14 +1,13 @@
 /**
  * Module: Third-party module registry
  * Purpose: Discover Yuvomi modules from /modules, validate manifests, and expose enabled client modules.
- * Dependencies: node:fs/promises, server/db.js
+ * Dependencies: node:fs/promises
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import * as db from '../db.js';
 import { createLogger } from '../logger.js';
-import { getSupportedLocales } from '../utils/i18n.js';
+import { getSupportedLocales, localeFromFileName } from '../utils/i18n.js';
 import { normalizeCapabilities, buildExtensionCatalog, MODULE_ID_RE as ID_RE } from './module-capabilities.js';
 import { setExtensionScopeModules } from '../scopes.js';
 import { setExtensionPermissionCatalog } from '../authorize/index.ts';
@@ -25,7 +24,6 @@ export const SUPPORTED_MANIFEST_VERSION = 1;
 
 const SAFE_RELATIVE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 const MENU_LABEL_KEY_RE = /^[a-z][a-z0-9._-]{0,79}$/;
-const MODULE_LOCALE_FILE_RE = /^([a-z]{2,3})\.json$/;
 const EXTENSION_DEFAULT_LOCALE = 'en';
 
 /** Sync cache for permissions/scopes — refreshed on each listModules(). */
@@ -61,13 +59,15 @@ export function moduleFolderPath(id) {
   return folder;
 }
 
-function cfgGet(key) {
-  const row = db.get().prepare('SELECT value FROM sync_config WHERE key = ?').get(key);
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+function cfgGet(db, key) {
+  const row = db.prepare('SELECT value FROM sync_config WHERE key = ?').get(key);
   return row ? row.value : null;
 }
 
-function cfgSet(key, value) {
-  db.get().prepare(`
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+function cfgSet(db, key, value) {
+  db.prepare(`
     INSERT INTO sync_config (key, value)
     VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
@@ -75,18 +75,20 @@ function cfgSet(key, value) {
   `).run(key, value);
 }
 
-function parseDisabledModules() {
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+function parseDisabledModules(db) {
   try {
-    const parsed = JSON.parse(cfgGet(DISABLED_KEY) || '[]');
+    const parsed = JSON.parse(cfgGet(db, DISABLED_KEY) || '[]');
     return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
   } catch {
     return [];
   }
 }
 
-function setDisabledModules(ids) {
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+function setDisabledModules(db, ids) {
   const unique = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && ID_RE.test(id)))];
-  cfgSet(DISABLED_KEY, JSON.stringify(unique));
+  cfgSet(db, DISABLED_KEY, JSON.stringify(unique));
   return unique;
 }
 
@@ -261,7 +263,7 @@ async function scanModuleLocales(basePath) {
   try {
     const entries = await fs.readdir(dir);
     return entries
-      .map((file) => file.match(MODULE_LOCALE_FILE_RE)?.[1])
+      .map(localeFromFileName)
       .filter((loc) => loc && supported.has(loc))
       .sort();
   } catch {
@@ -337,6 +339,24 @@ export const INSTALL_META_FILE = '.yuvomi-install.json';
 const INSTALL_META_MAX_BYTES = 4096;
 const INSTALL_SOURCES = new Set(['zip', 'github']);
 
+// Ein Commit, wie GitHub ihn ins Archiv schreibt: 40 Hex-Zeichen (SHA-1). Nur
+// was so aussieht, landet im Datensatz und in einer Antwort; aus diesem Wert
+// baut die Seite Links auf github.com (#2064), und ein von Hand verdorbener
+// Datensatz soll dort weder einen Pfad noch einen falschen Commit hineintragen.
+// SHA-256-Repositories gibt es auf GitHub nicht.
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+
+/**
+ * Der Commit in 40 kleinen Hex-Zeichen, sonst null. Schneidet Leerraum ab, wirft nie.
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+export function normalizeCommitSha(value) {
+  if (typeof value !== 'string') return null;
+  const sha = value.trim().toLowerCase();
+  return COMMIT_SHA_RE.test(sha) ? sha : null;
+}
+
 // Was das Dateisystem sagt, wenn der Server in den Ordner nicht schreiben darf.
 // EINE Liste fuer die Installation (module-install.js assertWritable) und die
 // Freigabe hier: beide antworten damit 503 `not_writable`, nie eine rohe
@@ -385,19 +405,64 @@ export function acquireInstallLock() {
  * Die geprueften Felder der Datei, samt `installedBy` (Nutzer-Id). Fuer den
  * Service; eine Antwort bekommt die Form aus readInstallMeta().
  */
-export async function readInstallRecord(basePath) {
+/**
+ * Die Datei roh, mit denselben Grenzen fuer jeden Leser: eine echte Datei, hoechstens
+ * INSTALL_META_MAX_BYTES, ein Objekt mit bekannter Quelle. Sonst null; wirft nie.
+ * @param {string} basePath
+ * @returns {Promise<Record<string, unknown>|null>}
+ */
+async function readRawInstallFile(basePath) {
   try {
     const file = path.join(basePath, INSTALL_META_FILE);
     const stat = await fs.lstat(file);
     if (!stat.isFile() || stat.size > INSTALL_META_MAX_BYTES) return null;
     const raw = JSON.parse(await fs.readFile(file, 'utf8'));
     if (!raw || typeof raw !== 'object' || !INSTALL_SOURCES.has(raw.source)) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Der Commit, den ein Admin an diesem Ort zuletzt eingeschaltet hat (#2064),
+ * sonst null - die Basis von GitHubs Vergleich nach dem naechsten Ersetzen.
+ * Eine eingeschaltete Fassung ist es selbst. Sonst nennt `approvedCommit` ihn:
+ * writeInstallApproval() schreibt das Feld beim Einschalten und haelt es beim
+ * Ausschalten fest, und ein Ersetzen aus demselben Repository traegt es in die
+ * neue Datei weiter (installFilesUnlocked). `approved` allein reicht nicht:
+ * Ausschalten schreibt ebenfalls `approved: false`, und eine nie freigegebene
+ * Fassung traegt denselben Wert. Bleibt intern, keine Antwort traegt es.
+ * @param {string} basePath
+ * @returns {Promise<string|null>}
+ */
+export async function readReviewBase(basePath) {
+  const raw = await readRawInstallFile(basePath);
+  if (raw?.source !== 'github') return null;
+  const commit = normalizeCommitSha(raw.commit);
+  if (!commit) return null;
+  return raw.approved === true ? commit : normalizeCommitSha(raw.approvedCommit);
+}
+
+export async function readInstallRecord(basePath) {
+  try {
+    const raw = await readRawInstallFile(basePath);
+    if (!raw) return null;
     const str = (v, max) => (typeof v === 'string' && v ? v.slice(0, max) : null);
+    // Einen Commit kennt nur eine Installation von GitHub (#2064). Ein ZIP traegt
+    // keinen, auch wenn jemand das Feld von Hand in die Datei schreibt.
+    const github = raw.source === 'github';
+    const commit = github ? normalizeCommitSha(raw.commit) : null;
+    // Nur nach einem Ersetzen aus demselben Repository mit anderem Commit
+    // (installFilesUnlocked); sonst fehlt das Feld ganz. Ohne den neuen Commit
+    // gibt es keinen Vergleich, und derselbe Commit zweimal ist keiner.
+    const previous = commit ? normalizeCommitSha(raw.previousCommit) : null;
     return {
       source: raw.source,
       url: str(raw.url, 500),
       ref: str(raw.ref, 200),
-      commit: str(raw.commit, 64),
+      commit,
+      ...(previous && previous !== commit ? { previousCommit: previous } : {}),
       path: str(raw.path, 500),
       installedAt: str(raw.installedAt, 40),
       // Nur das Literal `true` zaehlt: eine Datei, die das Feld nicht kennt
@@ -435,6 +500,18 @@ export async function writeInstallApproval(basePath, approved) {
   const file = path.join(basePath, INSTALL_META_FILE);
   const raw = JSON.parse(await fs.readFile(file, 'utf8'));
   if (!raw || typeof raw !== 'object') throw new Error('install record is not an object.');
+  // Wo der Vergleich nach dem naechsten Ersetzen beginnt (#2064): beim Commit,
+  // den ein Admin hier eingeschaltet hat. Ausschalten laesst das Feld stehen,
+  // denn die Pruefung dieser Fassung bleibt gueltig - und traegt es fuer eine
+  // Freigabe von vor dem Feld nach (`approved: true` ohne `approvedCommit`),
+  // sonst loeschte das Ausschalten genau diese Pruefung (Codex auf #2849).
+  const commit = raw.source === 'github' ? normalizeCommitSha(raw.commit) : null;
+  if (approved === true) {
+    if (commit) raw.approvedCommit = commit;
+    else delete raw.approvedCommit;
+  } else if (raw.approved === true && commit) {
+    raw.approvedCommit = commit;
+  }
   raw.approved = approved === true;
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   await fsOps.writeFile(tmp, JSON.stringify(raw, null, 2), { flag: 'wx', mode: 0o644 });
@@ -449,9 +526,10 @@ export async function writeInstallApproval(basePath, approved) {
 // Der Name zum installedBy der Datei, fuer die Details der Admin-Liste. null
 // fuer ein geloeschtes Konto (die Seite sagt dann "ein frueheres Mitglied")
 // und fuer eine Datei ohne Id.
-function installedByName(userId) {
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+function installedByName(db, userId) {
   if (!Number.isInteger(userId)) return null;
-  const row = db.get().prepare('SELECT display_name FROM users WHERE id = ?').get(userId);
+  const row = db.prepare('SELECT display_name FROM users WHERE id = ?').get(userId);
   return row?.display_name || null;
 }
 
@@ -497,7 +575,8 @@ export async function loadModuleDir(basePath, folderName) {
   return { manifest, capabilities, i18n };
 }
 
-async function readModule(folderName, disabledSet, { withInstaller = false } = {}) {
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+async function readModule(db, folderName, disabledSet, { withInstaller = false } = {}) {
   const basePath = path.join(MODULES_DIR, folderName);
   let install = null;
   try {
@@ -520,7 +599,7 @@ async function readModule(folderName, disabledSet, { withInstaller = false } = {
       // Den Namen schlaegt nur die Admin-Liste nach: fuer jede Asset-Antwort
       // (resolveAssetPath) waere das eine Zeile aus `users` je Modul, und das
       // Mitglied bekommt `install` ohnehin nicht zu sehen.
-      install = { ...meta, installedByName: withInstaller ? installedByName(installedBy) : null };
+      install = { ...meta, installedByName: withInstaller ? installedByName(db, installedBy) : null };
     }
     const { manifest, capabilities, i18n } = await loadModuleDir(basePath, folderName);
     // Ein Modul mit Installationsdatei ist aus, bis die Datei die Freigabe
@@ -579,9 +658,10 @@ function refreshExtensionCatalog(modules) {
   setExtensionPermissionCatalog(_extensionCatalog);
 }
 
-async function listModules({ admin = false } = {}) {
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+async function listModules(db, { admin = false } = {}) {
   await fs.mkdir(MODULES_DIR, { recursive: true });
-  const disabledSet = new Set(parseDisabledModules());
+  const disabledSet = new Set(parseDisabledModules(db));
   const entries = await fs.readdir(MODULES_DIR).catch((err) => {
     log.error('Could not read modules directory:', err);
     return [];
@@ -592,7 +672,7 @@ async function listModules({ admin = false } = {}) {
   // `.git` oder `.DS_Store` eines Betreibers gehoert ebenso wenig in die Liste.
   const modules = (await Promise.all(entries
     .filter((entry) => !entry.startsWith('.'))
-    .map((entry) => readModule(entry, disabledSet, { withInstaller: admin }))))
+    .map((entry) => readModule(db, entry, disabledSet, { withInstaller: admin }))))
     .filter(Boolean)
     .sort((a, b) => (a.menu?.order ?? 1000) - (b.menu?.order ?? 1000) || a.name.localeCompare(b.name));
 
@@ -605,7 +685,8 @@ async function listModules({ admin = false } = {}) {
     .map(({ install, ...rest }) => rest);
 }
 
-async function setModuleEnabled(id, enabled) {
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+async function setModuleEnabled(db, id, enabled) {
   const folder = moduleFolderPath(id);
   if (!folder) {
     const err = new Error('Invalid module id.');
@@ -628,14 +709,15 @@ async function setModuleEnabled(id, enabled) {
     throw err;
   }
   try {
-    return await applyModuleEnabled(id, folder, enabled, { writeRecord: Boolean(release) });
+    return await applyModuleEnabled(db, id, folder, enabled, { writeRecord: Boolean(release) });
   } finally {
     release?.();
   }
 }
 
-async function applyModuleEnabled(id, folder, enabled, { writeRecord = true } = {}) {
-  const modules = await listModules({ admin: true });
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+async function applyModuleEnabled(db, id, folder, enabled, { writeRecord = true } = {}) {
+  const modules = await listModules(db, { admin: true });
   const target = modules.find((module) => module.id === id);
   if (!target) {
     const err = new Error('Module not found.');
@@ -678,10 +760,10 @@ async function applyModuleEnabled(id, folder, enabled, { writeRecord = true } = 
       throw err;
     }
   }
-  const disabled = new Set(parseDisabledModules());
+  const disabled = new Set(parseDisabledModules(db));
   if (enabled) disabled.delete(id);
   else disabled.add(id);
-  setDisabledModules([...disabled]);
+  setDisabledModules(db, [...disabled]);
   if (!enabled && target.install?.approved) {
     if (!writeRecord) {
       log.warn(`Module ${id} is off, but its install record still says approved (an install or delete holds the lock, so it was left as it is).`);
@@ -693,7 +775,7 @@ async function applyModuleEnabled(id, folder, enabled, { writeRecord = true } = 
       }
     }
   }
-  return (await listModules({ admin: true })).find((module) => module.id === id);
+  return (await listModules(db, { admin: true })).find((module) => module.id === id);
 }
 
 /**
@@ -704,21 +786,25 @@ async function applyModuleEnabled(id, folder, enabled, { writeRecord = true } = 
  * seiner Installationsdatei - die liegt im Staging-Ordner, bevor er an seinen
  * Platz rueckt, es gibt also keinen Moment, in dem fremder Code schon
  * ausgeliefert wuerde.
+ *
+ * @param {ReturnType<typeof import('../db.js').get>} db
  */
-function setModuleDisabledFlag(id, disabled) {
+function setModuleDisabledFlag(db, id, disabled) {
   if (!ID_RE.test(String(id || ''))) return;
-  const set = new Set(parseDisabledModules());
+  const set = new Set(parseDisabledModules(db));
   if (disabled) set.add(id);
   else set.delete(id);
-  setDisabledModules([...set]);
+  setDisabledModules(db, [...set]);
 }
 
-function isModuleDisabled(id) {
-  return parseDisabledModules().includes(id);
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+function isModuleDisabled(db, id) {
+  return parseDisabledModules(db).includes(id);
 }
 
-async function resolveAssetPath(id, relPath) {
-  const modules = await listModules({ admin: false });
+/** @param {ReturnType<typeof import('../db.js').get>} db */
+async function resolveAssetPath(db, id, relPath) {
+  const modules = await listModules(db, { admin: false });
   const module = modules.find((item) => item.id === id);
   if (!module) {
     const err = new Error('Module not found or disabled.');

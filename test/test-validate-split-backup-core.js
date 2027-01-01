@@ -1,6 +1,6 @@
 /**
  * Test: request validation in split expenses, backup and the core routes (#2810, phase 2 section E, group 5)
- * Purpose: server/routes/split-expenses.js (28 routes), server/routes/backup.js
+ * Purpose: server/routes/split-expenses/ (29 routes), server/routes/backup.js
  *          (10), server/routes/system.js (1) and server/routes/changelog.js (1)
  *          check every request against the schema of its operation in the
  *          OpenAPI document (`validateRequest()` in every route) before the
@@ -8,7 +8,7 @@
  *          prefixes, in the order of server/index.js (express.json,
  *          defaultEmptyBody, the routers, the central error handler):
  *            - THE OWN CALLERS: every request public/pages/split-expenses.js,
- *              public/settings/pages/admin-backup.js and admin-system.js send
+ *              public/settings/pages/admin-backup.ts and admin-system.ts send
  *              passes, ids as numbers and as legacy digit text; the body of
  *              the page's `api.put(...expenses/...)` names every `required`
  *              field of its schema, read from the source;
@@ -36,7 +36,7 @@
  *              stays 403, also for a broken body;
  *            - ONE SOURCE: every list of the schema is the constant the handler
  *              reads (server/services/split-expense-fields.js,
- *              public/utils/currency-codes.js), and GET /meta hands out the
+ *              public/shared/currency-codes.ts), and GET /meta hands out the
  *              same lists.
  *          The household zone is pinned; no answer asserted here carries a
  *          date of the clock.
@@ -48,12 +48,13 @@ process.env.DB_PATH = ':memory:';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 // @ts-expect-error express 5 ships no type declarations (TS7016)
 import express from 'express';
+import { pageSource } from './page-files.js';
 
 const dbmod = await import('../server/db.js');
-const { default: splitRouter } = await import('../server/routes/split-expenses.js');
+const { resolveRequestModuleAccess } = await import('../server/authorize/index.ts');
+const { default: splitRouter } = await import('../server/routes/split-expenses/index.ts');
 const { default: backupRouter } = await import('../server/routes/backup.js');
 const { default: systemRouter } = await import('../server/routes/system.js');
 const { default: changelogRouter, buildRouter: buildChangelogRouter } = await import('../server/routes/changelog.js');
@@ -61,8 +62,8 @@ const { defaultEmptyBody } = await import('../server/middleware/empty-body.js');
 const { createErrorHandler } = await import('../server/middleware/error-handler.js');
 const { buildOpenApiSpec } = await import('../server/openapi.js');
 const fields = await import('../server/services/split-expense-fields.js');
-const { CURRENCY_CODES } = await import('../public/utils/currency-codes.js');
-const { keptConversion, exactShareBasis, conversionKept } = await import('../public/utils/split-conversion.js');
+const { CURRENCY_CODES } = await import('../public/shared/currency-codes.ts');
+const { keptConversion, exactShareBasis, conversionKept } = await import('../public/utils/split-conversion.ts');
 const db = dbmod.get();
 
 const SENTENCE = 'The request does not match the documented schema.';
@@ -98,6 +99,7 @@ app.use((/** @type {any} */ req, /** @type {any} */ _res, /** @type {() => void}
   req.authMethod = 'session';
   req.authScopes = null;
   req.session = { userId: actor.id, role: actor.role };
+  resolveRequestModuleAccess(dbmod.get(), req);
   req.sessionModuleAccess = null;
   next();
 });
@@ -260,9 +262,9 @@ const GUEST = guest.body.data.id;
 // SPLIT EXPENSES
 // ════════════════════════════════════════════════════════════════════════════
 
-test('split expenses: every route carries validateRequest(), 28 in all', () => {
+test('split expenses: every route carries validateRequest(), 31 in all', () => {
   const routes = splitRouter.stack.filter((/** @type {any} */ l) => l.route);
-  assert.equal(routes.length, 28);
+  assert.equal(routes.length, 31);
   for (const layer of routes) {
     assert.ok(layer.route.stack.some((/** @type {any} */ l) => l.name === 'validateRequestMiddleware'), layer.route.path);
   }
@@ -375,7 +377,7 @@ test('only guard: the types and bounds the handlers no longer check are the docu
   // Query: the list filters and cursors as text of at most 64, before_id from 1.
   assert.equal(queryOf(`${S}/groups`, 'status').type, 'string');
   assert.equal(queryOf(`${S}/groups/{id}/expenses`, 'category').type, 'string');
-  assert.deepEqual(queryOf(`${S}/groups/{id}/expenses`, 'budget_category'), { type: 'string' });
+  assert.deepEqual(queryOf(`${S}/groups/{id}/expenses`, 'budget_category'), { type: 'string', maxLength: 200 });
   for (const name of ['before_date', 'before_at']) assert.deepEqual(queryOf(`${S}/groups/{id}/expenses`, name), { type: 'string', maxLength: 64 }, name);
   assert.deepEqual(queryOf(`${S}/groups/{id}/activity`, 'before_at'), { type: 'string', maxLength: 64 });
   for (const path of [`${S}/groups/{id}/expenses`, `${S}/groups/{id}/activity`]) {
@@ -649,7 +651,7 @@ function putCalls(source, pathPart) {
 }
 
 // The edit dialog sends the stored conversion back while amount and currency
-// stay unchanged (public/utils/split-conversion.js). The browser's display
+// stay unchanged (public/utils/split-conversion.ts). The browser's display
 // precision is not the storage precision: HUF, IDR, IRR and COP show no
 // decimals, the server keeps two; JPY keeps none. A save without a change
 // must leave conversion and ledger as they were (Codex at #2841).
@@ -703,7 +705,7 @@ test('PUT /expenses/{id}: the dialog saves a converted expense whose stored rate
 // Exact shares of a converted expense (Codex P2 at #2841): with the stored
 // conversion kept, the server adds the shares up against `converted_amount`
 // in `converted_currency`, and the stored shares come back in that currency.
-// exactShareBasis (public/utils/split-conversion.js) is what the dialog checks
+// exactShareBasis (public/utils/split-conversion.ts) is what the dialog checks
 // against: what it accepts, the server accepts; the entered amount is a 400.
 test('PUT /expenses/{id}: exact shares of a kept conversion add up to the converted amount, as the dialog checks them', async () => {
   const created = await call('POST', `/split-expenses/groups/${GROUP}/expenses`, {
@@ -776,7 +778,7 @@ test('the own caller: the expense PUT of the page sends every required field of 
   const spec = /** @type {any} */ (buildOpenApiSpec(null, '0.0.0-test'));
   const required = /** @type {string[]} */ (spec.paths['/api/v1/split-expenses/expenses/{id}'].put.requestBody.content['application/json'].schema.required);
   assert.ok(Array.isArray(required) && required.length > 2, JSON.stringify(required));
-  const calls = putCalls(readFileSync(new URL('../public/pages/split-expenses.js', import.meta.url), 'utf8'), '/split-expenses/expenses/');
+  const calls = putCalls(pageSource('split-expenses'), '/split-expenses/expenses/');
   assert.equal(calls.length, 1, `the expense PUTs found ${JSON.stringify(calls)}`);
   for (const put of calls) {
     assert.ok(put.keys, `the body of ${put.path} is an object literal`);

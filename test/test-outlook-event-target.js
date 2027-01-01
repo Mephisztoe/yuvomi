@@ -20,8 +20,10 @@ const { createCalendarApp } = await import('./calendar-app.js');
 
 describe('Outlook-Push-Ziel an Events', () => {
   let server;
+  /** @type {string} */
   let baseUrl;
   let userId;
+  /** @type {number|bigint} */
   let accountId;
   const calId = 'AAMkAGVmMDEzcalendarid==';
 
@@ -35,6 +37,11 @@ describe('Outlook-Push-Ziel an Events', () => {
       `INSERT INTO outlook_accounts (name, ms_user_id, email, access_token, refresh_token)
        VALUES ('Papa', 'ms-user-t', 'papa@example.com', 'tok', 'ref')`
     ).run().lastInsertRowid;
+    // Nur ein eingeschalteter, beschreibbarer Kalender wird als neues Ziel angenommen.
+    d.prepare(
+      `INSERT INTO outlook_calendar_selection (account_id, calendar_id, calendar_name, can_edit, enabled)
+       VALUES (?, ?, 'Papa', 1, 1)`
+    ).run(accountId, calId);
 
     const app = await createCalendarApp({
       mount: ['calendar'],
@@ -152,6 +159,20 @@ describe('Outlook-Push-Ziel an Events', () => {
       }),
     });
     assert.strictEqual(res.status, 400, `Status sollte 400 sein, war ${res.status}`);
+  });
+
+  // 4S: die Route liest die Verbindung und reicht sie an den Dienst; ein
+  // Fehler dort fiele still in eine leere Outlook-Liste.
+  it('GET /calendar/sync-targets nennt den aktivierten, beschreibbaren Outlook-Kalender', async () => {
+    db.get().prepare(
+      `INSERT INTO outlook_calendar_selection (account_id, calendar_id, calendar_name, can_edit, enabled)
+       VALUES (?, 'targets-cal', 'Familie', 1, 1)`
+    ).run(accountId);
+    const res = await fetch(`${baseUrl}/calendar/sync-targets`);
+    const { data } = await res.json();
+    assert.strictEqual(res.status, 200);
+    assert.ok(data.outlook.some((/** @type {any} */ t) => t.accountId === accountId && t.calendarId === 'targets-cal'),
+      `Outlook-Ziel fehlt: ${JSON.stringify(data.outlook)}`);
   });
 
   it('POST /calendar lehnt account_id ohne calendar_id ab', async () => {

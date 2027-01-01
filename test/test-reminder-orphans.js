@@ -162,8 +162,11 @@ test('alle Trigger stehen auf der voll migrierten Datenbank', () => {
     "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_reminders_%'",
   ).all().map((r) => r.name).sort();
   // Seit v260 (#1912) dazu die Meldung "Umzug zurueckgenommen": sie geht mit
-  // ihrer Momentaufnahme.
-  assert.deepEqual(names, ['trg_reminders_events_ad', 'trg_reminders_shopping_move_notices_ad', 'trg_reminders_tasks_ad']);
+  // ihrer Momentaufnahme. Seit v292 (#2705) gehen die Erinnerungen einer
+  // Aufgabe auch dann, wenn ihr Faelligkeitsdatum geleert wird (Verhalten in
+  // test:tasks-routes).
+  // Seit v334 (#1702) dazu die geplante Mahlzeit.
+  assert.deepEqual(names, ['trg_reminders_events_ad', 'trg_reminders_meals_ad', 'trg_reminders_shopping_move_notices_ad', 'trg_reminders_tasks_ad', 'trg_reminders_tasks_due_cleared']);
 });
 
 // --------------------------------------------------------
@@ -268,8 +271,7 @@ test('processDueNotifications schickt keine leere Meldung an eine verwaiste Zeil
   const providers = {
     ntfy: { id: 'ntfy', send: async ({ payload }) => { payloads.push(payload); return { ok: true, status: 200 }; } },
   };
-  const counters = await processDueNotifications({
-    database: fresh,
+  const counters = await processDueNotifications(fresh, {
     channelStore: store,
     pushService: { sendPushToUser: async () => 0 },
     providers,

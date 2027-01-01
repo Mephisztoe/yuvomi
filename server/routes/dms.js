@@ -12,14 +12,17 @@ import { validateRequest } from '../api/validate-request.ts';
 import { getAdapter as defaultGetAdapter } from '../services/dms/index.js';
 import { visibleWhere } from '../authorize/index.ts';
 import { StorageError, readDocumentContent } from '../services/document-storage.js';
+import paperlessFoldersRouter from './paperless-folders.js';
 
 let adapterFactory = defaultGetAdapter;
 export function _setAdapterFactory(fn) { adapterFactory = fn || defaultGetAdapter; }
 
 const log = createLogger('DMS');
 const router = express.Router();
+router.use('/paperless', paperlessFoldersRouter);
 
-// Jede Route dieses Routers ist Sache der Admins: Konten verwalten, und das
+// Paperless prueft den Zugriff in seinen eigenen Routen. Die Routen unter
+// diesem Riegel sind Sache der Admins: Konten verwalten, und das
 // DMS ungefiltert durchsuchen, wodurch die Sichtbarkeitsgrenzen des
 // Dokumente-Moduls umgangen wuerden. Als Router-Riegel und nicht je Route
 // (#2810, Gruppe 8): eine neue Route erbt ihn, statt ihn vergessen zu koennen,
@@ -45,6 +48,9 @@ function mimeFromFilename(filename) {
     docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     xls: 'application/vnd.ms-excel',
     xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    odt: 'application/vnd.oasis.opendocument.text',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    odp: 'application/vnd.oasis.opendocument.presentation',
   };
   return map[ext] || 'application/octet-stream';
 }
@@ -229,6 +235,7 @@ router.post('/link', validateRequest(), async (req, res) => {
 
 router.post('/push', validateRequest(), async (req, res) => {
   try {
+    const database = db.get();
     const account = getAccount(Number(req.body.account_id));
     if (!account) return res.status(404).json({ error: 'DMS account not found.', code: 404, reason: 'dms_account_not_found' });
     const docId = Number(req.body.document_id);
@@ -241,7 +248,7 @@ router.post('/push', validateRequest(), async (req, res) => {
       return res.status(400).json({ error: 'Document is already stored in a DMS.', code: 400, reason: 'dms_document_already_stored' });
     }
 
-    const content = await readDocumentContent(doc, {
+    const content = await readDocumentContent(database, doc, {
       dmsResolver: async (dmsDocument) => {
         const sourceAccount = getAccount(dmsDocument.dms_account_id);
         if (!sourceAccount) throw new Error('DMS account is unavailable.');

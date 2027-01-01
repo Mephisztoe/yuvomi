@@ -96,6 +96,21 @@ const LIST_QUERY = [
 const BODY_ORDER_NOTE = ' A body outside the schema (a value that is not of its type, a number as text, a value outside its list) answers 400 '
   + 'with `fields` before anything is looked up, so it comes before the 404, 403 and 409 of the route.';
 
+/** The reward a member saves for (#1359). */
+const goalPath = () => ({
+  put: withValidationRefusal(op({
+    summary: 'Choose the reward a member saves for',
+    tag: 'Rewards',
+    params: [pathId('userId', 'User ID')],
+    stateChanging: true,
+    requestBody: body({
+      required: ['catalog_id'],
+      properties: { catalog_id: { type: ['integer', 'null'], description: 'The reward; `null` clears the goal.' } },
+    }),
+    description: `Body: { catalog_id }. A member sets their own goal, an administrator anybody's (otherwise 403); paired displays and members without write access to rewards are refused. The person has to take part in rewards (400 \`rewards_not_participating\`), the reward has to be active (404 \`rewards_reward_not_found\`) and to have units left (409 \`out_of_stock\`). The goal is answered as \`goal_id\` in the balances of the overview. It only decides what the progress bar measures: deleting the reward clears it, and while the reward is inactive or sold out the apps measure to the next affordable step instead.${BODY_ORDER_NOTE}`,
+  })),
+});
+
 export function rewardsPaths() {
   return withCaseReasons('rewards', CASE_REASONS, {
     '/api/v1/rewards/overview': {
@@ -118,6 +133,7 @@ export function rewardsPaths() {
         description: `Body: { enabled }.${BODY_ORDER_NOTE}`,
       })),
     },
+    '/api/v1/rewards/participants/{userId}/goal': goalPath(),
     '/api/v1/rewards/catalog': {
       get: withValidationRefusal(op({
         summary: 'List rewards (admin sees inactive with ?all=1)',
@@ -163,7 +179,7 @@ export function rewardsPaths() {
       delete: op({ summary: 'Delete reward', tag: 'Rewards', admin: true, params: [pathId('id', 'Reward ID')], stateChanging: true, responses: answers(200, 'Deleted', { 200: OK_ANSWER, 403: { $ref: '#/components/responses/Forbidden' } }) }),
     },
     '/api/v1/rewards/ledger': {
-      get: withValidationRefusal(op({ summary: 'Point transaction history (filter by user_id)', tag: 'Rewards', params: LIST_QUERY, description: 'Every entry carries its person, points and type. `reason` and `task_id` of an entry that belongs to a task are `null` unless the entry is the caller\'s own or the caller can see that task (same rule as GET /tasks, no admin bypass; a paired display sees only tasks with visibility `all`, the wall rule); once the task is deleted they stay with the entry\'s owner. Bonus, adjustment and redemption entries keep their `reason` for everyone. Points only: pocket money entries live in the same ledger but never appear here (see GET /rewards/money/ledger). LATE COMPLETION DECAY (household setting `tasks_late_decay_enabled`, off by default): an earn entry booked after the task\'s due day carries `decay_days` (calendar days past due at booking) and `base_points` (the point value before the reduction, `max(1, base - days)` was booked); both are `null` when nothing was reduced, and both follow the same visibility rule as `reason` and `task_id` - `null` for a task the caller may not see. A filter given twice is refused.' })),
+      get: withValidationRefusal(op({ summary: 'Point transaction history (filter by user_id)', tag: 'Rewards', params: LIST_QUERY, description: 'Every entry carries its person, points and type. `reason` and `task_id` of an entry that belongs to a task are `null` unless the entry is the caller\'s own or the caller can see that task (same rule as GET /tasks, no admin bypass; a paired display sees only tasks with visibility `all`, the wall rule); once the task is deleted they stay with the entry\'s owner. Bonus, adjustment and redemption entries keep their `reason` for everyone. An entry that came from a redemption request also carries `note`: the free text written with that request, or `null` where the caller may not read that request (its own member and those who decide requests read it). Points only: pocket money entries live in the same ledger but never appear here (see GET /rewards/money/ledger). LATE COMPLETION DECAY (household setting `tasks_late_decay_enabled`, off by default): an earn entry booked after the task\'s due day carries `decay_days` (calendar days past due at booking) and `base_points` (the point value before the reduction, `max(1, base - days)` was booked); both are `null` when nothing was reduced, and both follow the same visibility rule as `reason` and `task_id` - `null` for a task the caller may not see. A filter given twice is refused.' })),
     },
     '/api/v1/rewards/redemptions': {
       get: withValidationRefusal(op({

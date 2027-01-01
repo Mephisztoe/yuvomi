@@ -1,7 +1,7 @@
 /**
  * Tests: die Fehler der Rezepte (#1909)
  * Module: server/routes/recipes.js, server/routes/meals.js (Rezept einplanen),
- *         public/pages/recipes.js, public/utils/avatar-crop.js
+ *         public/pages/recipes/, public/utils/avatar-crop.ts
  *
  * Der Server nennt den Fall (`reason`), die Seite sagt den Satz der App - nie
  * den des Servers. Sagt der Grund, dass es das Ziel der Handlung nicht mehr
@@ -40,12 +40,13 @@ process.env.SESSION_SECRET = 'recipes-errors-test-secret';
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
 globalThis.localStorage = globalThis.localStorage ?? { getItem: () => null, setItem() {}, removeItem() {}, clear() {} };
-const { installMiniDom, MiniElement } = await import('./mini-dom.js');
+const { installMiniDom, MiniElement, MiniText } = await import('./mini-dom.js');
+const { miniDomTakesLitNodes, litDocument, nodesMarkup, mountedMarkup } = await import('./lit-markup.js');
 installMiniDom();
-// Fuer das Zeichnen der Liste: Zutaten ohne Zuordnung geben ein leeres
-// Fragment, und die Seite setzt Klassen ueber `classList`, wo der Mini-DOM nur
-// das Attribut kennt. Derselbe duenne Aufsatz wie in test-kitchen-readonly-ui.js.
-globalThis.document.createDocumentFragment ??= () => ({ childNodes: [], dataset: {}, outerHTML: '' });
+// Die Rezepte zeichnen seit PR 2c mit lit-html (utils/lit-draw.ts).
+miniDomTakesLitNodes({ MiniElement, MiniText });
+// Die Seite setzt Klassen ueber `classList`, wo der Mini-DOM nur das Attribut
+// kennt. Derselbe duenne Aufsatz wie in test-kitchen-readonly-ui.js.
 if (!Object.getOwnPropertyDescriptor(MiniElement.prototype, 'classList')) {
   Object.defineProperty(MiniElement.prototype, 'classList', {
     get() {
@@ -70,11 +71,16 @@ const { MIGRATIONS, get, _setTestDatabase } = await import('../server/db.js');
 const { default: recipesRouter } = await import('../server/routes/recipes.js');
 const { default: mealsRouter } = await import('../server/routes/meals.js');
 const { createErrorHandler } = await import('../server/middleware/error-handler.js');
-const { setPermissions } = await import('../public/permissions.js');
-const { __test: page } = await import('../public/pages/recipes.js');
-const { __test: meals } = await import('../public/pages/meals.js');
-const crop = await import('../public/utils/avatar-crop.js');
-const { CASE_MESSAGES, GONE_REASONS } = await import('../public/utils/friendly-error.js');
+const { setPermissions } = await import('../public/permissions.ts');
+const { __test: page } = await import('../public/pages/recipes/index.ts');
+const { __test: meals } = await import('../public/pages/meals/index.ts');
+const crop = await import('../public/utils/avatar-crop.ts');
+const { CASE_MESSAGES, GONE_REASONS } = await import('../public/utils/friendly-error.ts');
+// Der Stub des Loaders: nur der Pfad der App fuehrt zu ihm, und den kennt tsc nicht.
+const MODAL = '/components/modal/index.ts';
+const { openModal } = await import(MODAL);
+/** Der Griff des offenen Formulars, wie openRecipeModal() ihn an saveRecipe() gibt: gebunden an den Dialog von jetzt. */
+const griff = () => openModal({});
 
 // ---------------------------------------------------------------------------
 // Server
@@ -192,7 +198,18 @@ test('Server: der deutsche Satz zur Rezept-ID ist englisch', async () => {
 
 const SERVER_REASONS = ['recipes_recipe_not_found', 'recipes_ingredient_not_found', 'recipes_selected_pantry_item_not_found', 'meals_selected_recipe_not_found'];
 // Gruende, die KEIN "gibt es nicht mehr" sind: das Ziel steht, nur anders.
-const SERVER_CHANGED = ['recipes_ingredients_changed'];
+const SERVER_CHANGED = [
+  'recipes_ingredients_changed',
+  'meals_series_day_taken',
+  'recipes_import_blocked',
+  'recipes_import_http_status',
+  'recipes_import_no_recipe',
+  'recipes_import_not_html',
+  'recipes_import_timeout',
+  'recipes_import_too_large',
+  'recipes_import_unreachable',
+  'recipes_import_url_invalid',
+];
 
 test('Server: jeder Grund der Rezepte hat einen Satz, und jeder "gibt es nicht mehr" ist als solcher bekannt', () => {
   for (const reason of [...SERVER_REASONS, 'shopping_list_not_found']) {
@@ -219,7 +236,14 @@ const fehler = (status, reason) => Object.assign(new Error(SERVER_TEXT), {
   data: { error: SERVER_TEXT, code: status, ...(reason ? { reason } : {}) },
 });
 
-const PANTRY = [{ id: 7, name: 'Mehl', location_name: 'Keller' }, { id: 8, name: 'Zucker', location_name: 'Kueche' }];
+// Die Antwort von GET /pantry: Chargen in `data`, die Produkte in `products`.
+// Die Auswahl listet seit #1448 Teil 4 die Produkte (7, 8), nicht die Chargen.
+const PANTRY = {
+  data: [{ id: 70, product_id: 7, name: 'Mehl', location_id: 1, location_name: 'Keller' }, { id: 80, product_id: 8, name: 'Zucker', location_id: 2, location_name: 'Kueche' }],
+  products: [{ id: 7, name: 'Mehl', unit: 'kg', total_quantity: 1 }, { id: 8, name: 'Zucker', unit: 'kg', total_quantity: 2 }],
+};
+/** Die Antwort einer Zuordnung auf Mehl (Produkt 7). */
+const MEHL_MATCH = { name: 'Mehl', ingredient_key: 'mehl', pantry_product_id: 7, pantry_product_name: 'Mehl', pantry_item_id: 70, pantry_item_name: 'Mehl' };
 const rezept = (extra = {}) => ({
   id: 5, title: 'Suppe', source: 'native', meal_types: ['dinner'],
   ingredients: [{ name: 'Mehl', pantry_item_id: null }, { name: 'Salz', pantry_item_id: null }], ...extra,
@@ -303,7 +327,10 @@ function feld(wert = '') {
   return {
     value: wert, disabled: false, hidden: false, textContent: '', html: null, focused: 0, dataset: {}, handlers: {},
     focus() { this.focused += 1; },
-    replaceChildren() { this.html = ''; },
+    // Seit PR 2c zeichnet die Seite die Optionen mit lit-html (draw): das
+    // Feld nimmt die Knoten aus dessen Dokument als ihr Markup.
+    ownerDocument: litDocument,
+    replaceChildren(/** @type {unknown[]} */ ...nodes) { this.html = nodesMarkup(nodes); },
     insertAdjacentHTML(_where, html) { this.html = (this.html ?? '') + html; },
     addEventListener(type, fn) { this.handlers[type] = fn; },
     setAttribute() {}, removeAttribute() {}, appendChild() {}, closest: () => null,
@@ -327,12 +354,16 @@ function formular(werte = {}, listen = {}) {
 /** Einen Dialog oeffnen, seinen Inhalt merken und das Formular liefern. */
 function oeffne(panel, lauf) {
   let content = null;
-  globalThis.__openModal = (opts) => { content = opts.content; opts.onSave(panel); };
+  globalThis.__openModal = (opts) => { content = mountedMarkup(opts); opts.onSave(panel); };
   return Promise.resolve(lauf()).then(() => content).finally(() => { delete globalThis.__openModal; });
 }
 
 /** Optionen einer Auswahl als [Wert, Text]-Paare. */
-const optionen = (html) => [...String(html).matchAll(/<option value="([^"]*)"[^>]*>([^<]*)<\/option>/g)].map((m) => [m[1], m[2].trim()]);
+// Ein leerer Wert kann als blosses `value` kommen (lit-html, fake-dom).
+// Ein fehlendes value-Attribut liest sich als undefined (rot), ein leeres
+// (`value`, wie der Serialisierer es schreibt) als ''.
+const optionen = (html) => [...String(html).matchAll(/<option\b([^>]*)>([^<]*)<\/option>/g)]
+  .map((m) => [((v) => (v ? v[1] ?? '' : undefined))(/(?:^|\s)value(?:="([^"]*)")?(?=\s|$)/.exec(m[1])), m[2].trim()]);
 
 // --- Vorrat laden ----------------------------------------------------------
 
@@ -356,13 +387,13 @@ const ZUORDNEN_FAELLE = [
   [fehler(404, 'recipes_recipe_not_found'), 'recipes.errorRecipeGone', 'gone', 'rezept'],
   [fehler(404, 'recipes_ingredient_not_found'), 'recipes.errorIngredientGone', 'gone', 'zutat'],
   [fehler(404, 'recipes_selected_pantry_item_not_found'), 'recipes.errorSelectedPantryItemGone', 'selected', null],
-  [fehler(403, 'cross_module_access'), 'common.errorNoPermission', 'stay', null],
+  [fehler(403, 'cross_module_access'), 'common.errorCrossModuleAccess', 'stay', null],
   [fehler(400), 'common.errorGeneric', 'stay', null],
   [fehler(500), 'common.errorGeneric', 'stay', null],
 ];
 
 /** Nach dem Oeffnen nur noch Mehl im Vorrat: Zucker wurde inzwischen geloescht. */
-const vorratDanach = { get: (path) => (path === '/pantry' ? { data: [PANTRY[0]] } : { data: [] }) };
+const vorratDanach = { get: (path) => (path === '/pantry' ? { data: [PANTRY.data[0]], products: [PANTRY.products[0]] } : { data: [] }) };
 
 test('Seite: eine Zutat zuordnen - der Fall wird sein Satz; "gibt es nicht mehr" schliesst und nimmt Rezept oder Zutat aus dem Stand, die weggefallene Vorratszeile frischt die Auswahl auf', async () => {
   for (const [err, expected, art, was] of ZUORDNEN_FAELLE) {
@@ -371,7 +402,7 @@ test('Seite: eine Zutat zuordnen - der Fall wird sein Satz; "gibt es nicht mehr"
     let ersterGet = true;
     const { gets, closed, stand } = await mitSeite({}, () => mit({
       get: (path) => {
-        if (path === '/pantry' && ersterGet) { ersterGet = false; return { data: PANTRY }; }
+        if (path === '/pantry' && ersterGet) { ersterGet = false; return PANTRY; }
         return vorratDanach.get(path);
       },
       put: async () => { throw err; },
@@ -381,7 +412,7 @@ test('Seite: eine Zutat zuordnen - der Fall wird sein Satz; "gibt es nicht mehr"
     }));
     const label = `${err.status} ${err.data.reason ?? ''}`;
     assert.deepEqual(toasts, [[expected, 'danger']], label);
-    assert.equal(closed.length, art === 'gone' ? 1 : 0, `${label}: geschlossen`);
+    assert.deepEqual(closed.map((/** @type {any} */ c) => c.force), art === 'gone' ? [true] : [], `${label}: geschlossen, ohne Rueckfrage`);
     assert.equal(reloaded(gets), false, `${label}: nachgeladen ${gets.join(', ')}`);
     assert.deepEqual(stand, standNach(was), `${label}: der Stand danach`);
     const select = panel.querySelector('#pantry-match-select');
@@ -407,7 +438,7 @@ test('Seite: eine Zutat zuordnen - wechselt der Dialog zwischen Anfrage und Antw
   try {
     const panel = formular({ '#pantry-match-select': '7' });
     const { closed, gets, stand } = await mitSeite({}, () => mit({
-      get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+      get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
       put: async () => { kontext = 'ein-anderer-dialog'; throw fehler(404, 'recipes_recipe_not_found'); },
     }, async () => {
       await oeffne(panel, () => page.openPantryMatchModal(rezept(), 'Mehl'));
@@ -433,7 +464,7 @@ test('Seite: mehrere Zutaten zuordnen - derselbe Weg; die weggefallene Vorratsze
     let ersterGet = true;
     const { gets, closed, stand } = await mitSeite({}, () => mit({
       get: (path) => {
-        if (path === '/pantry' && ersterGet) { ersterGet = false; return { data: PANTRY }; }
+        if (path === '/pantry' && ersterGet) { ersterGet = false; return PANTRY; }
         return vorratDanach.get(path);
       },
       put: async () => { throw err; },
@@ -443,7 +474,7 @@ test('Seite: mehrere Zutaten zuordnen - derselbe Weg; die weggefallene Vorratsze
     }));
     const label = `${err.status} ${err.data.reason ?? ''}`;
     assert.deepEqual(toasts, [[expected, 'danger']], label);
-    assert.equal(closed.length, art === 'gone' ? 1 : 0, `${label}: geschlossen`);
+    assert.deepEqual(closed.map((/** @type {any} */ c) => c.force), art === 'gone' ? [true] : [], `${label}: geschlossen, ohne Rueckfrage`);
     assert.equal(reloaded(gets), false, `${label}: nachgeladen ${gets.join(', ')}`);
     // Gescheitert ist die erste gewaehlte Zutat (Mehl): genau sie faellt weg.
     assert.deepEqual(stand, standNach(was), `${label}: der Stand danach`);
@@ -477,10 +508,10 @@ test('Seite: ein Rezept speichern - "gibt es nicht mehr" schliesst den Dialog un
   ]) {
     const panel = formular({ '#recipe-title': 'Suppe' });
     const { gets, closed, stand } = await mitSeite({}, () => mit({ put: async () => { throw err; } },
-      () => page.saveRecipe(panel, 'edit', rezept())));
+      () => page.saveRecipe(panel, 'edit', rezept(), griff())));
     const label = `${err.status} ${err.data.reason ?? ''}`;
     assert.deepEqual(toasts, [[expected, 'danger']], label);
-    assert.equal(closed.length, gone ? 1 : 0, `${label}: geschlossen`);
+    assert.deepEqual(closed.map((/** @type {any} */ c) => c.force), gone ? [true] : [], `${label}: geschlossen, ohne Rueckfrage`);
     assert.equal(reloaded(gets), false, `${label}: nachgeladen ${gets.join(', ')}`);
     assert.deepEqual(stand, standNach(gone ? 'rezept' : null), `${label}: der Stand danach`);
     assert.equal(panel.querySelector('#recipe-save').disabled, false, `${label}: Speichern geht wieder`);
@@ -495,7 +526,7 @@ test('Seite: ein Rezept speichern - wechselt der Dialog zwischen Anfrage und Ant
     const panel = formular({ '#recipe-title': 'Suppe' });
     const { closed } = await mitSeite({}, () => mit({
       put: async () => { kontext = 'anderer'; throw fehler(404, 'recipes_recipe_not_found'); },
-    }, () => page.saveRecipe(panel, 'edit', rezept())));
+    }, () => page.saveRecipe(panel, 'edit', rezept(), griff())));
     assert.deepEqual(toasts, [['recipes.errorRecipeGone', 'danger']]);
     assert.deepEqual(closed, []);
   } finally {
@@ -527,7 +558,7 @@ test('Seite: in den Essensplan - ein Rezept, das es nicht mehr gibt, schliesst d
     }));
     const label = `${err.status} ${err.data.reason ?? ''}`;
     assert.deepEqual(toasts, [[expected, 'danger']], label);
-    assert.equal(closed.length, gone ? 1 : 0, `${label}: geschlossen`);
+    assert.deepEqual(closed.map((/** @type {any} */ c) => c.force), gone ? [true] : [], `${label}: geschlossen, ohne Rueckfrage`);
     assert.equal(reloaded(gets), false, `${label}: nachgeladen ${gets.join(', ')}`);
     assert.deepEqual(stand, standNach(gone ? 'rezept' : null), `${label}: der Stand danach`);
     assert.equal(panel.querySelector('#plan-confirm').disabled, false, `${label}: der Knopf geht wieder`);
@@ -541,7 +572,7 @@ test('Seite: auf die Einkaufsliste - Rezept oder Liste weg nimmt genau das aus d
   for (const [err, expected, was] of [
     [fehler(404, 'recipes_recipe_not_found'), 'recipes.errorRecipeGone', 'rezept'],
     [fehler(404, 'shopping_list_not_found'), 'shopping.errorListGone', 'liste'],
-    [fehler(403, 'cross_module_access'), 'common.errorNoPermission', null],
+    [fehler(403, 'cross_module_access'), 'common.errorCrossModuleAccess', null],
     [fehler(500), 'common.errorGeneric', null],
   ]) {
     const { gets, stand } = await mitSeite({}, () => mit({
@@ -620,7 +651,7 @@ test('Seite: loeschen mit Ruecknahme - "schon geloescht" ist ein Erfolg ohne Toa
 
 test('Seite: ein eigenes Bild waehlen - die Pruefung des Bildes sagt ihren Satz, ein anderer Fehler den allgemeinen, nie seinen eigenen Text', async () => {
   for (const [datei, expected] of [
-    // Falscher Typ: die Pruefung in utils/avatar-crop.js sagt ihren Satz.
+    // Falscher Typ: die Pruefung in utils/avatar-crop.ts sagt ihren Satz.
     [{ type: 'text/plain', size: 10 }, 'settings.profilePictureTypeError'],
     // Ein Bild, das sich nicht lesen laesst, weil es hier keinen FileReader
     // gibt: ein Fehler, den keine Pruefung benannt hat ("FileReader is not
@@ -750,9 +781,9 @@ test('Seite: ein offener Zuordnungsdialog speichert nach "gibt es nicht mehr" an
     const panel = formular({ '#pantry-match-select': '7' });
     await mit({
       // Was ein Nachladen jetzt holte: frische Objekte derselben Suppe.
-      get: (path) => (path === '/pantry' ? { data: PANTRY } : path === '/recipes' ? { data: [rezept()] } : { data: [] }),
+      get: (path) => (path === '/pantry' ? PANTRY : path === '/recipes' ? { data: [rezept()] } : { data: [] }),
       post: async () => { throw fehler(404, 'recipes_recipe_not_found'); },
-      put: async () => ({ data: { pantry_item_id: 7, pantry_item_name: 'Mehl' } }),
+      put: async () => ({ data: MEHL_MATCH }),
     }, async () => {
       await oeffne(panel, () => page.openPantryMatchModal(suppe, 'Mehl'));
       // Waehrend der Dialog offen steht, scheitert die Uebernahme des Eintopfs.
@@ -762,7 +793,8 @@ test('Seite: ein offener Zuordnungsdialog speichert nach "gibt es nicht mehr" an
       await panel.querySelector('#pantry-match-save').handlers.click();
     });
     const mehl = page.state.recipes.find((r) => r.id === 5).ingredients.find((i) => i.name === 'Mehl');
-    assert.equal(mehl.pantry_item_id, 7, 'die Zuordnung steht im Stand, den die Liste zeichnet');
+    assert.ok(mehl, 'Mehl steht im Eintopf');
+    assert.equal(mehl.pantry_product_id, 7, 'die Zuordnung steht im Stand, den die Liste zeichnet');
   });
 });
 
@@ -802,7 +834,7 @@ test('Seite: Zutat weg - jede Zutat mit demselben Schluessel wie beim Server fae
   const zutaten = [{ name: 'Salz', pantry_item_id: null }, { name: '  salz ', pantry_item_id: null }, { name: 'SALZ  ', pantry_item_id: null }, { name: 'Salzbutter', pantry_item_id: null }, { name: 'Mehl', pantry_item_id: null }];
   const panel = formular({ '#pantry-match-select': '7' });
   const { stand } = await mitSeite({ recipes: [rezept({ ingredients: zutaten.map((z) => ({ ...z })) })] }, () => mit({
-    get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+    get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
     put: async () => { throw fehler(404, 'recipes_ingredient_not_found'); },
   }, async () => {
     await oeffne(panel, () => page.openPantryMatchModal(page.state.recipes[0], 'Salz'));
@@ -845,7 +877,7 @@ test('Seite: verlassen und zurueck (neuer Container), dann kommt eine spaete "gi
       };
       const panel = formular({ '#pantry-match-select': '7', '#plan-date': '20.10.2026', '#plan-type': 'dinner' });
       const { stand } = await mitSeite({}, () => mit({
-        get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+        get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
         put: async () => zurueck(), post: async () => zurueck(),
       }, () => lauf(panel)));
       assert.deepEqual(stand, STAND_VORHER, `${name}: der neue Stand bleibt`);
@@ -871,7 +903,7 @@ test('Seite: Zuordnen haengt, das Rezept wird inzwischen gespeichert - die spaet
       let freigeben;
       const tor = new Promise((r) => { freigeben = r; });
       return mit({
-        get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+        get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
         put: async (path) => {
           if (path.endsWith('/ingredient-match')) { await tor; throw fehler(404, 'recipes_ingredient_not_found'); }
           // Das Speichern des Rezepts: der Server legt Mehl wieder an.
@@ -881,7 +913,7 @@ test('Seite: Zuordnen haengt, das Rezept wird inzwischen gespeichert - die spaet
         await oeffne(panel, () => oeffnen(page.state.recipes[0]));
         const zuordnen = panel.querySelector(speichernKnopf).handlers.click();
         // Waehrend das Zuordnen haengt, speichert der Nutzer das Rezept.
-        await page.saveRecipe(formular({ '#recipe-title': 'Suppe' }), 'edit', page.state.recipes[0]);
+        await page.saveRecipe(formular({ '#recipe-title': 'Suppe' }), 'edit', page.state.recipes[0], griff());
         freigeben();
         await zuordnen;
       });
@@ -912,7 +944,7 @@ test('Seite: gewaehlte Vorratszeile weg, aber Seite verlassen und zurueck oder D
       try {
         const neu = { querySelector: () => null, querySelectorAll: () => [], isConnected: true };
         const { gets } = await mitSeite({}, () => mit({
-          get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+          get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
           put: async () => {
             if (art === 'seite') page.setContainerForTest(neu); else kontext = 'ein-anderer-dialog';
             throw fehler(404, 'recipes_selected_pantry_item_not_found');
@@ -953,7 +985,7 @@ test('Seite: das letzte Rezept der gewaehlten Quelle ist weg - der Quellenfilter
 // #1997: die ERFOLGSWEGE. Eine Antwort, die erst kommt, nachdem der Nutzer den
 // Dialog geschlossen und einen anderen geoeffnet hat, darf nur den EIGENEN
 // schliessen. Ob der Slot noch denselben Dialog haelt, entscheidet
-// closeModal({ context }) in components/modal.js (dort am echten Modul
+// closeModal({ context }) in components/modal/ (dort am echten Modul
 // gemessen, test-modal-dead-time.js); hier zaehlt die Verdrahtung: jeder
 // Erfolgsweg reicht den VOR der Anfrage gemerkten Kontext hinein, und die
 // Zuordnen-Wege zeichnen nur auf der Seite, die noch steht, und tragen den
@@ -974,7 +1006,7 @@ test('Seite: Erfolg nach Dialogwechsel - jeder Erfolgsweg schliesst nur mit dem 
       await oeffne(panel, () => page.openPantryBulkMatchModal(page.state.recipes[0]));
       await panel.querySelector('#pantry-bulk-match-save').handlers.click();
     }],
-    ['speichern', () => page.saveRecipe(formular({ '#recipe-title': 'Suppe' }), 'edit', page.state.recipes[0])],
+    ['speichern', () => page.saveRecipe(formular({ '#recipe-title': 'Suppe' }), 'edit', page.state.recipes[0], griff())],
     ['einplanen', async () => {
       const panel = formular({ '#plan-date': '20.10.2026', '#plan-type': 'dinner' });
       await oeffne(panel, () => page.planRecipe(page.state.recipes[0], null));
@@ -988,9 +1020,9 @@ test('Seite: Erfolg nach Dialogwechsel - jeder Erfolgsweg schliesst nur mit dem 
     const wechsel = async (antwort) => { kontext = 'ein-anderer-dialog'; return antwort; };
     try {
       const { closed } = await mitSeite({}, () => mit({
-        get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+        get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
         put: (path) => wechsel({ data: path.endsWith('/ingredient-match')
-          ? { pantry_item_id: 7, pantry_item_name: 'Mehl' } : rezept() }),
+          ? MEHL_MATCH : rezept() }),
         post: () => wechsel({ data: {} }),
       }, lauf));
       assert.equal(closed.length, 1, `${name}: genau ein Schliessen`);
@@ -1036,19 +1068,23 @@ test('Seite: Zuordnen-Erfolg - gezeichnet nur auf der Seite, die noch steht; Fok
           isConnected: true,
         };
         globalThis.__isOwnModalOpen = () => eigenerOffen;
+        // Spalte und offenes Blatt: gesucht wird im Dokument (#3816), nicht nur in der Seite.
+        const imDokument = document.querySelectorAll;
         try {
           await mitSeite({}, async () => {
             page.setContainerForTest(seite);
+            document.querySelectorAll = /** @type {any} */ (seite.querySelectorAll);
             await mit({
-              get: (path) => (path === '/pantry' ? { data: PANTRY } : { data: [] }),
+              get: (path) => (path === '/pantry' ? PANTRY : { data: [] }),
               put: async () => {
                 if (!seiteBleibt) seite.isConnected = false;
                 gezeichnet.length = 0;
-                return { data: { pantry_item_id: 7, pantry_item_name: 'Mehl' } };
+                return { data: MEHL_MATCH };
               },
             }, lauf);
           });
         } finally {
+          document.querySelectorAll = imDokument;
           delete globalThis.__isOwnModalOpen;
         }
         const label = `${name}, ${fall}`;
@@ -1137,5 +1173,37 @@ test('Essensplan: Erfolg nach Dialogwechsel - schliesst nur mit dem Kontext von 
         Object.assign(meals.state, zuvor);
       }
     }
+  }
+});
+
+// Die Auswahl der Detailspalte schreibt `?open=` per push/replaceState am Router
+// vorbei. Der alte Token verglich die Adresse und liess die Zuordnung dann nicht
+// mehr aufgehen; der Oeffnungswunsch sieht das nicht, also beendet
+// renderRecipePane ihn, sobald es ein ANDERES Rezept zeichnet (Rezepte PR 2).
+test('#1997: ein anderes Rezept in der Spalte beendet die wartende Zuordnung', async () => {
+  const vorher = page.state.recipes;
+  const zuordnen = { id: 5, title: 'Reispfanne', source: 'native', ingredients: [{ name: 'Reis', quantity: '200 g' }] };
+  const andere = { id: 6, title: 'Suppe', source: 'native', ingredients: [] };
+  page.state.recipes = [zuordnen, andere];
+  const g = /** @type {any} */ (globalThis);
+  g.__apiStub = { get: async () => ({ data: [] }) };
+  try {
+    for (const [gezeichnet, erwartet] of [[zuordnen.id, 1], [andere.id, 0]]) {
+      /** @type {unknown[]} */
+      const geoeffnet = [];
+      g.__openModal = (/** @type {{ title?: string }} */ opts) => { geoeffnet.push(opts?.title); };
+      page.renderRecipePane(zuordnen.id, new MiniElement('div'));
+      const lauf = page.openPantryMatchModal(zuordnen, 'Reis');
+      // Waehrend der Vorrat laedt, zeichnet die Spalte ein Rezept.
+      page.renderRecipePane(gezeichnet, new MiniElement('div'));
+      await lauf;
+      assert.equal(geoeffnet.length, erwartet, gezeichnet === zuordnen.id
+        ? 'dasselbe Rezept neu gezeichnet: die Zuordnung geht auf (Gegenprobe)'
+        : 'ein anderes Rezept gewaehlt: die Zuordnung des alten geht nicht mehr auf');
+    }
+  } finally {
+    page.state.recipes = vorher;
+    delete g.__openModal;
+    delete g.__apiStub;
   }
 });

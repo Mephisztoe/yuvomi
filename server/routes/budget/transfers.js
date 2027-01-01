@@ -2,12 +2,14 @@
 import express from 'express';
 import { validateRequest } from '../../api/validate-request.ts';
 import * as db from '../../db.js';
+import { withTx } from '../../db/tx.ts';
 import { str, num, date as validateDate, MAX_TITLE } from '../../api/formats.ts';
 import { normalizeBudgetVisibility } from '../../authorize/index.ts';
 import { todayKey } from '../../utils/timezone.js';
 import { createTransfer, transferPair, mirrorTransfer, transferIncomeCategory, TRANSFER_SAVING_CATEGORY, TRANSFER_SAVING_SUBCATEGORY } from '../../services/budget-transfers.js';
 import { budgetFilter, mayEdit, getBudgetMode, defaultCategory, validExpenseCategoryKeys, validateSubcategory, validateAccountRef, transferCurrenciesMatch, isArchivedBudgetAccount, transferAmountFitsCurrency, budgetAccountCurrency,
   RECURRENCE_INTERVAL_KEYS, MAX_INTERVAL_COUNT, freezeSeriesPast, materializeSeriesStart } from './helpers.js';
+import { gridStartAfterConfirmed, moveSeriesGrid, confirmationTime, keepDueDay, recordCoverage } from './confirmed-entries.js';
 
 const router = express.Router();
 
@@ -84,11 +86,14 @@ function values(req, base = null, currentPartner = null) {
     errors: ['Amount must match the account currency precision.'], reason: 'entry_amount_invalid',
   };
   const me = req.authUserId || req.session.userId;
+  const isRecurring = pick('is_recurring', base?.is_recurring ?? false) ? 1 : 0;
+  const prevPending = /** @type {any} */ (base)?.is_pending;
   return { title: title.value, amount: amount.value, category, subcategory,
     date: date.value, from_account_id: from.value, to_account_id: to.value,
-    is_recurring: pick('is_recurring', base?.is_recurring ?? false) ? 1 : 0,
+    is_recurring: isRecurring,
     recurrence_interval: interval, recurrence_interval_count: count,
-    recurrence_confirm: pick('recurrence_confirm', base?.recurrence_confirm ?? false) ? 1 : 0,
+    recurrence_confirm: isRecurring && pick('recurrence_confirm', base?.recurrence_confirm ?? false) ? 1 : 0,
+    is_pending: isRecurring ? (prevPending ?? 0) : (pick('is_pending', prevPending ?? false) ? 1 : 0),
     visibility: normalizeBudgetVisibility(pick('visibility', base?.visibility), getBudgetMode() === 'personal' ? 'private' : 'shared'),
     created_by: base?.created_by ?? me, owner_id: base?.owner_id ?? me };
 }
@@ -107,9 +112,13 @@ function guard(res, v) {
 function writeBooking(entry, v) {
   const database = db.get();
   const partner = transferPair(database, entry);
+  const pending = v.is_pending ?? entry.is_pending;
   database.prepare(`UPDATE budget_entries SET title = ?, amount = ?, category = ?, subcategory = ?,
-    date = ?, account_id = ?, visibility = ? WHERE id = ?`)
-    .run(v.title, -v.amount, v.category, v.subcategory, v.date, v.from_account_id, v.visibility, entry.id);
+    date = ?, account_id = ?, visibility = ?, is_pending = ?,
+    confirmed_at = CASE WHEN ? = is_pending OR ? THEN confirmed_at WHEN is_pending = 1 THEN ? END WHERE id = ?`)
+    .run(v.title, -v.amount, v.category, v.subcategory, v.date, v.from_account_id, v.visibility, pending, pending, v.generated ? 1 : 0, confirmationTime(), entry.id);
+  keepDueDay(database, entry, v.date);
+  recordCoverage(database, entry);
   database.prepare(`UPDATE budget_entries SET account_id = ?, category = ?, subcategory = '' WHERE id = ?`)
     .run(v.to_account_id, transferIncomeCategory(database), partner.id);
   mirrorTransfer(database, entry.id);
@@ -130,7 +139,7 @@ router.put('/transfers/:id', validateRequest(), (req, res) => {
     && (k === 'recurrence_interval' ? v[k] !== entry[k] : Number(v[k]) !== Number(entry[k])))) {
     return res.status(400).json({ error: 'Change the recurrence through the transfer series.', reason: 'transfer_series_required', code: 400 });
   }
-  db.get().transaction(() => writeBooking(entry, v))();
+  withTx(db.get(), () => writeBooking(entry, v));
   res.json({ data: response(load(entry.id)) });
 });
 router.put('/transfers/:id/series', validateRequest(), (req, res) => {
@@ -144,8 +153,10 @@ router.put('/transfers/:id/series', validateRequest(), (req, res) => {
   const cutoff = todayKey(db.get());
   const gridChanged = v.date !== definition.start_date || v.recurrence_interval !== anchor.recurrence_interval || v.recurrence_interval_count !== anchor.recurrence_interval_count;
   if (gridChanged && anchor.date < cutoff && v.date.slice(0, 7) < anchor.date.slice(0, 7)) return res.status(400).json({ error: 'Series start cannot precede its first booked month.', code: 400 });
-  db.get().transaction(() => {
-    if (gridChanged) freezeSeriesPast(db.get(), anchor.id, cutoff);
+  const sameRhythm = v.recurrence_interval === anchor.recurrence_interval && v.recurrence_interval_count === anchor.recurrence_interval_count;
+  const gridStart = gridChanged ? gridStartAfterConfirmed(db.get(), anchor, definition, cutoff, sameRhythm) : cutoff;
+  withTx(db.get(), () => {
+    if (gridChanged) freezeSeriesPast(db.get(), anchor.id, gridStart);
     for (const [row, sign, account, category, subcategory] of [
       [anchor, -1, v.from_account_id, v.category, v.subcategory],
       [partner, 1, v.to_account_id, transferIncomeCategory(db.get()), ''],
@@ -157,20 +168,18 @@ router.put('/transfers/:id/series', validateRequest(), (req, res) => {
     }
     if (anchor.date >= cutoff) writeBooking(anchor, v);
     if (gridChanged) {
-      db.get().prepare('DELETE FROM budget_entries WHERE recurrence_parent_id IN (?, ?) AND date >= ?').run(anchor.id, partner.id, cutoff);
-      db.get().prepare('UPDATE budget_series SET grid_from = ? WHERE anchor_id IN (?, ?)').run(cutoff, anchor.id, partner.id);
+      for (const leg of [anchor, partner]) moveSeriesGrid(db.get(), leg, leg === anchor ? definition : current.other, { gridStart, today: cutoff, sameRhythm });
       if (anchor.date < cutoff && v.date >= cutoff) materializeSeriesStart(db.get(), anchor.id);
-    } else {
-      const future = db.get().prepare('SELECT * FROM budget_entries WHERE recurrence_parent_id = ? AND date >= ?').all(anchor.id, cutoff);
-      for (const row of future) {
-        writeBooking(row, { ...v, date: row.date });
-        db.get().prepare('UPDATE budget_entries SET is_pending = ? WHERE id IN (?, ?)').run(v.recurrence_confirm, row.id, row.transfer_entry_id);
-      }
     }
+    // Confirmed occurrences are booked and stay as they are (#3489); the open
+    // ones that are left take the new values. One from an earlier rhythm keeps its
+    // amount, the new one is for another period.
+    const open = db.get().prepare('SELECT * FROM budget_entries WHERE recurrence_parent_id = ? AND date >= ? AND confirmed_at IS NULL').all(anchor.id, cutoff);
+    for (const row of open) writeBooking(row, { ...v, amount: row.covers_until ? Math.abs(row.amount) : v.amount, date: row.date, is_pending: v.recurrence_confirm, generated: true });
     // Visibility is a permission choice for the whole series, including its past.
     db.get().prepare('UPDATE budget_entries SET visibility = ? WHERE id IN (?, ?) OR recurrence_parent_id IN (?, ?)')
       .run(v.visibility, anchor.id, partner.id, anchor.id, partner.id);
-  })();
+  });
   res.json({ data: response(load(anchor.id)) });
 });
 export default router;

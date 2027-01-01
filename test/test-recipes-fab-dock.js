@@ -1,7 +1,7 @@
 /**
  * Modul: Test - der "Neues Rezept"-Knopf bleibt nach dem Andocken sichtbar und im DOM.
  * Zweck: Auf dem Desktop dockt der Router den Page-FAB in den Aktions-Slot des
- *        Modulkopfs (`dockFabIntoToolbar()` in router.js: der ERSTE
+ *        Modulkopfs (`dockFabIntoToolbar()` in shell/router/fab-dock.ts: der ERSTE
  *        `.page-toolbar__actions` unter #main-content). Auf der Rezepte-Seite war
  *        dieser Slot zugleich der Container des Quellenfilters - und der wird
  *        per `hidden` geschaltet und per `replaceChildren()` neu befuellt.
@@ -13,9 +13,9 @@
  *             DOM, und kein spaeterer Router-Schritt holt ihn zurueck.
  *
  *        GEMESSEN WIRD DAS PROGRAMM, NICHT EIN NACHBAU. Die Seite laeuft durch ihr
- *        echtes `render()` (Browser-Loader), und das Andocken durch die echten
- *        Funktionen aus router.js - sie werden aus dem Quelltext geschnitten und
- *        ausgefuehrt, in derselben Reihenfolge wie `renderPage()`: einmal nach dem
+ *        echtes `render()` (Browser-Loader), und das Andocken durch das echte
+ *        `adoptPageFab()` aus shell/router/fab-dock.ts, in derselben Reihenfolge
+ *        wie `renderPage()`: einmal nach dem
  *        synchronen Teil von `render()`, einmal nach dessen Ende. Ein Nachbau des
  *        Andockens wuerde weiter gruen melden, wenn der Router seinen Slot anders
  *        waehlt.
@@ -30,382 +30,25 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { createContext, runInContext } from 'node:vm';
-import { eachRule } from './css-rules.js';
+import { sheet, token, elementOf, PHONE, DESKTOP } from './css-cascade.js';
+import { appCss, live, within } from './drawn-app.js';
 
 /* ===========================================================================
  * DOM-Doppel
  * ======================================================================== */
 
-const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
-const kebab = (key) => key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+// Seit Rezepte PR 2c zeichnet die Seite mit lit-html: der Baum ist der aus
+// test/fake-dom.js (ihm kann lit-html Knoten einhaengen), nicht mehr ein
+// eigenes Doppel. Zwei Eigenheiten des alten Doppels bleiben, weil der
+// Baustein Liste + Detail sie liest: ein ausgeblendetes Element hat keine
+// Boxen (die Vorwahl zaehlt nur SICHTBARE Zeilen), alle anderen eine.
+// Lose wie das Doppel davor: die Faelle fragen Selektoren, deren Treffer sie zusichern.
+const { FakeDocument, FakeElement } = /** @type {any} */ (await import('./fake-dom.js'));
+FakeElement.prototype.getClientRects = function getClientRects() {
+  return this.closest('[hidden]') ? [] : [this.getBoundingClientRect()];
+};
 
-class FakeText {
-  constructor(data) {
-    this.nodeType = 3;
-    this.data = String(data);
-    this.parentNode = null;
-  }
-
-  get textContent() { return this.data; }
-
-  remove() { this.parentNode?.removeChild(this); }
-}
-
-class FakeElement {
-  constructor(doc, tag) {
-    this.ownerDocument = doc;
-    this.nodeType = 1;
-    this.localName = tag.toLowerCase();
-    this.tagName = this.localName.toUpperCase();
-    this.attrs = new Map();
-    this.childNodes = [];
-    this.parentNode = null;
-    this.listeners = {};
-    this.style = {};
-    const el = this;
-    this.dataset = new Proxy({}, {
-      get: (_, key) => (typeof key === 'string' ? el.getAttribute(`data-${kebab(key)}`) ?? undefined : undefined),
-      set: (_, key, value) => { el.setAttribute(`data-${kebab(key)}`, value); return true; },
-      has: (_, key) => el.hasAttribute(`data-${kebab(key)}`),
-      deleteProperty: (_, key) => { el.removeAttribute(`data-${kebab(key)}`); return true; },
-    });
-  }
-
-  // Reflektierte Attribute - nur die, an denen hier etwas haengt.
-  get id() { return this.getAttribute('id') ?? ''; }
-  set id(value) { this.setAttribute('id', value); }
-  get className() { return this.getAttribute('class') ?? ''; }
-  set className(value) { this.setAttribute('class', value); }
-  get hidden() { return this.hasAttribute('hidden'); }
-  set hidden(value) { if (value) this.setAttribute('hidden', ''); else this.removeAttribute('hidden'); }
-
-  get classList() {
-    const el = this;
-    const read = () => el.className.split(/\s+/).filter(Boolean);
-    const write = (list) => { el.className = [...new Set(list)].join(' '); };
-    return {
-      add: (...names) => write([...read(), ...names]),
-      remove: (...names) => write(read().filter((n) => !names.includes(n))),
-      contains: (name) => read().includes(name),
-      toggle: (name, force) => {
-        const on = force ?? !read().includes(name);
-        if (on) write([...read(), name]); else write(read().filter((n) => n !== name));
-        return on;
-      },
-    };
-  }
-
-  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
-  setAttribute(name, value) { this.attrs.set(name, String(value)); }
-  removeAttribute(name) { this.attrs.delete(name); }
-  hasAttribute(name) { return this.attrs.has(name); }
-  toggleAttribute(name, force) {
-    const on = force ?? !this.hasAttribute(name);
-    if (on) this.setAttribute(name, ''); else this.removeAttribute(name);
-    return on;
-  }
-
-  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
-  get firstElementChild() { return this.children[0] ?? null; }
-  get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
-  get isConnected() {
-    let node = this;
-    while (node.parentNode) node = node.parentNode;
-    return node === this.ownerDocument.documentElement;
-  }
-
-  get textContent() { return this.childNodes.map((n) => n.textContent).join(''); }
-  set textContent(value) { this.replaceChildren(...(value === '' || value == null ? [] : [new FakeText(value)])); }
-
-  removeChild(node) {
-    this.childNodes = this.childNodes.filter((n) => n !== node);
-    node.parentNode = null;
-    return node;
-  }
-
-  /** Knoten fuer das Einfuegen vorbereiten: Fragmente geben ihre Kinder ab, Strings werden Text. */
-  static adopt(nodes) {
-    return nodes.flatMap((n) => {
-      if (typeof n === 'string') return [new FakeText(n)];
-      if (n.localName === '#fragment') {
-        const kids = [...n.childNodes];
-        n.childNodes = [];
-        return kids;
-      }
-      return [n];
-    });
-  }
-
-  insertAt(index, nodes) {
-    const adopted = FakeElement.adopt(nodes);
-    for (const node of adopted) node.parentNode?.removeChild(node);
-    // Der Index kann sich durch das Herausloesen aus DIESEM Knoten verschoben haben.
-    const at = Math.min(index, this.childNodes.length);
-    this.childNodes.splice(at, 0, ...adopted);
-    for (const node of adopted) node.parentNode = this;
-  }
-
-  append(...nodes) { this.insertAt(this.childNodes.length, nodes); }
-  appendChild(node) { this.append(node); return node; }
-  prepend(...nodes) { this.insertAt(0, nodes); }
-  insertBefore(node, ref) {
-    const i = ref ? this.childNodes.indexOf(ref) : this.childNodes.length;
-    this.insertAt(i < 0 ? this.childNodes.length : i, [node]);
-    return node;
-  }
-  replaceChildren(...nodes) {
-    for (const n of this.childNodes) n.parentNode = null;
-    this.childNodes = [];
-    this.append(...nodes);
-  }
-  remove() { this.parentNode?.removeChild(this); }
-  before(...nodes) { const p = this.parentNode; if (p) p.insertAt(p.childNodes.indexOf(this), nodes); }
-  after(...nodes) { const p = this.parentNode; if (p) p.insertAt(p.childNodes.indexOf(this) + 1, nodes); }
-
-  insertAdjacentHTML(position, html) {
-    const nodes = parseHtml(this.ownerDocument, html);
-    if (position === 'beforeend') this.append(...nodes);
-    else if (position === 'afterbegin') this.prepend(...nodes);
-    else if (position === 'beforebegin') this.before(...nodes);
-    else if (position === 'afterend') this.after(...nodes);
-    else throw new Error(`insertAdjacentHTML: unbekannte Position ${position}`);
-  }
-
-  insertAdjacentElement(position, node) {
-    if (position === 'beforeend') this.append(node);
-    else if (position === 'afterbegin') this.prepend(node);
-    else if (position === 'beforebegin') this.before(node);
-    else if (position === 'afterend') this.after(node);
-    return node;
-  }
-
-  contains(node) {
-    for (let n = node; n; n = n.parentNode) if (n === this) return true;
-    return false;
-  }
-
-  *descendants() {
-    for (const child of this.children) {
-      yield child;
-      yield* child.descendants();
-    }
-  }
-
-  matches(selector) { return selectorList(selector).some((s) => matchComplex(this, s)); }
-  closest(selector) {
-    for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(selector)) return n;
-    return null;
-  }
-  querySelectorAll(selector) {
-    const list = selectorList(selector);
-    return [...this.descendants()].filter((el) => list.some((s) => matchComplex(el, s)));
-  }
-  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
-
-  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
-  removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] ?? []).filter((f) => f !== fn); }
-  dispatchEvent() { return true; }
-  focus() {}
-  blur() {}
-  /** Ruft die eigenen click-Listener - ohne Bubbling, das braucht hier niemand. */
-  click() {
-    const event = { type: 'click', target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} };
-    for (const fn of this.listeners.click ?? []) fn(event);
-  }
-  scrollIntoView() {}
-  getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  // Der Baustein zaehlt nur SICHTBARE Zeilen (Pfeiltasten, Vorwahl) - wie im
-  // Browser: ein ausgeblendetes Element hat keine Boxen.
-  getClientRects() { return this.hidden ? [] : [{}]; }
-}
-
-class FakeDocument {
-  constructor() {
-    this.documentElement = new FakeElement(this, 'html');
-    this.body = new FakeElement(this, 'body');
-    this.documentElement.append(this.body);
-    this.activeElement = this.body;
-  }
-
-  createElement(tag) { return new FakeElement(this, tag); }
-  createElementNS(_, tag) { return new FakeElement(this, tag); }
-  createTextNode(data) { return new FakeText(data); }
-  createDocumentFragment() { return new FakeElement(this, '#fragment'); }
-  getElementById(id) { return this.documentElement.querySelector(`#${id}`); }
-  querySelector(selector) { return this.documentElement.querySelector(selector); }
-  querySelectorAll(selector) { return this.documentElement.querySelectorAll(selector); }
-  addEventListener() {}
-  removeEventListener() {}
-}
-
-/** HTML in Knoten: Tags, Attribute, Text; Kommentare fallen weg. */
-function parseHtml(doc, html) {
-  const root = doc.createDocumentFragment();
-  const stack = [root];
-  const token = /<!--[\s\S]*?-->|<\/([a-zA-Z][\w-]*)\s*>|<([a-zA-Z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>|([^<]+)/g;
-  for (const m of html.matchAll(token)) {
-    const top = stack.at(-1);
-    if (m[1]) {
-      const at = stack.findLastIndex((n) => n.localName === m[1].toLowerCase());
-      if (at > 0) stack.length = at;
-    } else if (m[2]) {
-      const el = doc.createElement(m[2]);
-      const attrText = m[3].replace(/\/\s*$/, '');
-      for (const a of attrText.matchAll(/([^\s=/>"']+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+)))?/g)) {
-        el.setAttribute(a[1].toLowerCase(), a[2] ?? a[3] ?? a[4] ?? '');
-      }
-      top.append(el);
-      if (!VOID.has(el.localName) && !/\/\s*$/.test(m[3])) stack.push(el);
-    } else if (m[4] && m[4].trim()) {
-      top.append(new FakeText(m[4]));
-    }
-  }
-  return [...root.childNodes];
-}
-
-/* --- Selektoren ---------------------------------------------------------- */
-
-function splitTop(text, sep) {
-  const out = [];
-  let depth = 0;
-  let from = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text[i];
-    if (c === '(' || c === '[') depth += 1;
-    else if (c === ')' || c === ']') depth -= 1;
-    else if (depth === 0 && c === sep) { out.push(text.slice(from, i)); from = i + 1; }
-  }
-  out.push(text.slice(from));
-  return out.map((s) => s.trim()).filter(Boolean);
-}
-
-/** `a b > c` in [{ compound, combinator }] von rechts gelesen. */
-function parseComplex(selector) {
-  const parts = [];
-  let depth = 0;
-  let current = '';
-  let pending = ' ';
-  for (let i = 0; i < selector.length; i += 1) {
-    const c = selector[i];
-    if (c === '(' || c === '[') depth += 1;
-    if (c === ')' || c === ']') depth -= 1;
-    if (depth === 0 && /[\s>+~]/.test(c)) {
-      if (current) { parts.push({ combinator: pending, compound: parseCompound(current) }); current = ''; pending = ' '; }
-      if (c !== ' ' && c !== '\n' && c !== '\t') {
-        if (c === '+' || c === '~') throw new Error(`Selektor nicht unterstuetzt: ${selector}`);
-        pending = c;
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) parts.push({ combinator: pending, compound: parseCompound(current) });
-  return parts;
-}
-
-function parseCompound(raw) {
-  const c = { tag: null, ids: [], classes: [], attrs: [], nots: [] };
-  let i = 0;
-  const name = () => {
-    const m = /^[\w-]+/.exec(raw.slice(i))?.[0] ?? '';
-    i += m.length;
-    return m;
-  };
-  while (i < raw.length) {
-    const ch = raw[i];
-    if (ch === '#') { i += 1; c.ids.push(name()); }
-    else if (ch === '.') { i += 1; c.classes.push(name()); }
-    else if (ch === '[') {
-      const end = raw.indexOf(']', i);
-      const m = /^\s*([\w-]+)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+)))?\s*$/.exec(raw.slice(i + 1, end));
-      if (!m) throw new Error(`Attributselektor nicht unterstuetzt: ${raw}`);
-      c.attrs.push({ name: m[1], value: m[2] ?? m[3] ?? m[4] ?? null });
-      i = end + 1;
-    } else if (raw.startsWith(':not(', i)) {
-      let depth = 1;
-      let j = i + 5;
-      while (depth > 0) { if (raw[j] === '(') depth += 1; else if (raw[j] === ')') depth -= 1; j += 1; }
-      c.nots.push(parseCompound(raw.slice(i + 5, j - 1)));
-      i = j;
-    } else if (ch === '*') { i += 1; }
-    else if (/[\w-]/.test(ch)) { c.tag = name().toLowerCase(); }
-    else throw new Error(`Selektor nicht unterstuetzt: ${raw}`);
-  }
-  return c;
-}
-
-const selectorCache = new Map();
-function selectorList(selector) {
-  if (!selectorCache.has(selector)) selectorCache.set(selector, splitTop(selector, ',').map(parseComplex));
-  return selectorCache.get(selector);
-}
-
-function matchCompound(el, c) {
-  if (el.nodeType !== 1) return false;
-  if (c.tag && el.localName !== c.tag) return false;
-  if (c.ids.some((id) => el.id !== id)) return false;
-  const classes = el.className.split(/\s+/);
-  if (c.classes.some((cls) => !classes.includes(cls))) return false;
-  if (c.attrs.some((a) => !el.hasAttribute(a.name) || (a.value !== null && el.getAttribute(a.name) !== a.value))) return false;
-  if (c.nots.some((n) => matchCompound(el, n))) return false;
-  return true;
-}
-
-function matchComplex(el, parts, index = parts.length - 1) {
-  if (!matchCompound(el, parts[index].compound)) return false;
-  if (index === 0) return true;
-  const { combinator } = parts[index];
-  if (combinator === '>') return el.parentElement ? matchComplex(el.parentElement, parts, index - 1) : false;
-  for (let p = el.parentElement; p; p = p.parentElement) if (matchComplex(p, parts, index - 1)) return true;
-  return false;
-}
-
-/* ===========================================================================
- * Die Andock-Funktionen des Routers, aus dem Quelltext geschnitten
- * ======================================================================== */
-
-/** Index hinter der schliessenden Klammer zu src[open], Strings/Templates/Kommentare uebersprungen. */
-function closingBrace(src, open) {
-  let depth = 0;
-  for (let i = open; i < src.length; i += 1) {
-    const c = src[i];
-    if (c === '/' && src[i + 1] === '*') { i = src.indexOf('*/', i + 2) + 1; continue; }
-    if (c === '/' && src[i + 1] === '/') { i = src.indexOf('\n', i); continue; }
-    if (c === '"' || c === "'" || c === '`') {
-      for (i += 1; i < src.length && src[i] !== c; i += 1) if (src[i] === '\\') i += 1;
-      continue;
-    }
-    if (c === '{') depth += 1;
-    else if (c === '}' && --depth === 0) return i + 1;
-  }
-  throw new Error('keine schliessende Klammer');
-}
-
-function functionSource(src, name) {
-  const start = src.indexOf(`function ${name}(`);
-  assert.ok(start >= 0, `router.js hat keine Funktion ${name}() mehr - der Test misst nichts`);
-  return src.slice(start, closingBrace(src, src.indexOf('{', start)));
-}
-
-const ROUTER = readFileSync(new URL('../public/router.js', import.meta.url), 'utf8');
-const ROUTER_FUNCTIONS = ['adoptPageFab', 'dockFabIntoToolbar', 'markFabShortcut', 'isDesktopViewport'];
-
-/**
- * Die echten Router-Funktionen, gebunden an das DOM-Doppel - ausgefuehrt in einer
- * vm-Sandbox wie sw.js in test-sw-precache.js. Der Quelltext ist router.js aus
- * diesem Baum, keine Fremdeingabe.
- */
-const { syncFabName, fabActionLabel } = await import('../public/utils/fab.js');
-
-function routerFabFunctions(doc, win) {
-  // Die Namensregel des FAB (angedockt vs. schwebend) lebt in utils/fab.js und
-  // ist im Router importiert - die Sandbox bekommt sie wie der Router.
-  const context = createContext({ document: doc, window: win, syncFabName, fabActionLabel });
-  const source = ROUTER_FUNCTIONS.map((n) => functionSource(ROUTER, n)).join('\n');
-  return runInContext(`${source}\n;({ adoptPageFab })`, context);
-}
+const { adoptPageFab } = await import('../public/shell/router/fab-dock.ts');
 
 /* ===========================================================================
  * Die Seite, wie renderPage() sie aufbaut
@@ -414,7 +57,7 @@ function routerFabFunctions(doc, win) {
 const recipe = (id, source) => ({ id, title: `Rezept ${id}`, source, ingredients: [], notes: '', meal_types: [] });
 
 /**
- * Adresse und History, soweit Liste + Detail sie liest (utils/master-detail.js
+ * Adresse und History, soweit Liste + Detail sie liest (utils/master-detail.ts
  * schreibt `?open=` per pushState/replaceState und liest `location`).
  * `window.location` und `location` sind derselbe Gegenstand, wie im Browser.
  */
@@ -473,9 +116,8 @@ async function renderRecipesPage(recipes, { split = false, path = '/recipes', me
   main.append(wrapper);
   doc.body.append(layer, main);
 
-  const { render } = await import('../public/pages/recipes.js');
-  const { adoptPageFab } = routerFabFunctions(doc, win);
-  const pending = render(wrapper);
+  const { render } = await import('../public/pages/recipes/index.ts');
+  const pending = render(/** @type {any} */ (wrapper));
   adoptPageFab();
   await pending;
   adoptPageFab();
@@ -528,16 +170,10 @@ test('Doppel: Selektoren, hidden und insertAdjacentHTML verhalten sich wie im Br
   b.addEventListener('click', () => { clicks += 1; });
   b.click();
   assert.equal(clicks, 1, 'click() ruft die Listener');
-  assert.throws(() => doc.querySelector('.zz-a + .zz-c'), /nicht unterstuetzt/);
-});
-
-test('Router: die Andock-Funktionen sind aus router.js lesbar', () => {
-  // Reichweite: faende der Schnitt eine Funktion nicht mehr, liefe der Test
-  // unten gegen gar kein Andocken und waere gruen, weil nichts gedockt wurde.
-  const { adoptPageFab } = routerFabFunctions(new FakeDocument(), { matchMedia: () => ({ matches: true }) });
-  assert.equal(typeof adoptPageFab, 'function');
-  assert.match(functionSource(ROUTER, 'dockFabIntoToolbar'), /\.page-toolbar__actions/,
-    'dockFabIntoToolbar sucht seinen Slot nicht mehr ueber .page-toolbar__actions - Test und Guard pruefen den falschen Slot');
+  // fake-dom kennt die vier Kombinatoren; eine Pseudoklasse, die es nicht
+  // kennt, WIRFT, statt still nichts zu treffen.
+  assert.equal(doc.querySelector('.zz-a + .zz-c'), null, 'die Geschwister sind mit dem Host fort');
+  assert.throws(() => doc.querySelector('.zz-host:hover'));
 });
 
 for (const [label, recipes] of [
@@ -555,8 +191,8 @@ for (const [label, recipes] of [
     assert.equal(filter.hidden, !mirrored, 'der Filter steht genau dann, wenn es gespiegelte Rezepte gibt');
     assertButtonUsable(doc, 'nach dem Rendern');
 
-    // Der `n`-Kurzbefehl erreicht denselben Knopf (utils/fab.js, wie im Router).
-    const { triggerPageFab } = await import('../public/utils/fab.js');
+    // Der `n`-Kurzbefehl erreicht denselben Knopf (utils/fab.ts, wie im Router).
+    const { triggerPageFab } = await import('../public/utils/fab.ts');
     let reached = false;
     newRecipeButton(doc).click = () => { reached = true; };
     assert.equal(triggerPageFab(doc), true, 'der n-Kurzbefehl findet keinen .page-fab');
@@ -598,10 +234,7 @@ const DISHES = [dish(1), dish(2), dish(3, 'mealie')];
 
 /** Klick mit Bubbling bis zur Wurzel: die Zeilen haengen an EINEM delegierten Listener. */
 function clickBubbling(el) {
-  const event = { type: 'click', target: el, preventDefault() {}, stopPropagation() {} };
-  for (let n = el; n; n = n.parentNode) {
-    for (const fn of n.listeners?.click ?? []) fn({ ...event, currentTarget: n });
-  }
+  el.click();
 }
 
 /** Die paint()-Kette des Bausteins ist async - einmal die Mikrotasks leeren. */
@@ -612,7 +245,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
  * die Filterwahl aus dem FAB-Test oben. Jeder Fall hier beginnt ungefiltert.
  */
 async function renderFresh(recipes, opts) {
-  const { __test } = await import('../public/pages/recipes.js');
+  const { __test } = await import('../public/pages/recipes/index.ts');
   __test.state.query = '';
   __test.state.sourceFilter = 'all';
   return renderRecipesPage(recipes, opts);
@@ -746,13 +379,11 @@ test('Liste + Detail: in der schmalen Zeile stehen Zutatenzahl und "Diese Woche 
   assert.equal(sub.querySelectorAll('.list-row__meta').length, 1, 'die Zutatenzahl steht nicht im Slot');
   assert.equal(sub.querySelectorAll('.recipe-row__planned').length, 1, 'die Planungsangabe steht nicht im Slot');
 
-  const css = readFileSync(new URL('../public/styles/recipes.css', import.meta.url), 'utf8');
-  const rules = [...eachRule(css)].filter(({ selector }) => selector.trim() === '.recipe-row__sub');
-  const base = rules.find(({ at }) => at.length === 0);
-  const narrow = rules.find(({ at }) => at.join(' ').includes('@container list-rows (max-width: 30rem)'));
-  assert.match(base?.body ?? '', /display:\s*contents/, 'breit muss der Slot unsichtbar sein - sonst aendert sich die breite Zeile');
-  assert.match(narrow?.body ?? '', /display:\s*block/, 'schmal muss der Slot die Angaben als Text hintereinander setzen');
-  assert.match(narrow?.body ?? '', /flex:\s*1 0 100%/, 'schmal muss der Slot eine eigene Zeile unter dem Namen sein');
+  const css = appCss('recipes.css');
+  const slot = (/** @type {number} */ width) => ['display', 'flex-grow', 'flex-shrink', 'flex-basis']
+    .map((prop) => css.value(sub, prop, { env: within(css, DESKTOP, { 'list-rows': width }), state: live() }));
+  assert.equal(slot(481)[0], 'contents', 'breit muss der Slot unsichtbar sein - sonst aendert sich die breite Zeile');
+  assert.deepEqual(slot(424), ['block', '1', '0', '100%'], 'schmal setzt der Slot die Angaben als Text hintereinander, in einer eigenen Zeile unter dem Namen');
 });
 
 /*
@@ -766,7 +397,7 @@ test('Liste + Detail: in der schmalen Zeile stehen Zutatenzahl und "Diese Woche 
 test('Liste + Detail: die Kopie eines gespiegelten Rezepts unter dem Quellenfilter steht links UND rechts', async () => {
   const doc = await renderFresh(DISHES, { split: true, path: '/recipes?open=3' });
   await settle();
-  const { __test } = await import('../public/pages/recipes.js');
+  const { __test } = await import('../public/pages/recipes/index.ts');
   clickBubbling(doc.querySelector('[data-source-value="mealie"]'));
   assert.equal(__test.state.sourceFilter, 'mealie');
   assert.deepEqual(doc.querySelectorAll('.recipe-row-item[data-md-id]').map((r) => r.dataset.mdId), ['3'],
@@ -806,7 +437,7 @@ test('Liste + Detail, unter der Schwelle: Zurueck/Vor auf ?open= oeffnet das Rez
     const doc = await renderFresh(DISHES, { split: false, path: '/recipes' });
     await settle();
     assert.deepEqual(opened, [], 'vorher zu - sonst misst der Test nichts');
-    const { handleMasterDetailPopstate } = await import('../public/utils/master-detail.js');
+    const { handleMasterDetailPopstate } = await import('../public/utils/master-detail.ts');
     history.pushState(null, '', '/recipes?open=2');
     assert.equal(handleMasterDetailPopstate(), true, 'die Geste gehoert dem Baustein - sonst misst der Test den Seitenneubau');
     await settle();
@@ -815,6 +446,142 @@ test('Liste + Detail, unter der Schwelle: Zurueck/Vor auf ?open= oeffnet das Rez
       'unter der Schwelle zeichnet nichts in die unsichtbare Spalte');
   } finally {
     delete globalThis.__openDetailView;
+  }
+});
+
+/*
+ * DIE AUSWAHL WEG -> KEIN DIALOG (#1997, Review an #3390). Die Zuordnung einer
+ * Zutat wartet auf den Vorrat, bevor sie aufgeht. Endet in der Zeit die Auswahl
+ * des Rezepts, geht sie nicht mehr auf: weder fuer ein abgewaehltes Rezept
+ * noch ueber einer Liste, die es nicht mehr zeigt. Der alte Token verglich die
+ * Adresse und fing so jedes Entfernen von `?open=`; der Oeffnungswunsch sieht
+ * die Adresse nicht, also beendet ihn die Seite dort, wo die Auswahl endet.
+ * Jeder Weg einzeln, dazu die Gegenprobe ohne Abwahl.
+ */
+
+/**
+ * Startet die Zuordnung fuer Rezept `id` und haelt den Vorrat zurueck, bis
+ * `answer()` ihn liefert. `opened` zaehlt, was danach aufging.
+ */
+async function pendingMatch(/** @type {number} */ id) {
+  const { __test } = await import('../public/pages/recipes/index.ts');
+  const g = /** @type {any} */ (globalThis);
+  /** @type {unknown[]} */
+  const opened = [];
+  g.__openModal = (/** @type {{ title?: string }} */ opts) => { opened.push(opts?.title); };
+  /** @type {(v: unknown) => void} */
+  let answer = () => {};
+  const before = g.__apiStub.get;
+  g.__apiStub.get = (/** @type {string} */ url) => (url === '/pantry'
+    ? new Promise((resolve) => { answer = resolve; })
+    : before(url));
+  const recipe = __test.state.recipes.find((/** @type {{ id: number }} */ r) => r.id === id);
+  const run = __test.openPantryMatchModal(recipe, `Zutat ${id}`);
+  return {
+    opened,
+    /** Liefert den Vorrat und wartet, bis die Zuordnung entschieden hat. */
+    async finish() {
+      answer({ data: [] });
+      await run;
+      await settle();
+      delete g.__openModal;
+      return opened.length;
+    },
+  };
+}
+
+/** Ein Tastendruck an der Zeile, wie ihn der Browser bis zur Liste reicht. */
+function keyAt(/** @type {any} */ el, /** @type {string} */ key) {
+  el.dispatchEvent({ type: 'keydown', key, altKey: false, ctrlKey: false, metaKey: false });
+}
+
+test('Auswahl weg: ohne Abwahl geht die Zuordnung auf (Gegenprobe)', async () => {
+  await renderFresh(DISHES, { split: true, path: '/recipes?open=2' });
+  await settle();
+  const match = await pendingMatch(2);
+  assert.equal(await match.finish(), 1, 'die Zuordnung geht nicht einmal ohne Abwahl auf - der Test misst nichts');
+});
+
+test('Auswahl weg: Esc auf der Zeile - die Zuordnung des abgewaehlten Rezepts geht nicht auf', async () => {
+  const doc = await renderFresh(DISHES, { split: true, path: '/recipes?open=2' });
+  await settle();
+  const match = await pendingMatch(2);
+  keyAt(toggleOf(doc, 2), 'Escape');
+  assert.equal(location.search, '', 'Esc hat nicht abgewaehlt - der Test misst den Weg nicht');
+  assert.equal(await match.finish(), 0, 'Esc hat das Rezept abgewaehlt, die Zuordnung ging trotzdem auf');
+});
+
+test('Auswahl weg: Zurueck auf einen Eintrag ohne ?open= - die Zuordnung geht nicht auf', async () => {
+  await renderFresh(DISHES, { split: true, path: '/recipes' });
+  await settle();
+  history.pushState(null, '', '/recipes?open=2');
+  const { handleMasterDetailPopstate } = await import('../public/utils/master-detail.ts');
+  assert.equal(handleMasterDetailPopstate(), true);
+  await settle();
+  const match = await pendingMatch(2);
+  history.replaceState(null, '', '/recipes');
+  assert.equal(handleMasterDetailPopstate(), true, 'die Geste gehoert dem Baustein - sonst misst der Test den Seitenneubau');
+  assert.equal(await match.finish(), 0, 'Zurueck hat die Auswahl genommen, die Zuordnung ging trotzdem auf');
+});
+
+test('Auswahl weg: eine Suche leert die Liste - die Zuordnung geht nicht auf', async () => {
+  const doc = await renderFresh(DISHES, { split: true, path: '/recipes?open=2' });
+  await settle();
+  const match = await pendingMatch(2);
+  const input = doc.querySelector('#recipes-search');
+  input.value = 'nichts passt';
+  input.dispatchEvent({ type: 'input' });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.equal(location.search, '', 'die Suche hat die Auswahl nicht genommen - der Test misst den Weg nicht');
+  assert.equal(await match.finish(), 0, 'die Liste zeigt das Rezept nicht mehr, die Zuordnung ging trotzdem auf');
+});
+
+test('Auswahl weg: unter der Schwelle geht das Leseblatt eines Deep-Links zu - die Zuordnung geht nicht auf', async () => {
+  const g = /** @type {any} */ (globalThis);
+  /** @type {Array<{ title: string, onClose?: () => void }>} */
+  const sheets = [];
+  g.__openDetailView = (/** @type {{ title: string, onClose?: () => void }} */ opts) => { sheets.push(opts); };
+  try {
+    for (const [closes, expected] of [[false, 1], [true, 0]]) {
+      sheets.length = 0;
+      await renderFresh(DISHES, { split: false, path: '/recipes?open=2' });
+      await settle();
+      assert.deepEqual(sheets.map((o) => o.title), ['Gericht 2'], 'der Deep-Link oeffnet kein Leseblatt - der Test misst den Weg nicht');
+      const match = await pendingMatch(2);
+      // Das Blatt geht zu (X, Esc, Wischen): das Modal ruft onClose der Leseansicht.
+      if (closes) sheets[0].onClose?.();
+      assert.equal(await match.finish(), expected, closes
+        ? 'das Blatt ist zu, die Zuordnung ging trotzdem auf'
+        : 'das Blatt ist offen: die Zuordnung geht auf (Gegenprobe)');
+    }
+  } finally {
+    delete g.__openDetailView;
+  }
+});
+
+test('Auswahl weg: unter der Schwelle geht ein per Zeilentipp geoeffnetes Leseblatt zu - die Zuordnung geht nicht auf', async () => {
+  const g = /** @type {any} */ (globalThis);
+  /** @type {Array<{ title: string, onClose?: () => void }>} */
+  const sheets = [];
+  g.__openDetailView = (/** @type {{ title: string, onClose?: () => void }} */ opts) => { sheets.push(opts); };
+  try {
+    const doc = await renderFresh(DISHES, { split: false, path: '/recipes' });
+    await settle();
+    for (const [closes, expected] of [[false, 1], [true, 0]]) {
+      sheets.length = 0;
+      clickBubbling(toggleOf(doc, 2));
+      await settle();
+      assert.deepEqual(sheets.map((o) => o.title), ['Gericht 2'], 'der Tipp oeffnet kein Leseblatt - der Test misst den Weg nicht');
+      assert.equal(location.search, '', 'ohne Deep-Link nennt die Adresse das Blatt nicht');
+      const match = await pendingMatch(2);
+      // Das Blatt geht zu (X, Esc, Wischen): das Modal ruft onClose der Leseansicht.
+      if (closes) sheets[0].onClose?.();
+      assert.equal(await match.finish(), expected, closes
+        ? 'das Blatt ist zu, die Zuordnung ging trotzdem auf'
+        : 'das Blatt ist offen: die Zuordnung geht auf (Gegenprobe)');
+    }
+  } finally {
+    delete g.__openDetailView;
   }
 });
 
@@ -829,13 +596,13 @@ test('Liste + Detail, unter der Schwelle: Zurueck/Vor auf ?open= oeffnet das Rez
  */
 test('Router: ein FAB, dessen Kopf erst nach dem ersten Umzug entsteht, dockt beim zweiten an', () => {
   const doc = new FakeDocument();
-  const win = { matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) };
+  globalThis.document = doc;
+  globalThis.window = /** @type {any} */ ({ matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) });
   const layer = doc.createElement('div');
   layer.id = 'fab-layer';
   const main = doc.createElement('main');
   main.id = 'main-content';
   doc.body.append(layer, main);
-  const { adoptPageFab } = routerFabFunctions(doc, win);
 
   // Synchroner Teil: nur der FAB, noch kein Kopf.
   const fab = doc.createElement('button');
@@ -875,18 +642,18 @@ test('Router: ein FAB, dessen Kopf erst nach dem ersten Umzug entsteht, dockt be
 test('setPageFabAction: der Titel mit dem Kuerzel zieht mit dem aria-label mit, ohne Kuerzel entsteht keiner', async () => {
   const doc = new FakeDocument();
   globalThis.document = doc;
-  const { setPageFabAction } = await import('../public/utils/fab.js');
+  const { setPageFabAction } = await import('../public/utils/fab.ts');
   const fab = doc.createElement('button');
   fab.setAttribute('aria-label', 'Eintrag hinzufuegen');
   fab.setAttribute('aria-keyshortcuts', 'n');
   fab.setAttribute('title', 'Eintrag hinzufuegen (n)');
-  setPageFabAction(fab, { label: 'Konto hinzufuegen', dockLabel: 'Konto' });
+  setPageFabAction(/** @type {HTMLElement} */ (/** @type {unknown} */ (fab)), { label: 'Konto hinzufuegen', dockLabel: 'Konto' });
   assert.equal(fab.getAttribute('title'), 'Konto hinzufuegen (n)');
-  setPageFabAction(fab, { hidden: true, dockLabel: 'Konto' });
+  setPageFabAction(/** @type {HTMLElement} */ (/** @type {unknown} */ (fab)), { hidden: true, dockLabel: 'Konto' });
   assert.equal(fab.getAttribute('title'), 'Konto hinzufuegen (n)', 'ohne neues Label bleibt der letzte Titel');
 
   const plain = doc.createElement('button');
-  setPageFabAction(plain, { label: 'Notiz hinzufuegen', dockLabel: 'Notiz' });
+  setPageFabAction(/** @type {HTMLElement} */ (/** @type {unknown} */ (plain)), { label: 'Notiz hinzufuegen', dockLabel: 'Notiz' });
   assert.equal(plain.getAttribute('title'), null, 'ohne angesagtes Kuerzel kein "(n)" im Titel');
 });
 
@@ -897,13 +664,56 @@ test('setPageFabAction: der Titel mit dem Kuerzel zieht mit dem aria-label mit, 
 // Telefon nicht. Jetzt ueberall, und die zweite Zeile bleibt EINE Zeile: lange
 // Sprachen enden mit Auslassung (gemessen 320/390/834px in sechs Sprachen,
 // Zeile 64px wie vorher; ohne Auslassung ru/el 103px).
-test('F4.7: "Diese Woche geplant" steht auch am Telefon, die zweite Zeile bleibt einzeilig', () => {
-  const css = readFileSync(new URL('../public/styles/recipes.css', import.meta.url), 'utf8');
-  const rules = [...eachRule(css)];
-  const hides = rules.filter((r) => /\.recipe-row__planned/.test(r.selector) && /display:\s*none/.test(r.body));
-  assert.deepEqual(hides.map((r) => `${r.at.join(' ')} ${r.selector}`), [], 'eine Breite blendet die Planungsangabe aus');
-  const narrow = rules.find((r) => r.selector.trim() === '.recipe-row__sub' && r.at.some((a) => /list-rows \(max-width: 30rem\)/.test(a)));
-  assert.match(narrow?.body ?? '', /white-space:\s*nowrap/, 'die zweite Zeile bricht in langen Sprachen um');
-  assert.match(narrow?.body ?? '', /text-overflow:\s*ellipsis/);
-  assert.match(narrow?.body ?? '', /overflow:\s*hidden/);
+test('F4.7: "Diese Woche geplant" steht auch am Telefon, die zweite Zeile bleibt einzeilig', async () => {
+  const doc = await renderFresh(DISHES, { split: false, meals: [{ id: 7, recipe_id: 1 }] });
+  const planned = doc.querySelector('.recipe-row-item[data-md-id="1"] .recipe-row__planned');
+  assert.ok(planned !== null, 'Reichweite: die Angabe steht in der Zeile');
+  const css = appCss('recipes.css');
+  for (const [base, width] of /** @type {const} */ ([[PHONE, 260], [PHONE, 320], [PHONE, 358], [PHONE, 416], [PHONE, 480], [DESKTOP, 424], [DESKTOP, 900]])) {
+    const read = (/** @type {any} */ el, /** @type {string} */ prop) => css.value(el, prop, { env: within(css, base, { 'list-rows': width }), state: live() });
+    for (let el = planned; !el.classList.contains('recipe-row-item'); el = el.parentElement) assert.notEqual(read(el, 'display'), 'none', `${width}px: .${el.className} ist ausgeblendet`);
+    if (width <= 480) assert.deepEqual(['white-space', 'text-overflow', 'overflow'].map((prop) => read(planned.parentElement, prop)), ['nowrap', 'ellipsis', 'hidden'], `${width}px: die zweite Zeile bricht in langen Sprachen um`);
+  }
+});
+
+// Rezepte PR 2c (Phase 4): recipes.css zieht von `legacy` nach `pages`. Die
+// Kuerzung um die Kuechen-Leiste stand in kitchen-tabs.css (`legacy`) und gewann
+// dort per Spezifitaet; in `pages` gewaenne `.recipes-page { height: 100% }`.
+// Der Golden Master misst `height` nicht (STYLE_PROPS, test/page-golden.js).
+test('recipes.css steht ganz in `pages`, und unter der Kuechen-Leiste kuerzt die Seite aus EINER Quelle', () => {
+  const css = sheet('recipes.css');
+  assert.deepEqual(css.rules.filter((r) => r.layer !== 'pages').map((r) => r.selector.trim()), [],
+    'jede Regel der Seite liegt in @layer pages');
+  assert.ok(css.rules.length > 50, 'Vorbedingung: das Blatt ist gelesen');
+  const page = elementOf('<main class="has-kitchen-tabs"><div class="recipes-page"></div></main>', '.recipes-page');
+  for (const env of [PHONE, DESKTOP]) {
+    assert.equal(css.value(page, 'height', { env }), `calc(100% - ${token('--kitchen-tabs-height')})`, `${env.viewport}px`);
+    assert.equal(sheet('kitchen-tabs.css').value(page, 'height', { env }), null, 'kitchen-tabs.css nennt .recipes-page nicht mehr');
+  }
+});
+
+test('der Neu-Knopf heisst angedockt, was er zeigt, und schwebend sein ganzer Satz (R20, WCAG 2.5.3)', async () => {
+  const doc = await renderFresh([recipe(1, 'native')]);
+  const fab = newRecipeButton(doc);
+  const shown = fab.querySelector('.toolbar-new-btn__label').textContent;
+  assert.ok(shown, 'Vorbedingung: angedockt und beschriftet');
+  assert.equal(fab.hasAttribute('aria-label'), false, 'ein aria-label ueberschriebe das sichtbare Wort');
+  const sentence = fab.getAttribute('data-action-label');
+  assert.ok(sentence && sentence !== shown, 'der Satz bleibt am Knopf');
+  assert.equal(fab.getAttribute('title'), `${sentence} (n)`);
+  // Das Fenster wird schmal: derselbe Knopf schwebt wieder.
+  const { wireFabDockingBoundary } = await import('../public/shell/router/fab-dock.ts');
+  /** @type {(() => void)[]} */
+  const crossings = [];
+  let wide = true;
+  /** @type {any} */ (globalThis.window).matchMedia = () => ({ get matches() { return wide; }, addEventListener: (/** @type {string} */ _type, /** @type {() => void} */ fn) => { crossings.push(fn); }, removeEventListener() {} });
+  wireFabDockingBoundary();
+  assert.equal(crossings.length, 1, 'Reichweite: die Grenze ist verdrahtet');
+  wide = false;
+  crossings[0]();
+  assert.equal(fab.classList.contains('page-fab--docked'), false);
+  assert.equal(fab.getAttribute('aria-label'), sentence);
+  wide = true;
+  crossings[0]();
+  assert.equal(fab.hasAttribute('aria-label'), false, 'und zurueck');
 });

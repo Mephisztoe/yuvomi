@@ -8,7 +8,7 @@
  *        Verschieben sprang zurueck, das Loeschen kam nach dem
  *        Rueckgaengig-Fenster als Fehler wieder.
  *
- *        Die Regel (Kopf von public/utils/module-access.js):
+ *        Die Regel (Kopf von public/utils/module-access.ts):
  *          - Handlungen verschwinden, der Zustand bleibt (Regel 2). Ziehen hat
  *            kein Markup und bleibt deshalb UNVERDRAHTET (Regel 3).
  *          - Eine Mahlzeit oeffnet bei `read` eine Leseansicht mit allem, was
@@ -30,20 +30,20 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { eachRule } from './css-rules.js';
+import { sheet, elementOf, DESKTOP } from './css-cascade.js';
+import { litDocument, markupOf, nodesMarkup, mountedMarkup, miniDomTakesLitNodes } from './lit-markup.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
 globalThis.CSS = globalThis.CSS ?? { escape: (value) => String(value) };
 
-const { installMiniDom, MiniElement } = await import('./mini-dom.js');
+const { installMiniDom, MiniElement, MiniText } = await import('./mini-dom.js');
 installMiniDom();
+// Die Rezepte zeichnen seit PR 2c mit lit-html (utils/lit-draw.ts).
+miniDomTakesLitNodes({ MiniElement, MiniText });
 globalThis.window.yuvomi = { showToast() {}, ...globalThis.window.yuvomi };
 globalThis.window.matchMedia = globalThis.window.matchMedia
   ?? (() => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-// Eine Zutat ohne Zuordnung gibt ein leeres Fragment zurueck (pantryMatchEl).
-globalThis.document.createDocumentFragment = () => ({ childNodes: [], dataset: {}, outerHTML: '' });
 
 // Die Seiten setzen Klassen ueber `classList`; der Mini-DOM kennt nur das
 // Attribut. Derselbe duenne Aufsatz wie in test-shopping-readonly-ui.js.
@@ -61,9 +61,12 @@ Object.defineProperty(MiniElement.prototype, 'classList', {
   },
 });
 
-const { setPermissions, clearPermissions } = await import('../public/permissions.js');
-const { __test: meals } = await import('../public/pages/meals.js');
-const { __test: recipes } = await import('../public/pages/recipes.js');
+const { setPermissions, clearPermissions } = await import('../public/permissions.ts');
+const { __test: meals } = await import('../public/pages/meals/index.ts');
+const { __test: recipes } = await import('../public/pages/recipes/index.ts');
+// Der Stub des Loaders: nur der Pfad der App fuehrt zu ihm, und den kennt tsc nicht.
+const MODAL = '/components/modal/index.ts';
+const { openModal } = await import(MODAL);
 
 async function withAccess(modules, fn) {
   setPermissions({ admin: false, modules, widgets: {}, capabilities: {} });
@@ -106,15 +109,20 @@ async function modalMitschnitt(fn) {
   const geoeffnet = [];
   const zuvor = globalThis.__openModal;
   const zuvorDetail = globalThis.__openDetailView;
-  globalThis.__openModal = (opts) => { geoeffnet.push(opts); };
+  globalThis.__openModal = (opts) => { geoeffnet.push({ ...opts, content: mountedMarkup(opts) }); };
   // Die Mahlzeit liest sich seit R24 (E1) im Leseblatt (openDetailView); sein
   // Inhalt steht im ersten Abschnitt, sein Fuss in `actions`.
   globalThis.__openDetailView = (opts) => {
     geoeffnet.push({ ...opts, content: opts.sections?.map((sec) => sec.node?.innerHTML ?? '').join('') ?? '' });
   };
+  // Das Leseblatt zeichnet seinen Abschnitt mit lit (dialogs/meal-read.ts): ein neues Element
+  // nimmt die Knoten aus dem Dokument von lit-html an und haelt ihr Markup.
+  const erzeuge = globalThis.document.createElement;
+  globalThis.document.createElement = /** @param {string} tag */ (tag) => mitLitKnoten(erzeuge.call(globalThis.document, tag));
   try {
     await fn();
   } finally {
+    globalThis.document.createElement = erzeuge;
     globalThis.__openModal = zuvor;
     globalThis.__openDetailView = zuvorDetail;
   }
@@ -145,6 +153,20 @@ function aktionenImBaum(el) {
 }
 
 /** Ein Knoten, der JEDEN Listener sammelt (der Mini-DOM merkt sich nur den letzten Typ). */
+/**
+ * Das Raster zeichnet die Woche mit lit (views/week-grid.ts, utils/lit-draw.ts):
+ * die Knoten entstehen im Dokument von lit-html und kommen hier als ihr Markup an.
+ */
+/** @param {any} el @returns {any} */
+function mitLitKnoten(el) {
+  Object.assign(el, { ownerDocument: litDocument });
+  el.replaceChildren = (/** @type {any[]} */ ...nodes) => {
+    el.childNodes = [];
+    el.insertAdjacentHTML('beforeend', nodesMarkup(nodes));
+  };
+  return el;
+}
+
 function mitLauschern(el) {
   el.gehoert = [];
   el.handler = {};
@@ -203,8 +225,8 @@ const reichlich = () => mahlzeit({
   recipe_id: 21, recipe_url: 'https://example.org/linsen', notes: 'Mit Zitrone abschmecken',
   recurrence_template_id: 4, recurrence_end_date: '2026-12-30',
 });
-const kachel = (meal = mahlzeit()) => meals.renderSlot('2026-10-07', MITTAG, [meal], 2, 2);
-const leererPlatz = () => meals.renderSlot('2026-10-07', MITTAG, [], 2, 2);
+const kachel = (meal = mahlzeit()) => markupOf(meals.renderSlot('2026-10-07', MITTAG, [meal], 2, 2));
+const leererPlatz = () => markupOf(meals.renderSlot('2026-10-07', MITTAG, [], 2, 2));
 
 /** Den Zustand des Essensplans setzen und danach zuruecknehmen. */
 async function mitPlan(patch, fn) {
@@ -224,7 +246,7 @@ async function mitPlan(patch, fn) {
 
 /** Die Woche wirklich zeichnen: das Gitter ist ein Mini-Knoten, der Rest der Seite fehlt. */
 function wocheZeichnen() {
-  const grid = mitLauschern(new MiniElement('div'));
+  const grid = mitLitKnoten(mitLauschern(new MiniElement('div')));
   meals.setContainerForTest({ querySelector: (sel) => (sel === '#week-grid' ? grid : null), querySelectorAll: () => [] });
   meals.renderWeekGridForTest({ querySelector: (sel) => (sel === '#week-grid' ? grid : null), querySelectorAll: () => [] });
   return grid;
@@ -322,13 +344,13 @@ test('Essensplan bei `read`: die gezeichnete Woche traegt kein Anlegen und kein 
 });
 
 test('Essensplan bei `read`: kein FAB, keine Rezept-Spalte, kein Werkzeugmenue', async () => {
-  const lesend = await withAccess(LESEN, () => ({ layout: meals.mealsLayoutHtml(), menu: meals.mealsToolsMenuHtml() }));
+  const lesend = await withAccess(LESEN, () => ({ layout: markupOf(meals.mealsLayoutMarkup()), menu: markupOf(meals.mealsToolsMenuMarkup()) }));
   assert.doesNotMatch(lesend.layout, /page-fab|recipe-sidebar/);
   assert.match(lesend.layout, /meals-layout--rail-hidden/, 'das Board bekommt die Breite der Spalte');
   assert.match(lesend.layout, /id="week-grid"/);
   assert.equal(lesend.menu, '', 'der Zufallsplan schreibt, der Spalten-Schalter haette nichts zu schalten');
 
-  const voll = await withAccess(SCHREIBEN, () => ({ layout: meals.mealsLayoutHtml(), menu: meals.mealsToolsMenuHtml() }));
+  const voll = await withAccess(SCHREIBEN, () => ({ layout: markupOf(meals.mealsLayoutMarkup()), menu: markupOf(meals.mealsToolsMenuMarkup()) }));
   assert.match(voll.layout, /id="fab-new-meal"/, 'Gegenfall');
   assert.match(voll.layout, /id="recipe-sidebar"/);
   assert.doesNotMatch(voll.layout, /meals-layout--rail-hidden/);
@@ -345,7 +367,7 @@ test('Essensplan bei `read`: der Leerzustand nennt den Zustand und laedt zu nich
 });
 
 test('Essensplan bei `read`: die Leseansicht zeigt alles, was der Editor zeigt', async () => {
-  const html = await withAccess(LESEN, () => mitPlan({}, () => meals.mealReadHtml(reichlich())));
+  const html = await withAccess(LESEN, () => mitPlan({}, () => markupOf(meals.mealRead(reichlich()))));
   for (const label of ['dateLabel', 'mealTypeLabel', 'ingredientsLabel', 'savedRecipeLabel', 'notesLabel', 'recipeUrlLabel', 'recurrenceBadge', 'recurrenceUntilLabel']) {
     assert.match(html, new RegExp(`meals\\.${label}`), `das Feld ${label} fehlt`);
   }
@@ -354,7 +376,11 @@ test('Essensplan bei `read`: die Leseansicht zeigt alles, was der Editor zeigt',
   assert.match(html, /200 g · Linsen \(Vorrat\)/, 'Menge, Zutat und die Kategorie, die NUR im Editor stand');
   assert.match(html, /Linsen nach Oma/, 'das gespeicherte Rezept beim Namen');
   assert.match(html, /Mit Zitrone abschmecken/);
-  assert.match(html, /<a class="meal-read__link" href="https:\/\/example\.org\/linsen" target="_blank" rel="noopener noreferrer">/);
+  // Die Vorlage setzt das gebundene href nach den festen Attributen.
+  const link = html.match(/<a class="meal-read__link"[^>]*>/)?.[0] ?? '';
+  for (const attr of ['href="https://example.org/linsen"', 'target="_blank"', 'rel="noopener noreferrer"']) {
+    assert.ok(link.includes(attr), `der Rezept-Link traegt ${attr}: ${link}`);
+  }
   assert.match(html, /detail-row__value">meals\.recurrenceWeekly</, 'die Wiederholung als ZUSTAND');
   assert.doesNotMatch(html, /meals\.recurrenceLabel/,
     'die Beschriftung des Schalters ist ein Imperativ („Woechentlich wiederholen") - in einer Leseansicht eine Aufforderung');
@@ -364,14 +390,14 @@ test('Essensplan bei `read`: die Leseansicht zeigt alles, was der Editor zeigt',
     'keine Eingabe, kein Speichern, kein Loeschen');
 
   // Ohne Wert keine Zeile - die Antwort folgt dem Datensatz.
-  const karg = await withAccess(LESEN, () => mitPlan({}, () => meals.mealReadHtml(mahlzeit({ ingredients: [] }))));
+  const karg = await withAccess(LESEN, () => mitPlan({}, () => markupOf(meals.mealRead(mahlzeit({ ingredients: [] })))));
   assert.equal((karg.match(/class="detail-row[ "]/g) ?? []).length, 2, 'nur Datum und Mahlzeit');
 
   // Nutzerdaten laufen durch esc(); ein Link ohne http(s) wird keiner.
-  const boese = await withAccess(LESEN, () => mitPlan({}, () => meals.mealReadHtml(mahlzeit({
+  const boese = await withAccess(LESEN, () => mitPlan({}, () => markupOf(meals.mealRead(mahlzeit({
     notes: '<img src=x onerror=alert(1)>', recipe_url: 'javascript:alert(1)',
     ingredients: [{ id: 1, name: '<b>Linsen</b>', quantity: null, category: null }],
-  }))));
+  })))));
   assert.doesNotMatch(boese, /<img|<b>|<a /);
 });
 
@@ -505,7 +531,7 @@ test('Essensplan: die Zieh-Verdrahtung folgt einem Rechtewechsel in beide Richtu
     try {
       // (1) Zuerst bei `read` gezeichnet, dann kommt das Schreibrecht: das naechste Zeichnen verdrahtet nach.
       rechte(LESEN);
-      const grid = mitLauschern(new MiniElement('div'));
+      const grid = mitLitKnoten(mitLauschern(new MiniElement('div')));
       const seite = { querySelector: (sel) => (sel === '#week-grid' ? grid : null), querySelectorAll: () => [] };
       meals.renderWeekGridForTest(seite);
       assert.deepEqual(grid.gehoert, ['click']);
@@ -564,15 +590,21 @@ test('Essensplan: die Zieh-Verdrahtung folgt einem Rechtewechsel in beide Richtu
   });
 });
 
-test('CSS: der leere Platz ohne Handlung bekommt unter dem Zeiger keine Kante', () => {
-  const regeln = [...eachRule(readFileSync(new URL('../public/styles/meals.css', import.meta.url), 'utf8'))];
-  const hover = regeln.flatMap(({ selector }) => selector.split(','))
-    .map((s) => s.trim())
-    .filter((s) => /\.meal-slot--empty\S*:(hover|focus-within)/.test(s));
-  assert.ok(hover.length >= 2, 'die Hover-Regel des leeren Platzes fehlt');
-  for (const selector of hover) {
-    assert.match(selector, /\.meal-slot--empty:not\(\.meal-slot--static\):(hover|focus-within)/,
-      `${selector} traefe auch den Platz, der nur Zustand ist`);
+test('CSS: der leere Platz ohne Handlung bekommt unter dem Zeiger keine Kante', async () => {
+  // Am gezeichneten Platz im Board gemessen: was gilt unter Zeiger und Fokus.
+  const css = sheet('meals.css');
+  /** @param {Record<string, string>} modules */
+  const platz = async (modules) => elementOf(`<div class="meals-page"><div class="week-grid">${await withAccess(modules, () => leererPlatz())}</div></div>`, '.meal-slot--empty');
+  /** @param {import('./fake-dom.js').FakeElement} el @param {string} [zustand] */
+  const kante = (el, zustand) => css.value(el, 'border-top-color', {
+    env: DESKTOP, state: zustand ? new Map([[el, new Set([zustand])]]) : undefined,
+  });
+  const lesend = await platz(LESEN);
+  const schreibend = await platz(SCHREIBEN);
+  assert.equal(kante(schreibend), 'transparent', 'Vorbedingung: ohne Zeiger hat der leere Platz keine Kante');
+  for (const zustand of ['hover', 'focus-within']) {
+    assert.notEqual(kante(schreibend, zustand), 'transparent', `Gegenfall: mit Schreibrecht kommt die Kante bei ${zustand}`);
+    assert.equal(kante(lesend, zustand), 'transparent', `bei \`read\` bleibt der Platz unter ${zustand} ohne Kante`);
   }
 });
 
@@ -584,8 +616,8 @@ const rezept = (over = {}) => ({
   id: 21, title: 'Pfannkuchen', source: 'native', notes: 'Teig ruhen lassen', recipe_url: 'https://example.org/pfannkuchen',
   meal_types: ['breakfast', 'lunch', 'dinner', 'snack'], has_own_image: false,
   ingredients: [
-    { name: 'Mehl', quantity: '250 g', category: 'Backwaren', pantry_item_id: 3, pantry_item_name: 'Weizenmehl 405' },
-    { name: 'Milch', quantity: '500 ml', category: 'Milchprodukte', pantry_item_id: null, pantry_item_name: null },
+    { name: 'Mehl', quantity: '250 g', category: 'Backwaren', pantry_product_id: 3, pantry_product_name: 'Weizenmehl 405', pantry_item_id: 30, pantry_item_name: 'Weizenmehl 405' },
+    { name: 'Milch', quantity: '500 ml', category: 'Milchprodukte', pantry_product_id: null, pantry_product_name: null, pantry_item_id: null, pantry_item_name: null },
   ],
   ...over,
 });
@@ -648,10 +680,12 @@ test('Rezepte bei `read`: das Detail zeigt, was sonst nur im Formular stand', as
   assert.equal((lesend.html.match(/meal-type-badge--/g) ?? []).length, 4);
   assert.match(lesend.html, /recipe-detail__ingredient-category">Backwaren</, 'die Einkaufskategorie je Zutat');
   // Seit R18 steht die Menge in ihrer eigenen Spalte vor dem Namen (eigener Test unten).
-  assert.match(lesend.html, /<span class="recipe-detail__ingredient-quantity">250 g<\/span><span class="recipe-detail__ingredient-name">Mehl/);
+  // Seit PR 2c (lit) steht die Rohmenge als `data-quantity` im Markup (der Mini-DOM schrieb `dataset` nicht).
+  assert.match(lesend.html, /<span class="recipe-detail__ingredient-quantity" data-quantity="250 g">250 g<\/span><span class="recipe-detail__ingredient-name">Mehl/);
   assert.match(lesend.html, /Teig ruhen lassen/);
-  // Der Mini-DOM schreibt `href` nicht ins Markup; der Link ist am Text zu erkennen.
-  assert.match(lesend.html, /<a class="btn btn--ghost">.*recipes\.openLink/, 'der Link ist Lesen und bleibt');
+  // Seit PR 2c steht der Link samt Ziel im Markup (lit, safeUrl).
+  assert.match(lesend.html, /<a class="btn btn--ghost"(?=[^>]*href="https:\/\/example\.org\/)(?=[^>]*target="_blank")(?=[^>]*rel="noopener noreferrer")[^>]*>.*recipes\.openLink/,
+    'der Link ist Lesen und bleibt');
   assert.match(lesend.html, /<span class="recipe-detail__ingredient-match">Weizenmehl 405<\/span>/,
     'die bestehende Vorrats-Zuordnung bleibt als Zeichen');
   assert.deepEqual(lesend.aktionen, [], 'kein Einplanen, kein Transfer, keine Zuordnung');
@@ -659,7 +693,7 @@ test('Rezepte bei `read`: das Detail zeigt, was sonst nur im Formular stand', as
   const voll = await detail(SCHREIBEN);
   assert.doesNotMatch(voll.html, /recipe-card__meal-types|recipe-detail__ingredient-category/,
     'Gegenfall: mit Schreibrecht steht beides im Formular, das Detail bleibt wie es war');
-  assert.deepEqual(voll.aktionen.sort(), ['add-to-meals', 'match-ingredient', 'match-ingredients', 'to-shopping']);
+  assert.deepEqual(voll.aktionen.sort(), ['add-to-meals', 'match-ingredient', 'match-ingredients', 'take-from-pantry', 'to-shopping']);
 
   // Ein Rezept ohne alles: bei `read` bleibt ein Detail mit den Mahlzeiten und ohne leere Leiste.
   const karg = await detail(LESEN, kahl());
@@ -770,8 +804,8 @@ test('Rezepte bei `read`: eine Aktion, die morgen dazukommt, ist zu, bis sie auf
 });
 
 test('Rezepte: die offenen Dialoge speichern nichts mehr, wenn das Recht inzwischen fehlt', async () => {
-  const VORRAT = { 'GET /pantry': { data: [{ id: 3, name: 'Weizenmehl 405' }] },
-    'PUT /recipes/21/ingredient-match': { data: { pantry_item_id: 3, pantry_item_name: 'Weizenmehl 405' } } };
+  const VORRAT = { 'GET /pantry': { data: [{ id: 30, product_id: 3, name: 'Weizenmehl 405' }], products: [{ id: 3, name: 'Weizenmehl 405', unit: 'kg', total_quantity: 1 }] },
+    'PUT /recipes/21/ingredient-match': { data: { ingredient_key: 'mehl', pantry_product_id: 3, pantry_product_name: 'Weizenmehl 405', pantry_item_id: 30, pantry_item_name: 'Weizenmehl 405' } } };
   const dialoge = {
     'Zuordnen': {
       oeffnen: () => recipes.openPantryMatchModal(rezept(), 'Mehl'),
@@ -821,10 +855,12 @@ test('Rezepte bei `read`: kein Schreibweg schickt eine Anfrage, auch nicht direk
     const felder = { '#recipe-save': { disabled: false }, '#recipe-title': { value: 'Neu' } };
     return { querySelector: (sel) => felder[sel] ?? null, querySelectorAll: () => [] };
   };
+  // Der Griff des Formulars, vor dem Mitschnitt geholt: er zaehlt nicht als geoeffneter Dialog.
+  const griff = openModal({});
   const wege = {
     'Anlegen (FAB, Leerzustand)': () => recipes.openRecipeModal('create'),
     'Bearbeiten (Zeile ohne Detail, Detailkopf)': () => recipes.openRecipeModal('edit', rezept()),
-    'Speichern im Dialog': () => recipes.saveRecipe(formular(), 'create', null),
+    'Speichern im Dialog': () => recipes.saveRecipe(formular(), 'create', null, griff),
     'Duplizieren': () => recipes.duplicateRecipe(rezept()),
     'Loeschen': () => recipes.removeRecipe(rezept()),
     'In den Essensplan': () => recipes.planRecipe(rezept(), null),
@@ -845,11 +881,140 @@ test('Rezepte bei `read`: kein Schreibweg schickt eine Anfrage, auch nicht direk
   }
 });
 
+/* DIE AUSWAHL LISTET PRODUKTE (#1448, Teil 4). Eine Zuordnung nennt das
+ * Produkt des Haushalts, nicht eine Packung: die Auswahl zeigt je Produkt eine
+ * Option mit Summe und Ort, wie die Produktzeile im Vorrat, auch ein Produkt
+ * ohne Charge. Und eine gespeicherte Zuordnung steht danach an jeder Zutat
+ * derselben Schreibweise, in jedem geladenen Rezept. */
+const VORRAT_PRODUKTE = {
+  data: [
+    { id: 40, product_id: 4, name: 'Milch', quantity: 1, unit: 'l', location_id: 1, location_name: 'Kühlschrank' },
+    { id: 41, product_id: 4, name: 'milch', quantity: 1, unit: 'l', location_id: 2, location_name: 'Garage' },
+    { id: 50, product_id: 5, name: 'Mehl', quantity: 2, unit: 'kg', location_id: 1, location_name: 'Kühlschrank' },
+    { id: 51, product_id: 5, name: 'Mehl', quantity: 1, unit: 'kg', location_id: 1, location_name: 'Kühlschrank' },
+    { id: 60, product_id: 7, name: 'Hefe', quantity: 1, unit: 'pcs', location_id: null, location_name: null },
+  ],
+  products: [
+    { id: 7, name: 'Hefe', unit: 'pcs', total_quantity: 1, batch_count: 1 },
+    { id: 5, name: 'Mehl', unit: 'kg', total_quantity: 3, batch_count: 2 },
+    { id: 4, name: 'Milch', unit: 'l', total_quantity: 2, batch_count: 2 },
+    { id: 6, name: 'Zahnpasta', unit: 'pcs', total_quantity: 0, batch_count: 0 },
+  ],
+};
+// Seit PR 2c (lit) kann `selected` als `selected=""` und ein leerer Wert als blosses `value` kommen.
+// Jede Option traegt ein value-Attribut, auch die leere ("keine Zuordnung"),
+// die der Serialisierer als blosses `value` schreibt (HTML: dasselbe wie
+// value=""). Fehlt es, ist `value` undefined und die Zusicherung rot - eine
+// Option ohne value schickte ihren Text als Wert.
+const optionenAus = (/** @type {unknown} */ html) => [...String(html).matchAll(/<option\b([^>]*)>([^<]*)<\/option>/g)]
+  .map((m) => ({
+    value: ((v) => (v ? v[1] ?? '' : undefined))(/(?:^|\s)value(?:="([^"]*)")?(?=\s|$)/.exec(m[1])),
+    selected: /\bselected\b/.test(m[1]),
+    text: m[2].replaceAll('&quot;', '"'),
+  }));
+
+test('Rezepte: die Auswahl listet Produkte mit Summe und Ort, nicht Chargen (#1448 Teil 4)', async () => {
+  const wahl = recipes.pantryChoices(VORRAT_PRODUKTE);
+  assert.deepEqual(wahl.map((p) => [p.id, p.total, p.places.length]), [[7, 1, 1], [5, 3, 1], [4, 2, 2], [6, 0, 0]],
+    'je Produkt die Summe seiner Chargen und die Zahl seiner Orte; ein Produkt ohne Charge steht mit 0 da');
+
+  const optionen = optionenAus(markupOf(recipes.pantrySelectOptions(wahl, 4)));
+  assert.deepEqual(optionen.map((o) => o.value), ['', '7', '5', '4', '6'], 'eine Option je Produkt, keine je Charge');
+  assert.deepEqual(optionen.filter((o) => o.selected).map((o) => o.value), ['4'], 'das zugeordnete Produkt ist gewaehlt');
+  // Der Lader dieser Suite setzt t() auf Schluessel samt Parametern: daran ist die Form zu lesen.
+  const text = Object.fromEntries(optionen.map((o) => [o.value, o.text]));
+  assert.equal(text[''], 'recipes.ingredientMatchNone');
+  assert.equal(text['7'], 'Hefe · 1 pantry.units.pcs{"count":1} · pantry.unlocated', 'ein Ort: Menge und Ort, wie die Zeile im Vorrat');
+  assert.equal(text['5'], 'Mehl · 3 pantry.units.kg{"count":3} · pantry.locFridge', 'zwei Chargen an einem Ort: die Summe, und der Ort uebersetzt');
+  assert.ok(text['4'].startsWith('Milch · pantry.productTotal{"quantity":"2 pantry.units.l')
+    && text['4'].endsWith(' · pantry.productPlaces{"count":2}'), `mehrere Orte: "2 l insgesamt · 2 Orte", war: ${text['4']}`);
+  assert.equal(text['6'], 'Zahnpasta · 0 pantry.units.pcs{"count":0}', 'ohne Charge: 0, ohne Ort');
+  for (const charge of ['40', '41', '50', '51', '60']) {
+    assert.ok(!optionen.some((o) => o.value === charge), `die Charge ${charge} steht nicht zur Wahl`);
+  }
+
+  // Der Dialog selbst: Produkte, der Satz zum Haushalt, und gespeichert wird das Produkt.
+  const r = rezept();
+  const andere = rezept({ id: 23, title: 'Waffeln', ingredients: [
+    { name: ' MEHL ', quantity: '200 g', pantry_product_id: null, pantry_product_name: null },
+    { name: 'Zucker', quantity: '50 g', pantry_product_id: null, pantry_product_name: null },
+  ] });
+  await withAccess(SCHREIBEN, () => mitRezepten([r, andere], async () => {
+    /** @type {any} */
+    let dialog;
+    /** @type {Array<[string, unknown]>} */
+    const gesendet = [];
+    const g = /** @type {any} */ (globalThis);
+    const zuvor = g.__apiStub;
+    g.__apiStub = {
+      get: async () => VORRAT_PRODUKTE,
+      put: async (/** @type {string} */ path, /** @type {unknown} */ body) => {
+        gesendet.push([path, body]);
+        return { data: { name: 'Mehl', ingredient_key: 'mehl', pantry_product_id: 5, pantry_product_name: 'Mehl', pantry_item_id: 50, pantry_item_name: 'Mehl' } };
+      },
+    };
+    try {
+      [dialog] = await modalMitschnitt(() => recipes.openPantryMatchModal(r, 'Mehl'));
+      assert.ok(dialog, 'der Dialog geht auf');
+      assert.match(dialog.content, /<p class="form-hint">recipes\.ingredientMatchHint<\/p>/,
+        'ein Hinweis, dessen Satz sagt, dass die Wahl fuer jedes Rezept gilt (test:recipe-pantry-match liest ihn)');
+      assert.deepEqual(optionenAus(dialog.content).map((o) => o.value), ['', '7', '5', '4', '6']);
+      assert.deepEqual(optionenAus(dialog.content).filter((o) => o.selected).map((o) => o.value), [],
+        'Produkt 3 steht nicht im Vorrat: nichts ist vorgewaehlt');
+      const panel = dialogPanel({ '#pantry-match-select': '5' });
+      dialog.onSave(panel);
+      await panel.druecken('#pantry-match-save');
+    } finally {
+      g.__apiStub = zuvor;
+    }
+    assert.deepEqual(gesendet, [['/recipes/21/ingredient-match', { name: 'Mehl', pantryProductId: 5 }]],
+      'das Produkt, nicht die abgekuendigte Charge');
+    assert.equal(r.ingredients[0].pantry_product_id, 5);
+    assert.equal(andere.ingredients[0].pantry_product_id, 5, 'dieselbe Schreibweise im anderen Rezept zieht mit');
+    assert.equal(andere.ingredients[0].pantry_product_name, 'Mehl');
+    assert.equal(andere.ingredients[1].pantry_product_id, null, 'eine andere Schreibweise nicht');
+  }));
+});
+
+test('Rezepte: der Sammeldialog fragt je Schreibweise einmal, der Knopf zaehlt genauso (#1448 Teil 4)', async () => {
+  // Zwei gleich geschriebene Zutaten waeren zwei Auswahlfelder fuer dieselbe
+  // Frage des Haushalts, und das zuletzt gespeicherte gewaenne still.
+  const r = rezept({ id: 24, title: 'Zopf', ingredients: [
+    { name: 'Mehl', quantity: '300 g', pantry_product_id: null, pantry_product_name: null },
+    { name: ' MEHL ', quantity: '50 g', pantry_product_id: null, pantry_product_name: null },
+    { name: 'Hefe', quantity: '1', pantry_product_id: null, pantry_product_name: null },
+  ] });
+  await withAccess(SCHREIBEN, () => mitRezepten([r], async () => {
+    const g = /** @type {any} */ (globalThis);
+    const zuvor = g.__apiStub;
+    g.__apiStub = { get: async () => VORRAT_PRODUKTE };
+    /** @type {any} */
+    let dialog;
+    try {
+      [dialog] = await modalMitschnitt(() => recipes.openPantryBulkMatchModal(r));
+    } finally {
+      g.__apiStub = zuvor;
+    }
+    const felder = [...dialog.content.matchAll(/data-ingredient-index="(\d+)"/g)].map((m) => m[1]);
+    assert.deepEqual(felder, ['0', '1'], 'Mehl und Hefe, nicht zweimal Mehl');
+    assert.match(dialog.content, /300 g · Mehl/, 'die erste Zutat der Schreibweise steht fuer sie');
+    assert.doesNotMatch(dialog.content, /50 g ·/);
+    const knopf = markupOf(recipes.pantryMatchBulkEl(r));
+    assert.ok(knopf, 'mit Schreibrecht steht der Sammelknopf da');
+    assert.match(knopf, /recipes\.ingredientMatchOpen\{"count":2\}/, 'der Knopf nennt zwei offene, nicht drei');
+  }));
+});
+
 test('Rezepte: die Vorrats-Zuordnung braucht Kueche UND Vorrat, wie der Server', async () => {
   const zeichen = (modules) => withAccess(modules, () => {
     const r = rezept();
-    const einzeln = recipes.pantryMatchEl(r, r.ingredients[0]);
-    return { tag: einzeln.tagName, aktion: einzeln.dataset?.action ?? null, sammel: recipes.pantryMatchBulkEl(r) !== null };
+    // Seit PR 2c liefern beide eine Vorlage (lit): gelesen wird ihr Markup.
+    const einzeln = markupOf(recipes.pantryMatchEl(r, r.ingredients[0]));
+    return {
+      tag: /^<(\w+)/.exec(einzeln)?.[1] ?? null,
+      aktion: /^<[^>]*data-action="([^"]+)"/.exec(einzeln)?.[1] ?? null,
+      sammel: markupOf(recipes.pantryMatchBulkEl(r)) !== '',
+    };
   });
   // `PUT /recipes/:id/ingredient-match`: Pfad-Guard `meals: write`, Route `pantry: write`.
   assert.deepEqual(await zeichen(SCHREIBEN), { tag: 'button', aktion: 'match-ingredient', sammel: true });
@@ -865,28 +1030,31 @@ test('R18: die Menge einer Zutat steht in ihrer eigenen rechtsbuendigen Spalte',
   const el = new MiniElement('div');
   const r = { id: 31, title: 'Brot', source: 'native', has_own_image: false, meal_types: ['dinner'], ingredients: [{ name: 'Mehl', quantity: '200 g' }, { name: 'Salz' }] };
   await withAccess(SCHREIBEN, () => mitRezepten([r], () => { recipes.fillRecipeDetail(el, r); }));
-  const find = (node, cls, out = []) => {
-    if (node?.className === cls) out.push(node);
-    for (const child of node?.childNodes ?? []) find(child, cls, out);
-    return out;
-  };
-  const rows = find(el, 'recipe-detail__ingredient');
+  // Seit PR 2c (lit) kommt das Detail als Markup im Mini-DOM an: die Zeilen
+  // und ihre ersten beiden Zellen werden aus ihm gelesen.
+  const rows = [...el.outerHTML.matchAll(/<li class="recipe-detail__ingredient">(.*?)<\/li>/g)].map((m) => m[1]);
   assert.equal(rows.length, 2);
-  const [menge, name] = rows[0].childNodes;
+  const zellen = (row) => [...row.matchAll(/^<span class="([^"]+)"[^>]*>([^<]*)<\/span>|(?<=<\/span>)<span class="([^"]+)"[^>]*>([^<]*)/g)]
+    .map((m) => ({ className: m[1] ?? m[3], textContent: m[2] ?? m[4] }));
+  const [menge, name] = zellen(rows[0]);
   assert.equal(menge.className, 'recipe-detail__ingredient-quantity');
   assert.equal(menge.textContent, '200 g');
   assert.equal(name.className, 'recipe-detail__ingredient-name');
   assert.equal(name.textContent, 'Mehl', 'der Name steht allein - nicht mehr "200 g · Mehl"');
-  assert.equal(rows[1].childNodes[0].className, 'recipe-detail__ingredient-quantity', 'ohne Menge bleibt die Zelle stehen, damit der Name seine Spalte haelt');
-  assert.equal(rows[1].childNodes[0].textContent, '');
+  assert.equal(zellen(rows[1])[0].className, 'recipe-detail__ingredient-quantity', 'ohne Menge bleibt die Zelle stehen, damit der Name seine Spalte haelt');
+  assert.equal(zellen(rows[1])[0].textContent, '');
   const { eachRule } = await import('./css-rules.js');
-  const css = (await import('node:fs')).readFileSync(new URL('../public/styles/recipes.css', import.meta.url), 'utf8');
+  const css = (await import('./read-source.js')).readFileSync(new URL('../public/styles/recipes.css', import.meta.url), 'utf8');
   const rules = [...eachRule(css)];
   const body = (sel, at = (r) => r.at.length === 0) => rules.filter((r) => r.selector.trim() === sel && at(r)).map((r) => r.body).join(';');
   assert.match(body('.recipe-detail__ingredient-quantity'), /text-align:\s*end/, 'rechtsbuendig');
+  assert.match(body('.recipe-detail__ingredient'), /grid-column:\s*1 \/ -1/, 'auch ohne Subgrid belegt eine Zutat die ganze Zeile ihrer Gruppe (#4004)');
+  assert.match(body('.recipe-detail__ingredient-group-title'), /grid-column:\s*1 \/ -1/, 'die Ueberschrift steht nicht in der Mengenspalte');
   assert.match(body('.recipe-detail__ingredient'), /font-variant-numeric:\s*tabular-nums/, 'tabellarisch');
   assert.match(body('.recipe-detail__ingredient'), /grid-template-columns:\s*minmax\(var\(--space-12\), max-content\) minmax\(0, 1fr\) fit-content\(45%\)/);
   const sub = (r) => r.at.some((a) => /@supports\s*\(grid-template-columns:\s*subgrid\)/.test(a));
   assert.match(body('.recipe-detail__ingredient', sub), /grid-template-columns:\s*subgrid/, 'mit Subgrid teilt die Liste EINE Mengenspalte');
+  assert.match(body('.recipe-detail__ingredient-group'), /grid-column:\s*1 \/ -1/, 'eine Gruppe spannt ueber alle Spalten (#4004)');
+  assert.match(body('.recipe-detail__ingredient-group', sub), /grid-template-columns:\s*subgrid/, 'und reicht die EINE Mengenspalte an ihre Zeilen weiter');
   assert.match(body('.recipe-detail__ingredients', sub), /grid-template-columns:\s*max-content minmax\(0, 1fr\) fit-content\(45%\)/);
 });

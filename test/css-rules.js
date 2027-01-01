@@ -6,9 +6,11 @@
  * Ausfuehren: keine eigene Suite - Helfer, importiert von test-frontend-audit.js
  *        und test-typography.js.
  *
- * Liefert `{ selector, body, at }` fuer jede Regel einer Stylesheet-Quelle -
- * Kommentare gestrippt, At-Bloecke aufgeloest, und `at` traegt die Kette der
- * At-Praeambeln, in denen die Regel steht (leer auf der Basisebene).
+ * Liefert `{ selector, body, at, layer }` fuer jede Regel einer Stylesheet-Quelle -
+ * Kommentare gestrippt, At-Bloecke aufgeloest, `at` traegt die Kette der
+ * bedingenden At-Praeambeln (@media, @supports, @container, @scope), in denen die
+ * Regel steht (leer auf der Basisebene), `layer` den Namen ihrer Kaskadenschicht
+ * (`pages`, verschachtelt `a.b`; leer ausserhalb jeder Schicht).
  *
  * VIER FALLEN STECKEN IN SEINER GESCHICHTE, die ersten drei in Runde 6
  * bezahlt, und alle vier mit einem gruenen Guard darueber:
@@ -46,7 +48,8 @@
  *    Browser.
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync } from './read-source.js';
+
 const AT_RULES_WITH_RULES = /^@(?:media|supports|container|layer|scope)\b/;
 
 /**
@@ -62,7 +65,7 @@ function firstNonSpace(src, i) {
   return j;
 }
 
-function literalEnd(src, i) {
+export function literalEnd(src, i) {
   const ch = src[i];
   // Ein Backslash ausserhalb eines Strings maskiert das naechste Zeichen:
   // `.foo\"bar` ist ein Selektor, kein Stringanfang.
@@ -91,7 +94,7 @@ function literalEnd(src, i) {
 }
 
 /** Die Quelle ohne Kommentare - ein Kommentarzeichen in einem String bleibt stehen. */
-function stripComments(css) {
+export function stripComments(css) {
   let out = '';
   let i = 0;
   while (i < css.length) {
@@ -112,7 +115,13 @@ function stripComments(css) {
 
 export function* eachRule(css) {
   const src = stripComments(css);
-  const at = [];
+  // Every open block: an @layer is no condition (every sheet stands in
+  // one, phase 4 D1), so it goes to `layer`, not to `at` - a rule at the base level of its
+  // layer still applies everywhere, and the guards that ask for the base level keep asking.
+  /** @type {{ layer: boolean, preamble: string }[]} */
+  const blocks = [];
+  const at = () => blocks.filter((b) => !b.layer).map((b) => b.preamble);
+  const layer = () => blocks.filter((b) => b.layer).map((b) => b.preamble.replace(/^@layer\s*/, '')).join('.');
   let index = 0;
   let start = 0;
 
@@ -125,7 +134,7 @@ export function* eachRule(css) {
     }
 
     if (char === '}') {
-      at.pop();
+      blocks.pop();
       index += 1;
       start = index;
       continue;
@@ -149,7 +158,7 @@ export function* eachRule(css) {
     const preamble = src.slice(start, index).trim().replace(/\s+/g, ' ');
 
     if (AT_RULES_WITH_RULES.test(preamble)) {
-      at.push(preamble);
+      blocks.push({ layer: /^@layer\b/.test(preamble), preamble });
       index += 1;
       start = index;
       continue;
@@ -171,7 +180,7 @@ export function* eachRule(css) {
       end += 1;
     }
     if (preamble && !preamble.startsWith('@keyframes')) {
-      yield { selector: preamble, body: src.slice(index + 1, end - 1), at: [...at] };
+      yield { selector: preamble, body: src.slice(index + 1, end - 1), at: at(), layer: layer() };
     }
     index = end;
     start = index;
@@ -190,4 +199,14 @@ export function globalHiddenRule() {
   const reset = readFileSync(new URL('../public/styles/reset.css', import.meta.url), 'utf8');
   return [...eachRule(reset)].some((r) => r.selector.trim() === '[hidden]:not([hidden="until-found"])'
     && !r.at.length && /display:\s*none\s*!important/.test(r.body));
+}
+
+/**
+ * The declarations at the base level of a sheet's `:root`, one text. tokens.css spells its
+ * `:root` once a part (colors, scale, glass); a reader that takes the first block sees a third.
+ * @param {string} css
+ * @returns {string}
+ */
+export function rootBody(css) {
+  return [...eachRule(css)].filter((rule) => !rule.at.length && rule.selector.trim() === ':root').map((rule) => rule.body).join('\n');
 }

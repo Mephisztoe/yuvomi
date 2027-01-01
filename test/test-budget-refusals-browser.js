@@ -24,6 +24,7 @@ import express from 'express';
 import puppeteer from 'puppeteer';
 import { launchBrowser } from '../scripts/lib/chrome-executable.js';
 import { fileURLToPath } from 'node:url';
+import { serveTs, LIT_IMPORT_MAP } from './serve-public.js';
 
 process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
 process.env.DB_PATH = ':memory:';
@@ -54,22 +55,30 @@ before(async () => {
   app.use('/api/v1/budget', budgetRouter, createErrorHandler({ warn: () => {}, error: () => {} }));
   app.use('/api/v1', (_req, res) => res.json({ data: [] }));
   app.get('/__budget-probe.html', (_req, res) => res.type('html').send(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="/styles/tokens.css"></head>
+<html lang="en"><head><meta charset="utf-8">${LIT_IMPORT_MAP}<link rel="stylesheet" href="/styles/tokens.css"></head>
 <body><main id="c"></main><script type="module">
   import { initI18n } from '/i18n.js';
-  import { setPermissions } from '/permissions.js';
-  import '/components/datepicker.js';
+  import { setPermissions } from '/permissions.ts';
+  import '/components/datepicker/index.ts';
   await initI18n();
   setPermissions({ admin: true, modules: { budget: 'write' }, widgets: {}, capabilities: {} });
-  const { render } = await import('/pages/budget.js');
+  const { render } = await import('/pages/budget/index.ts');
   // Die Seite betreten - und, fuer #1593, noch einmal: das Modul bleibt geladen,
   // sein Zustand auch, genau wie beim Wechsel zu einer anderen Seite und zurueck.
   window.__enter = () => render(document.getElementById('c'), { user: { id: ${A}, role: 'admin' } });
   window.__toasts = [];
-  window.yuvomi = { ...(window.yuvomi ?? {}), showToast: (message, kind) => window.__toasts.push({ message, kind }) };
+  window.yuvomi = { ...(window.yuvomi ?? {}), showToast: (message, kind) => { window.__toasts.push({ message, kind }); } };
   await window.__enter();
   window.__ready = true;
 </script></body></html>`));
+  // showToast ist ein Modul (utils/toast-show.ts); die Sonde liest Rueckmeldungen
+  // aber an ihrem window.yuvomi.showToast-Stub - derselbe Weg wie im Loader
+  // (test-browser-loader.mjs), der Rest des Moduls bleibt echt (?echt).
+  app.get('/utils/toast-show.ts', (/** @type {any} */ req, /** @type {any} */ res, /** @type {any} */ next) => (req.query.echt === undefined
+    ? res.type('text/javascript').send(`export * from '/utils/toast-show.ts?echt';
+export const showToast = (...args) => window.yuvomi?.showToast?.(...args);`)
+    : next()));
+  app.use(serveTs(PUBLIC));
   app.use(express.static(PUBLIC));
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.on('listening', resolve));

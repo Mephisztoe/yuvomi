@@ -5,7 +5,8 @@ import express from 'express';
 import puppeteer from 'puppeteer';
 import { launchBrowser } from '../scripts/lib/chrome-executable.js';
 import { fileURLToPath } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { serveTs, LIT_IMPORT_MAP } from './serve-public.js';
+import { readFileSync } from './read-source.js';
 
 process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-secret';
 process.env.DB_PATH = ':memory:';
@@ -47,18 +48,19 @@ before(async () => {
   app.use('/api/v1/budget', budgetRouter, createErrorHandler({ warn: () => {}, error: () => {} }));
   app.use('/api/v1', (_req, res) => res.json({ data: [] }));
   app.get('/__budget-probe.html', (_req, res) => res.type('html').send(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="/styles/tokens.css">
+<html lang="en"><head><meta charset="utf-8">${LIT_IMPORT_MAP}<link rel="stylesheet" href="/styles/tokens.css">
 ${['layout', 'typography', 'list-row', 'panel', 'budget'].map(name => `<link rel="stylesheet" href="/styles/${name}.css">`).join('')}</head>
 <body><main id="c"></main><script type="module">
   import { initI18n } from '/i18n.js';
-  import { setPermissions } from '/permissions.js';
-  import '/components/datepicker.js';
+  import { setPermissions } from '/permissions.ts';
+  import '/components/datepicker/index.ts';
   await initI18n();
   setPermissions({ admin: false, modules: { budget: 'write' }, widgets: {}, capabilities: {} });
-  const { render } = await import('/pages/budget.js');
+  const { render } = await import('/pages/budget/index.ts');
   await render(document.getElementById('c'), { user: { id: ${A}, role: 'member' } });
   window.__ready = true;
 </script></body></html>`));
+  app.use(serveTs(PUBLIC));
   app.use(express.static(PUBLIC));
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.on('listening', resolve));
@@ -104,8 +106,8 @@ async function request(method, path, body) {
 
 async function openTransferEditor(page, entry) {
   await page.evaluate(async entry => {
-    const { closeModal } = await import('/components/modal.js');
-    const { openTransferDialog } = await import('/components/budget-transfer-dialog.js');
+    const { closeModal } = await import('/components/modal/index.ts');
+    const { openTransferDialog } = await import('/pages/budget/dialogs/transfer.ts');
     await closeModal({ force: true });
     const accounts = (await (await fetch('/api/v1/budget/accounts')).json()).data.accounts;
     const meta = (await (await fetch('/api/v1/budget/meta')).json()).data;
@@ -117,14 +119,19 @@ async function openTransferEditor(page, entry) {
   await page.waitForFunction(() => document.querySelectorAll('#bt-title').length === 1 && document.querySelector('#bt-save'));
 }
 
+/** Die Probeseite, fertig gerendert. @param {any} page */
+async function openProbe(page) {
+  await page.goto(`${baseUrl}/__budget-probe.html`);
+  await page.waitForFunction(() => window.__ready === true);
+}
+
 test('a transfer save finishing after another dialog opens leaves that dialog open', async () => {
   const created = await request('POST', '/transfers', { title: 'Delayed save', amount: 10, date: '2045-01-10',
     from_account_id: accounts[0], to_account_id: accounts[1] });
   assert.equal(created.status, 201);
   const page = await newPage();
   try {
-    await page.goto(`${baseUrl}/__budget-probe.html`);
-    await page.waitForFunction(() => window.__ready === true);
+    await openProbe(page);
     await openTransferEditor(page, created.body.data);
     await page.evaluate(async () => {
       const { api } = await import('/api.js');
@@ -139,7 +146,7 @@ test('a transfer save finishing after another dialog opens leaves that dialog op
     await page.$eval('#bt-save', el => el.click());
     await page.waitForFunction(() => Boolean(window.__releaseTransferSave));
     await page.evaluate(async () => {
-      const { openModal, closeModal } = await import('/components/modal.js');
+      const { openModal, closeModal } = await import('/components/modal/index.ts');
       await closeModal({ force: true });
       openModal({ title: 'Another dialog', content: '<p id="replacement-dialog">Keep open</p>' });
       window.__releaseTransferSave();
@@ -149,6 +156,49 @@ test('a transfer save finishing after another dialog opens leaves that dialog op
     assert.equal(await page.$eval('#replacement-dialog', el => el.closest('dialog').open), true,
       'the replacement stays open rather than beginning its closing animation');
     assert.equal(db.prepare('SELECT title FROM budget_entries WHERE id = ?').get(created.body.data.id).title, 'Saved while replaced');
+  } finally {
+    await page.close();
+    await request('DELETE', `/${created.body.data.id}`);
+  }
+});
+
+// Codex an #3349: writeTabToUrl aendert die Adresse per replaceState. Der
+// Oeffnungswunsch (beginModalOpen) sieht kein replaceState - der Wechsel muss ihn
+// selbst beenden, sonst geht die Umbuchung ueber dem neuen Reiter auf.
+test('a transfer answer arriving after a budget tab change opens no dialog', async () => {
+  const created = await request('POST', '/transfers', { title: 'Slow load', amount: 10, date: '2045-01-10',
+    from_account_id: accounts[0], to_account_id: accounts[1] });
+  assert.equal(created.status, 201);
+  const page = await newPage();
+  try {
+    await openProbe(page);
+    await page.evaluate(async (/** @type {any} */ entry) => {
+      // Pfade als Werte: tsc loest die App-Pfade des Browsers nicht auf.
+      const paths = { api: '/api.js', transfer: '/pages/budget/dialogs/transfer.ts' };
+      const w = /** @type {any} */ (window);
+      const { api } = await import(paths.api);
+      const get = api.get.bind(api);
+      api.get = async (/** @type {string} */ path, /** @type {any[]} */ ...rest) => {
+        const result = await get(path, ...rest);
+        if (path.startsWith('/budget/transfers/')) await new Promise((resolve) => { w.__releaseTransferLoad = resolve; });
+        return result;
+      };
+      const { openTransferDialog } = await import(paths.transfer);
+      const accounts = (await (await fetch('/api/v1/budget/accounts')).json()).data.accounts;
+      w.__transferOpening = openTransferDialog({ entry, accounts, categories: [], subcategories: {},
+        month: '2045-01', currency: 'EUR', budgetMode: 'shared', readOnly: () => false,
+        onSaved() {}, onDelete() {}, onError(/** @type {unknown} */ err) { throw err; } });
+    }, created.body.data);
+    await page.waitForFunction(() => Boolean(/** @type {any} */ (window).__releaseTransferLoad));
+    await page.$eval('#budget-tab-accounts', (/** @type {HTMLElement} */ el) => el.click());
+    await page.waitForFunction(() => new URL(location.href).searchParams.get('tab') === 'accounts');
+    await page.evaluate(async () => {
+      const w = /** @type {any} */ (window);
+      w.__releaseTransferLoad();
+      await w.__transferOpening;
+    });
+    assert.equal(await page.$('#bt-save'), null, 'the transfer dialog does not open over the tab the user moved to');
+    assert.equal(await page.$('dialog[open]'), null, 'no dialog is open');
   } finally {
     await page.close();
     await request('DELETE', `/${created.body.data.id}`);
@@ -284,7 +334,7 @@ test('editing an existing entry in de-DE saves its comma-formatted amount unchan
 // shows in its placeholder ("0,00", "0", "0,000"), and saving checks the digits.
 test('transfer amount placeholder follows the source account currency and its household fallback', async () => {
   await withTransfer(async page => {
-    const zero = currency => page.evaluate(async c => (await import('/utils/money.js')).amountPlaceholder(c), currency);
+    const zero = currency => page.evaluate(async c => (await import('/utils/money.ts')).amountPlaceholder(c), currency);
     assert.equal(await page.$eval('#bt-amount', el => el.hasAttribute('step') || el.hasAttribute('min')), false);
     const shown = () => page.$eval('#bt-amount', el => ({ type: el.type, inputMode: el.inputMode, placeholder: el.placeholder }));
     const field = async currency => ({ type: 'text', inputMode: 'decimal', placeholder: await zero(currency) });
@@ -338,8 +388,8 @@ test('editing a transfer opens with the source currency amount step', async () =
   const entry = (await res.json()).data;
   await withTransfer(async page => {
     await page.evaluate(async entry => {
-      const { closeModal } = await import('/components/modal.js');
-      const { openTransferDialog } = await import('/components/budget-transfer-dialog.js');
+      const { closeModal } = await import('/components/modal/index.ts');
+      const { openTransferDialog } = await import('/pages/budget/dialogs/transfer.ts');
       await closeModal({ force: true });
       const accounts = (await (await fetch('/api/v1/budget/accounts')).json()).data.accounts;
       const meta = (await (await fetch('/api/v1/budget/meta')).json()).data;
@@ -350,7 +400,7 @@ test('editing a transfer opens with the source currency amount step', async () =
     await page.waitForSelector('#bt-save');
     await page.waitForFunction(() => document.querySelector('#bt-amount')?.value === '100');
     assert.deepEqual(await page.$eval('#bt-amount', el => ({ value: el.value, type: el.type, placeholder: el.placeholder })),
-      { value: '100', type: 'text', placeholder: await page.evaluate(async () => (await import('/utils/money.js')).amountPlaceholder('JPY')) });
+      { value: '100', type: 'text', placeholder: await page.evaluate(async () => (await import('/utils/money.ts')).amountPlaceholder('JPY')) });
   });
 });
 
@@ -519,7 +569,7 @@ test('confirming a pending transfer uses its account currency step and preserves
     await page.$eval(`.budget-entry[data-id="${occurrence.id}"] [data-action="confirm"]`, el => el.click());
     await page.waitForSelector('#cb-amount');
     assert.equal(await page.$eval('#cb-amount', el => el.hasAttribute('step') || el.hasAttribute('min')), false);
-    const money = (fn, ...args) => page.evaluate(async (name, rest) => (await import('/utils/money.js'))[name](...rest), fn, args);
+    const money = (fn, ...args) => page.evaluate(async (name, rest) => (await import('/utils/money.ts'))[name](...rest), fn, args);
     assert.equal(await page.$eval('#cb-amount', el => el.placeholder), await money('amountPlaceholder', 'KWD'));
     await page.$eval('#cb-amount', el => { el.value = ''; });
     await page.type('#cb-amount', '2,005');

@@ -18,8 +18,8 @@
  *            Die zehn Zeilen in `docs/index.html` sind aus der README-Tabelle
  *            übernommen. Nichts hielt sie zusammen.
  *
- *        (3) Die Modulzahl der Proof-Leiste ist die Summe dessen, was die Seite
- *            zeigt, und die Zeilenzahl der README-Modultabelle. "Die übrigen
+ *        (3) Die Seite zeigt genau die Module der README-Modultabelle und nennt
+ *            selbst keine Modulzahl (die steht nur in der README). "Die übrigen
  *            dreizehn" stand über vierzehn Karten, weil das achtzehnte Modul
  *            dazukam und die Zahl im Absatz darüber nicht. Seit 2026-09-29
  *            steht ein ausgeschriebenes Zahlwort nur noch dort, wo die Suite es
@@ -69,7 +69,7 @@
  *            `3000:3000` statt OIKOS_HTTP_PORT, `#tab-docker` (2026-09-29).
  *
  *        (9) Die Modulsektion ist gegliedert wie das Menue der App: Gruppen,
- *            Zuordnung und Reihenfolge aus `public/router.js`, Gruppennamen aus
+ *            Zuordnung und Reihenfolge aus `public/router.ts`, Gruppennamen aus
  *            `public/locales/{en,de}.json` (2026-09-29).
  *
  *       (10) Jede Zusage der Familien-Sektion haengt an einer Stelle im Code
@@ -138,11 +138,16 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { dictBlock, dictValue, decodeEntities, stripTags, unescapeJs } from './docs-dict.js';
 import { eachRule } from './css-rules.js';
+import { probeAuth } from './helpers/auth-probe.js';
+import { PLACEHOLDER_PREFIX } from '../tools/installer/field-checks.js';
+import { appSourceAsJs } from './app-sources.js';
+import { routerSource } from './page-files.js';
+import { readFileSync } from './read-source.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DOCS = resolve(ROOT, 'docs');
@@ -312,7 +317,7 @@ test('der Substitutions-Guard erkennt den Schaden, gegen den er gebaut ist', () 
   assert.match(swapFindings(deName).join('\n'), /Zeile 4 \(de\)/);
 });
 
-// ── (3) Modulzahl == was die Seite zeigt ─────────────────────────────────────
+// ── (3) Die Seite zeigt die Module der README, ohne sie zu zaehlen ───────────
 
 /**
  * Was die Seite als Modul zeigt: die Feature-Karten (Name im Kicker `f_*_k`)
@@ -360,19 +365,16 @@ function moduleCoverage(pageNames, readmeNames) {
     missing.push(name);
   }
   const extra = [...page].filter((n) => !used.has(n));
-  return { missing, extra, shown: readmeNames.length - missing.length };
+  return { missing, extra };
 }
 
-test('die Modulzahl der Proof-Leiste ist die Zahl der README-Module, die die Seite zeigt', () => {
+test('die Seite zeigt genau die Module der README-Modultabelle', () => {
   const html = read('index.html');
-  const claimed = Number(html.match(/<b>(\d+)<\/b>\s*<span data-t="proof_modules"/)?.[1]);
-  assert.ok(Number.isInteger(claimed), 'Modulzahl in der Proof-Leiste nicht gefunden');
   const names = pageModuleNames(html);
   assert.ok(names.length >= 15, `nur ${names.length} Moduleintraege gefunden - Extraktor gebrochen?`);
-  const { missing, extra, shown } = moduleCoverage(names, readmeModuleNames());
+  const { missing, extra } = moduleCoverage(names, readmeModuleNames());
   assert.deepEqual({ missing, extra }, { missing: [], extra: [] },
     'Seite und README-Modultabelle zeigen verschiedene Module (eine Zeile "A & B" darf als A und B erscheinen).');
-  assert.equal(shown, claimed, `Die Proof-Leiste behauptet ${claimed} Module, die Seite zeigt ${shown} README-Module.`);
 });
 
 test('der Modulzahl-Guard erkennt den Schaden, gegen den er gebaut ist', () => {
@@ -388,32 +390,42 @@ test('der Modulzahl-Guard erkennt den Schaden, gegen den er gebaut ist', () => {
 });
 
 /**
- * Die Modultabelle der README: `| **Name** | Ein Satz. |` unter einer
- * `## `-Ueberschrift, die von Modulen spricht, bis zur naechsten.
+ * Jede Modulzahl in Ziffern auf der Homepage: im Markup (Text und Attribute, also auch
+ * description und og:*) und in beiden Woerterbuechern.
  *
- * Die README-Tabelle ist die kanonische Modulliste, und `test-readme-
- * consistency.js` haelt dort Ueberschrift, Kennzahl und Zeilen zusammen. Was
- * fehlte, war die Bruecke zur Homepage: beide Flaechen zaehlten fuer sich
- * richtig und haetten trotzdem verschiedene Zahlen nennen koennen.
+ * Eine Modulzahl steht nur in der README, wo `test-readme-consistency.js` sie gegen die
+ * Tabelle haelt. Die Proof-Leiste nannte "20 modules" ueber 21 Kacheln: beides richtig
+ * gezaehlt ("Notes & Contacts" ist in der README EINE Zeile), nebeneinander aber falsch.
+ * Zahlwoerter faengt der Guard darunter. Kommentare zaehlen nicht.
+ * @param {string} html
  */
-function readmeModuleCount() {
-  // Abschnitt fuer Abschnitt zaehlen und den mit den meisten Zeilen nehmen:
-  // "## The modules talk to each other" steht VOR der Tabelle und traegt das
-  // Wort ebenfalls - die erste Fassung griff genau dort ins Leere.
-  const sections = readFileSync(resolve(ROOT, 'README.md'), 'utf8').split(/^## /m).slice(1);
-  const counts = sections
-    .filter((sec) => /\bmodules\b/i.test(sec.split('\n')[0]))
-    .map((sec) => sec.split('\n').filter((l) => /^\| \*\*(.+?)\*\* \| (.+?) \|$/.test(l)).length);
-  assert.ok(counts.length > 0, 'README: keine Modul-Ueberschrift gefunden - Muster veraltet?');
-  return Math.max(...counts);
+function moduleCountClaims(html) {
+  const page = stripComments(html);
+  // Ziffer und Wort duerfen in verschiedenen Elementen stehen (`<b>20</b> <span>modules`).
+  const texts = [page, stripTags(page), ...['en', 'de'].flatMap((lang) => dictEntries(dictBlock(html, lang)).map(([, text]) => text))];
+  return [...new Set(texts.flatMap((text) => [...text.matchAll(/(?<![\w.])\d+\+?[\s-]+(?:modules?|Modulen?)(?!\p{L})/giu)].map((m) => m[0].replace(/\s+/g, ' '))))];
 }
 
-test('die Modulzahl der Proof-Leiste ist die Zeilenzahl der README-Modultabelle', () => {
-  const claimed = Number(read('index.html').match(/<b>(\d+)<\/b>\s*<span data-t="proof_modules"/)?.[1]);
-  const rows = readmeModuleCount();
-  assert.ok(rows >= 10, `README-Modultabelle nicht gefunden oder zu kurz (${rows} Zeilen)`);
-  assert.equal(claimed, rows,
-    `Die Proof-Leiste sagt ${claimed} Module, die README-Modultabelle hat ${rows} Zeilen.`);
+test('die Homepage nennt keine Modulzahl', () => {
+  assert.deepEqual(moduleCountClaims(read('index.html')), [],
+    'Eine Modulzahl steht nur in der README; die Homepage zeigt die Module, statt sie zu zaehlen.');
+});
+
+test('der Guard gegen Modulzahlen erkennt den Schaden, gegen den er gebaut ist', () => {
+  const html = read('index.html');
+  const damage = [
+    // Der Stand vor dem Streichen: Ziffer und Wort in zwei Elementen.
+    ['<div class="proof">', '<div class="proof"><span class="pi"><b>20</b> <span data-t="proof_modules">modules</span></span>', '20 modules'],
+    // Metadaten und beide Woerterbuecher.
+    ['<meta name="description" content="', '<meta name="description" content="21 modules. ', '21 modules'],
+    ["proof_langs:'Sprachen'", "proof_langs:'Sprachen', x_y:'Alle 21 Module dabei'", '21 Module'],
+    ["proof_langs:'languages'", "proof_langs:'languages', x_y:'All 21 modules included'", '21 modules'],
+  ];
+  for (const [from, to, found] of damage) {
+    const broken = html.replace(from, to);
+    assert.notEqual(broken, html, `Vorbedingung: ${from} steht auf der Seite`);
+    assert.deepEqual(moduleCountClaims(broken), [found]);
+  }
 });
 
 /**
@@ -424,8 +436,8 @@ test('die Modulzahl der Proof-Leiste ist die Zeilenzahl der README-Modultabelle'
  * Nachbarn - "twenty separate apps" und "twenty separate tabs" standen daneben
  * ungeprueft, und "turn on what fits" galt fuer vier der sechzehn Karten gar
  * nicht (Familie, Erinnerungen, API, Backup sind nicht abschaltbar). Seit der
- * Critique vom 2026-09-29 nennt der Absatz keine Zahl mehr; die eine Modulzahl
- * steht in der Proof-Leiste und ist oben gegen Seite UND README gehalten.
+ * Critique vom 2026-09-29 nennt der Absatz keine Zahl mehr, und eine Modulzahl in
+ * Ziffern steht auf der ganzen Seite nicht (Guard darueber).
  *
  * Die Regel ist deshalb jetzt allgemein: ein Zahlwort in einem Woerterbuchwert
  * ist nur erlaubt, wo diese Suite die Zahl nachzaehlt. Jede andere Fundstelle
@@ -1478,8 +1490,12 @@ test('install.html: der Datenbank-Reset loescht den Ordner, den die Compose-Date
 
 test('install.html: Schritt 2 und die Neustart-Hilfe nennen den Platzhalter, an dem der Server stoppt', () => {
   const html = read(INSTALL);
-  const prefix = repo('server/auth.js').match(/SESSION_SECRET\.startsWith\('([A-Z_]+)'\)/)?.[1];
-  assert.ok(prefix, 'server/auth.js: Platzhalter-Pruefung nicht gefunden - Muster veraltet?');
+  // Der Praefix, an dem der Server stoppt, am laufenden Programm: server/auth.js
+  // (test/helpers/auth-probe.js) verweigert den Start mit jedem Wert, der mit
+  // dem Praefix des Installers beginnt, und startet mit einem echten Secret.
+  const prefix = PLACEHOLDER_PREFIX;
+  const { refused } = probeAuth({ secrets: [`${prefix}A_LONG_RANDOM_STRING`, `${prefix}SOMETHING_ELSE`, 'R+7k2wQmXn4pL9vTzYbF3jHsA6dEuGcK1oNrPiWxMlZ0'] });
+  assert.deepEqual(refused, [true, true, false], `server/auth.js stoppt nicht am Praefix ${prefix}`);
   assert.ok(repo('server/db.js').includes(`DB_KEY.startsWith('${prefix}')`), 'server/db.js prueft einen anderen Praefix');
   const example = repo('.env.example');
   for (const v of ['SESSION_SECRET', 'DB_ENCRYPTION_KEY']) {
@@ -1630,7 +1646,7 @@ test('der Wahl-zuerst-Guard erkennt den Schaden, gegen den er gebaut ist', () =>
  * Navigation (Planen, Haushalt, Menschen, Finanzen) plus einer Gruppe fuer das,
  * was nicht im Menue, sondern in den Einstellungen wohnt. Das ist eine Zusage
  * ueber die App, und die App kann sie still brechen: ein Modul wandert in
- * `public/router.js` in eine andere `NAV_SECTION`, oder die Gruppe heisst in
+ * `public/router.ts` in eine andere `NAV_SECTION`, oder die Gruppe heisst in
  * den Locales anders. Die Quelle ist deshalb der Router, nicht diese Datei.
  *
  * Die Zuordnung Seitenschluessel -> Modul-ID ist die einzige Handpflege hier.
@@ -1716,7 +1732,7 @@ function navGroupProblems(html, routerSrc) {
   return problems;
 }
 
-const ROUTER = () => readFileSync(resolve(ROOT, 'public/router.js'), 'utf8');
+const ROUTER = () => routerSource();
 
 test('index.html: die Modulgruppen sind die Menuegruppen des Routers, in seiner Reihenfolge', () => {
   const nav = routerNav(ROUTER());
@@ -1875,7 +1891,9 @@ const FAMILY_CLAIMS = [
   {
     key: 'fam_inv_2', what: 'ohne Passwort-Anmeldung fragt /join kein Passwort',
     says: { en: /single sign-on/, de: /Single Sign-on/ },
-    holds: (s) => /password_required: isPasswordLoginEnabled\(getDb\(\)\)/.test(s.auth),
+    // Der Anker ist die Route; dass `password_required` dem Schalter folgt,
+    // prueft test-sso-only.js an ihr ("kein Weg legt ein Konto an ...").
+    holds: (s) => s.auth.routes.has('GET /invites/preview'),
     where: 'server/auth.js GET /invites/preview password_required',
   },
 ];
@@ -1888,7 +1906,8 @@ function familySources() {
     permissions: src('server/authorize/catalog.ts'),
     spec: read('SPEC.md'),
     invites: src('server/services/invites.js'),
-    auth: src('server/auth.js'),
+    // Routen der Auth-Fassade am laufenden Programm (test/helpers/auth-probe.js).
+    auth: probeAuth(),
   };
 }
 
@@ -3050,11 +3069,11 @@ const R2_CLAIMS = [
   // week-to-shopping-list hat keinen UI-Aufrufer.
   { where: 'ho_1_d', says: { en: /^One import sends every ingredient from the week's plan to the shared list, sorted by aisle, with the next seven days pre-selected\./, de: /^Ein Import schickt alle Zutaten der Wochenplanung nach Gang sortiert auf die geteilte Liste; die nächsten sieben Tage sind schon ausgewählt\./ },
     holds: (s) => /\/import-meal-plan`/.test(s.shoppingPage) && /addLocalDays\(today, 6\)/.test(s.shoppingPage),
-    what: 'Import-Dialog mit vorausgewaehlten sieben Tagen (public/pages/shopping.js openMealPlanImport)' },
+    what: 'Import-Dialog mit vorausgewaehlten sieben Tagen (public/pages/shopping/dialogs/meal-import.ts openMealPlanImport)' },
   // Vorrat
   { where: 'ho_4_b', says: { en: /^One tap puts it on the shopping list$/, de: /^Ein Tipp setzt es auf die Einkaufsliste$/ },
-    holds: (s) => /dataset\.action = 'to-shopping'/.test(s.pantryPage) && /\/import-pantry/.test(s.pantryPage),
-    what: 'Warenkorb-Knopf der Vorratszeile (public/pages/pantry.js, to-shopping -> import-pantry)' },
+    holds: (s) => /data-action="\$\{productId == null \? 'to-shopping'/.test(s.pantryCart) && /\/import-pantry/.test(s.pantryTransfer),
+    what: 'Warenkorb-Knopf der Vorratszeile (public/pages/pantry/views/row.ts, to-shopping -> import-pantry)' },
   { where: 'ho_4_d', says: { en: /reminds you before something expires/, de: /erinnert euch, bevor etwas abläuft/ },
     holds: (s) => /expires_on/.test(s.pantryReminders) && !/min_quantity/.test(s.pantryReminders),
     what: 'Erinnerungen nur an Ablaufdaten (server/services/pantry-reminders.js liest expires_on, nie min_quantity)' },
@@ -3076,13 +3095,13 @@ const R2_CLAIMS = [
     holds: (s) => s.totp && /user_recovery_codes/.test(s.twoFactor),
     what: 'TOTP und Wiederherstellungscodes (server/utils/totp.js, user_recovery_codes)' },
   { where: 'long_a4', says: { en: /invite link and pick their own password/, de: /Einladungslink und wählen ihr Passwort selbst/ },
-    holds: (s) => /\.post\('\/invites\/accept'/.test(s.auth),
+    holds: (s) => s.auth.routes.has('POST /invites/accept'),
     what: 'Einladung annehmen mit eigenem Passwort (server/auth.js POST /invites/accept)' },
   { where: 'long_a4', says: { en: /password login can be switched off for the household/, de: /Passwort-Anmeldung für den Haushalt abschalten/ },
-    holds: (s) => /export function isPasswordLoginEnabled/.test(s.auth) && /AUTH_ALLOW_PASSWORD_LOGIN=false/.test(s.envExample),
+    holds: (s) => s.auth.exports.has('isPasswordLoginEnabled') && /AUTH_ALLOW_PASSWORD_LOGIN=false/.test(s.envExample),
     what: 'SSO als einziger Weg (server/auth.js isPasswordLoginEnabled, .env.example AUTH_ALLOW_PASSWORD_LOGIN)' },
   { where: 'long_a4', says: { en: /signed out from any of your other devices/, de: /von jedem eurer anderen Geräte aus ab/ },
-    holds: (s) => /router\.post\('\/logout-others'/.test(s.auth),
+    holds: (s) => s.auth.routes.has('POST /logout-others'),
     what: 'andere Sitzungen beenden (server/auth.js POST /logout-others)' },
 ];
 
@@ -3099,13 +3118,17 @@ const R2_NEVER = [
 function r2Sources() {
   const src = (p) => readFileSync(resolve(ROOT, p), 'utf8');
   return {
-    pantryPage: src('public/pages/pantry.js'),
-    shoppingPage: src('public/pages/shopping.js'),
+    // Kopplung an Knopf und Uebernahme; ihr Verhalten misst test:pantry-page.
+    pantryCart: src('public/pages/pantry/views/row.ts'),
+    pantryTransfer: src('public/pages/pantry/to-shopping.ts'),
+    // Die Zusage haengt am Import-Dialog selbst (Kopplung); sein Verhalten misst test:shopping-page.
+    shoppingPage: src('public/pages/shopping/dialogs/meal-import.ts'),
     pantryReminders: src('server/services/pantry-reminders.js'),
     rewards: src('server/services/rewards.js'),
     twoFactor: src('server/services/two-factor.js'),
     totp: existsSync(resolve(ROOT, 'server/utils/totp.js')),
-    auth: src('server/auth.js'),
+    // Routen und Exporte der Auth-Fassade am laufenden Programm (test/helpers/auth-probe.js).
+    auth: probeAuth(),
     envExample: src('.env.example'),
     readmes: { 'README.md': src('README.md'), 'README.de.md': src('README.de.md') },
   };
@@ -3165,7 +3188,7 @@ test('der Guard aus (16) erkennt den Schaden, gegen den er gebaut ist', () => {
   assert.ok(hit(r2Findings(html, lowStock), /ho_4_d \(de\): haengt an Erinnerungen nur an Ablaufdaten/), 'Vorrats-Erinnerung blind');
   const assignee = { ...real, rewards: real.rewards.replace('if (doneByUserId) return enrolled.has(doneByUserId)', 'if (false) return null') };
   assert.ok(hit(r2Findings(html, assignee), /ho_2_d \(en\): haengt an/), 'Punkte-Guard blind');
-  const noLogout = { ...real, auth: real.auth.replace("router.post('/logout-others'", "router.post('/logout-all'") };
+  const noLogout = { ...real, auth: { ...real.auth, routes: new Set([...real.auth.routes].filter((r) => r !== 'POST /logout-others')) } };
   assert.ok(hit(r2Findings(html, noLogout), /long_a4 \(de\): haengt an andere Sitzungen beenden/), 'Abmelde-Guard blind');
   const no2fa = { ...real, twoFactor: real.twoFactor.replace('export function setRequiredForHousehold', 'function setRequiredForHousehold') };
   assert.ok(hit(r2Findings(html, no2fa), /long_k4 \(en\): haengt an haushaltsweite Pflicht/), '2FA-Guard blind');
@@ -3197,8 +3220,8 @@ const FAQ_CLAIMS = [
     },
     what: 'Read-only-Cache der fuenf Module (public/sw.js API_CACHE_WHITELIST)' },
   { where: 'long_a6', says: { en: /ticking something off while offline is refused with a note/, de: /Abhaken ohne Netz lehnt Yuvomi mit einem Hinweis ab/ },
-    holds: (s) => /err\?\.status === 0\) return 'common\.errorOfflineMutation'/.test(s.friendlyErrorModule),
-    what: 'Offline-Hinweis bei Aenderungen (public/utils/friendly-error.js common.errorOfflineMutation)' },
+    holds: (s) => /err[\s)]*\?\.status === 0\) return 'common\.errorOfflineMutation'/.test(s.friendlyErrorModule),
+    what: 'Offline-Hinweis bei Aenderungen (public/utils/friendly-error.ts common.errorOfflineMutation)' },
   { where: 'long_a7', says: { en: /It is not a CalDAV server itself/, de: /Ein CalDAV-Server ist es selbst aber nicht/ },
     // `client.propfind(...)` in cardav-sync.js ist der ausgehende Abgleich und
     // zaehlt nicht; gesucht ist ein Endpunkt, der selbst DAV beantwortet.
@@ -3214,8 +3237,8 @@ const FAQ_CLAIMS = [
     holds: (s) => s.backupWebdav && /DOCUMENT_STORAGE_WEBDAV_URL=/.test(s.envExample),
     what: 'WebDAV fuer Backups und Dokumente (server/services/backup-webdav.js, .env.example DOCUMENT_STORAGE_WEBDAV_URL)' },
   { where: 'long_a8', says: { en: /Calendar, waste collection and birthdays come as ICS feeds/, de: /Kalender, Müllabfuhr und Geburtstage gibt es als ICS-Feeds/ },
-    holds: (s) => /FEED_TOKEN_COLUMNS = new Set\(\['calendar_feed_token', 'waste_feed_token', 'birthday_feed_token'\]\)/.test(s.icsExport),
-    what: 'drei Feed-Tokens (server/services/ics-export.js FEED_TOKEN_COLUMNS)' },
+    holds: (s) => /FEED_TOKEN_COLUMNS = new Set\(\['calendar_feed_token', 'waste_feed_token', 'birthday_feed_token', 'meal_feed_token'\]\)/.test(s.icsExport),
+    what: 'die Feed-Tokens ueber ics-export.js (server/services/ics-export.js FEED_TOKEN_COLUMNS)' },
   { where: 'long_a8', says: { en: /Reminders can go to a webhook/, de: /Erinnerungen können an einen Webhook gehen/ },
     holds: (s) => s.webhookProvider,
     what: 'Webhook-Kanal (server/services/notification-providers/webhook.js)' },
@@ -3247,7 +3270,7 @@ function faqSources() {
   return {
     manifest: src('public/manifest.json'),
     sw: src('public/sw.js'),
-    friendlyErrorModule: src('public/utils/friendly-error.js'),
+    friendlyErrorModule: appSourceAsJs('utils/friendly-error.ts'), // ohne Typen und Casts
     serverSources: serverSources(),
     caldavOutbound: has('server/services/caldav-outbound.js'),
     caldavReminders: src('server/services/caldav-reminders-sync.js'),

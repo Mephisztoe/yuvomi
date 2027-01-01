@@ -31,7 +31,7 @@ function parseSupportedLocales(src) {
   return match[1].match(/'([^']*)'/g).map((s) => s.slice(1, -1));
 }
 
-const APP_LOCALES = parseSupportedLocales(readFileSync(path.join(ROOT, 'public/i18n.js'), 'utf8'));
+const APP_LOCALES = parseSupportedLocales(readFileSync(path.join(ROOT, 'public/i18n.ts'), 'utf8'));
 const sorted = (list) => [...list].sort();
 
 test('der Leser findet die App-Sprachen samt Region', () => {
@@ -87,8 +87,9 @@ test('OpenAPI: `lang` nennt genau die App-Sprachen', async () => {
 
   // The weather routes read `lang` leniently (a region tag such as `de-AT`, an
   // OpenWeatherMap code, anything else falls back), and validateRequest() checks
-  // the document since #2810: there it is plain text, an enum would refuse what
-  // the routes take. The geocode search still names the app languages.
+  // the document since #2810: an enum it checks would refuse what the routes
+  // take, so the check reads `x-accepts` beside the documented enum (#3035).
+  // `GET /weather` takes OpenWeatherMap codes too and stays plain text.
   // The budget categories read it the same way (#1859: an unknown code falls
   // back to the household language, group 9 of #2810) and name the languages
   // in the description. The holiday regions read it through
@@ -101,11 +102,17 @@ test('OpenAPI: `lang` nennt genau die App-Sprachen', async () => {
     ['GET /api/v1/budget/categories', { namesLocales: true }],
     ['GET /api/v1/budget/categories/{categoryKey}/subcategories', { namesLocales: true }],
   ]);
+  // Where the description names the app languages, the schema documents them
+  // as its enum and validateRequest() checks plain text in `x-accepts` (#3035).
   for (const { where, param } of langParams) {
     const lenient = LENIENT.get(where);
     if (lenient) {
-      assert.deepEqual(param.schema, { type: 'string' }, `${where}: lang is plain text`);
-      if (!lenient.namesLocales) continue;
+      if (!lenient.namesLocales) {
+        assert.deepEqual(param.schema, { type: 'string' }, `${where}: lang is plain text`);
+        continue;
+      }
+      assert.deepEqual(sorted(param.schema.enum), sorted(APP_LOCALES), `${where}: lang-Enum weicht von SUPPORTED_LOCALES ab`);
+      assert.deepEqual(param['x-accepts'], { type: 'string' }, `${where}: the check takes plain text`);
     } else {
       assert.deepEqual(sorted(param.schema.enum), sorted(APP_LOCALES), `${where}: lang-Enum weicht von SUPPORTED_LOCALES ab`);
     }
@@ -176,7 +183,7 @@ test('OWM: owmLanguage() bildet ab, laesst OWM-Codes durch und sonst nichts in d
 // Die zwei Frontend-Listen haben eigene Guards: public/i18n.js IST die Quelle,
 // public/lang-init.js haelt test:lang-init an ihr fest; den Installer mit
 // i18n-mini.js und install.sh halten test:installer-i18n/-cli-i18n.
-const OWN_GUARD = new Set(['public/i18n.js', 'public/lang-init.js', 'tools/installer/i18n-mini.js']);
+const OWN_GUARD = new Set(['public/i18n.ts', 'public/lang-init.js', 'tools/installer/i18n-mini.js']);
 
 function* jsFiles(dir) {
   for (const name of readdirSync(dir)) {
@@ -224,7 +231,7 @@ test('der Listen-Detektor sieht eine Kopie und laesst Einzelwerte stehen', () =>
 // dazukommt - test:settings-navigation misst jeden Namen jeder Sprache und
 // verlangt fuer jeden zu langen einen Eintrag. Nur diese eine Zeile faellt aus
 // dem Scan; steht sie nicht mehr so da, wird der Test rot statt blind.
-const SELECTIONS = { 'public/settings/region-presets.js': /^export const SHORT_NAME_LANGUAGES = \[[^\]\n]*\];$/m };
+const SELECTIONS = { 'public/utils/region-presets.ts': /^export const SHORT_NAME_LANGUAGES = \[[^\]\n]*\];$/m };
 
 test('keine weitere Sprachliste in server/, public/ oder tools/', () => {
   const funde = [];
@@ -261,7 +268,7 @@ test('keine weitere Sprachliste in server/, public/ oder tools/', () => {
 /** `{ no: 'nb', nn: 'nb' }` aus einem JS-Quelltext, als Objekt. */
 function readJsAlias(rel) {
   const src = readFileSync(path.join(ROOT, rel), 'utf8');
-  const match = src.match(/LANGUAGE_ALIAS = (?:Object\.freeze\()?\{([^}]*)\}/);
+  const match = src.match(/LANGUAGE_ALIAS(?:: [^=]+)? = (?:Object\.freeze\()?\{([^}]*)\}/);
   assert.ok(match, `LANGUAGE_ALIAS nicht in ${rel} gefunden`);
   const paare = [...match[1].matchAll(/['"]?([A-Za-z-]+)['"]?\s*:\s*'([^']*)'/g)].map((m) => [m[1], m[2]]);
   assert.ok(paare.length > 0, `LANGUAGE_ALIAS in ${rel} wurde leer gelesen`);
@@ -282,12 +289,12 @@ function readShellAlias() {
 }
 
 test('der Alias-Leser verschluckt keinen Eintrag', () => {
-  assert.deepEqual(readJsAlias('public/i18n.js'), { no: 'nb', nn: 'nb' },
+  assert.deepEqual(readJsAlias('public/i18n.ts'), { no: 'nb', nn: 'nb' },
     'Die Quelle selbst, als Literal: liest der Leser weniger, waere der Gleichstand darunter gruen ueber nichts.');
 });
 
 test('alle fuenf Stellen fuehren dieselben Sprach-Aliase', () => {
-  const quelle = readJsAlias('public/i18n.js');
+  const quelle = readJsAlias('public/i18n.ts');
   for (const rel of ['public/lang-init.js', 'tools/installer/i18n-mini.js', 'server/utils/i18n.js']) {
     assert.deepEqual(readJsAlias(rel), quelle, `${rel} fuehrt andere Sprach-Aliase als public/i18n.js`);
   }
@@ -295,7 +302,7 @@ test('alle fuenf Stellen fuehren dieselben Sprach-Aliase', () => {
 });
 
 test('ein Alias zeigt auf eine App-Sprache und ueberdeckt keine', () => {
-  for (const [von, nach] of Object.entries(readJsAlias('public/i18n.js'))) {
+  for (const [von, nach] of Object.entries(readJsAlias('public/i18n.ts'))) {
     assert.ok(APP_LOCALES.includes(nach), `${von} -> ${nach}: das Ziel ist keine App-Sprache`);
     // Kein Fehler im Verhalten - der Alias ist ein Rueckfall und kaeme nie zum
     // Zug -, aber toter Text, der beim Lesen wie eine geltende Regel aussieht.

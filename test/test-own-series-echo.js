@@ -98,7 +98,7 @@ function reset() {
   ]) db.prepare(`DELETE FROM ${table}`).run();
   db.prepare("DELETE FROM sync_config WHERE key LIKE 'google_%'").run();
   setHousehold(ZONE);
-  appleCalendar.clearCredentials();
+  appleCalendar.clearCredentials(db);
   dav.reset();
 }
 
@@ -238,7 +238,7 @@ const PROVIDERS = {
     setup() {
       db.prepare("INSERT OR REPLACE INTO sync_config (key, value) VALUES ('google_access_token','a')").run();
       db.prepare("INSERT OR REPLACE INTO sync_config (key, value) VALUES ('google_refresh_token','r')").run();
-      google.__test.setCalendarEnabled('family', true, { name: 'Family' });
+      google.__test.setCalendarEnabled(db, 'family', true, { name: 'Family' });
       this.calendar = fakeGoogle();
       this.target = { target_google_calendar_id: 'family' };
     },
@@ -378,7 +378,7 @@ const PROVIDERS = {
   iCloud: {
     setup() {
       this.url = dav.addCollection('icloud', { name: 'iCloud', components: ['VEVENT'] });
-      appleCalendar.saveCredentials(dav.url, 'u', 'p');
+      appleCalendar.saveCredentials(db, dav.url, 'u', 'p');
       this.target = {};
       this.firstSent = null;
       this.puts = () => dav.requests.filter((r) => r.method === 'PUT').length;
@@ -705,6 +705,69 @@ for (const name of Object.keys(PROVIDERS)) {
     assert.equal(row(event.id).start_datetime, entered);
   });
 
+  test(`${name} [${ZONE}] ein eigener Termin um 01:30 am Tag der Umstellung kommt unveraendert zurueck (#4086)`, async () => {
+    const p = provider(name);
+    setHousehold('Europe/Berlin');
+    const event = await post({
+      title: 'Nacht', start_datetime: '2035-03-25T00:30:00Z', end_datetime: '2035-03-25T01:30:00Z', ...p.target,
+    });
+    db.prepare("UPDATE calendar_events SET tzid = 'Europe/Berlin' WHERE id = ?").run(event.id);
+    const remindAt = addReminder(event.id);
+    await p.sync();
+    await p.sync();
+    const now = row(event.id);
+    assert.deepEqual([startMs(now.start_datetime), startMs(now.end_datetime), reminderOf(event.id)],
+      [Date.parse('2035-03-25T00:30:00Z'), Date.parse('2035-03-25T01:30:00Z'), remindAt]);
+  });
+
+  // #4086: der Monatsletzte ist der Tag der Umstellung (31.10.2032, Berlin).
+  // `former`: ein Schnappschuss, den die Fassung davor mit ihrer Lesart schrieb.
+  for (const former of [false, true]) {
+    test(`${name} [${ZONE}] 01:30 am Tag der Umstellung, Schnappschuss ${former ? 'von vor #4086' : 'von heute'}: ein Echo`, async () => {
+      const p = provider(name);
+      setHousehold('Europe/Berlin');
+      const event = await post({
+        title: 'Miete', start_datetime: '2032-10-14T23:30:00Z', end_datetime: '2032-10-15T00:30:00Z',
+        recurrence_rule: `${LAST_DAY};COUNT=3`, ...p.target,
+      });
+      db.prepare("UPDATE calendar_events SET tzid = 'Europe/Berlin' WHERE id = ?").run(event.id);
+      const remindAt = addReminder(event.id);
+      await p.sync();
+      const before = row(event.id);
+      assert.equal(startMs(p.first().start), Date.parse('2032-10-30T23:30:00Z'), 'hinaus geht 01:30 Sommerzeit');
+      if (former) {
+        const snapshot = { ...JSON.parse(before.outbound_snapshot), v: 1 };
+        if (name !== 'Google') {
+          // 01:30 und 02:30 mit der Uhr der Winterzeit gelesen.
+          snapshot.sent.start = `i:${Date.parse('2032-10-31T00:30:00Z')}`;
+          snapshot.sent.end = `i:${Date.parse('2032-10-31T01:30:00Z')}`;
+        }
+        db.prepare('UPDATE calendar_events SET outbound_snapshot = ? WHERE id = ?').run(JSON.stringify(snapshot), event.id);
+      }
+      await p.sync();
+      const now = row(event.id);
+      assert.deepEqual([now.start_datetime, now.end_datetime, now.series_authored, reminderOf(event.id)],
+        [before.start_datetime, before.end_datetime, 1, remindAt]);
+    });
+  }
+
+  test(`${name} [${ZONE}] am Vorabend der Umstellung beim Anbieter eine Stunde frueher gelegt: ein Wechsel, kein Echo (#4086)`, async () => {
+    // Mit der Uhr von vor #4086 gelesen waere 18:00 in Sydney genau das gesendete 19:00.
+    const p = provider(name);
+    setHousehold('Australia/Sydney');
+    const event = await post({
+      title: 'Miete', start_datetime: '2029-03-14T08:00:00Z', end_datetime: '2029-03-14T09:00:00Z',
+      recurrence_rule: LAST_DAY, ...p.target,
+    });
+    db.prepare("UPDATE calendar_events SET tzid = 'Australia/Sydney' WHERE id = ?").run(event.id);
+    await p.sync();
+    assert.equal(startMs(p.first().start), Date.parse('2029-03-31T08:00:00Z'), 'hinaus geht der 31. Maerz, 19:00');
+    assert.notEqual(row(event.id).outbound_snapshot, null);
+    p.moveAtProvider('2029-03-31T07:00:00Z', '2029-03-31T08:00:00Z');
+    await p.sync();
+    assert.equal(startMs(row(event.id).start_datetime), Date.parse('2029-03-31T07:00:00Z'));
+  });
+
   test(`${name} [${ZONE}] eine Titelaenderung nach dem Echo schickt den ausgerichteten Start wieder`, async () => {
     const p = provider(name);
     const s = await pushedSeries(p);
@@ -871,7 +934,7 @@ test(`Google [${ZONE}] voller Abruf (ohne syncToken): Echo, kein Schreibvorgang`
       BEGIN INSERT INTO echo_writes VALUES (NEW.id); END;
   `);
   try {
-    google.__test.recordSyncToken('family', null);
+    google.__test.recordSyncToken(db, 'family', null);
     await p.sync();
     assert.equal(p.calendar.inserts.length + p.calendar.patches.length, 1, 'Vorbedingung: nur der erste Upload');
     assertKept(s);
@@ -879,7 +942,7 @@ test(`Google [${ZONE}] voller Abruf (ohne syncToken): Echo, kein Schreibvorgang`
       'der volle Abruf schreibt die Zeile nicht');
     // Die Sonde selbst: eine echte Aenderung beim Anbieter zaehlt sie.
     p.renameAtProvider('Miete (neu)');
-    google.__test.recordSyncToken('family', null);
+    google.__test.recordSyncToken(db, 'family', null);
     await p.sync();
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM echo_writes WHERE id = ?').get(s.id).n, 1,
       'die Sonde zaehlt einen Schreibvorgang');

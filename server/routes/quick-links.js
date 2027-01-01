@@ -2,7 +2,7 @@
  * Modul: Schnellzugriffe (#469)
  * Zweck: REST-API für die Kachelreihe auf der Übersicht - Name, Adresse, Bild,
  *        und wer sie sieht.
- * Abhängigkeiten: express, server/db.js, public/utils/quick-link-url.js
+ * Abhängigkeiten: express, server/db.js, public/shared/quick-link-url.ts
  *
  * KEIN MODUL, TROTZDEM EINE EIGENE ROUTE. Die Kacheln kommen mit der
  * Übersichts-Antwort mit (ein Request weniger beim Seitenaufbau), aber
@@ -14,15 +14,16 @@
  * DIE ADRESSE WIRD HIER GEPRÜFT UND NICHT NUR IM FORMULAR. Was in dieser
  * Tabelle steht, landet als `href` einer Kachel - eine Client-Prüfung ist
  * Bequemlichkeit, keine Grenze. Beide Seiten rufen dieselbe Funktion auf
- * (public/utils/quick-link-url.js); die Begründung dafür steht dort.
+ * (public/shared/quick-link-url.ts); die Begründung dafür steht dort.
  */
 
 import express from 'express';
 import * as db from '../db.js';
+import { withTx } from '../db/tx.ts';
 import { validateRequest } from '../api/validate-request.ts';
 import { str, collectErrors, MAX_SHORT } from '../api/formats.ts';
 import { isAdminRequest } from '../middleware/require-admin.js';
-import { normalizeQuickLinkUrl } from '../../public/utils/quick-link-url.js';
+import { normalizeQuickLinkUrl } from '../../public/shared/quick-link-url.ts';
 import { dataUrlContentMatches } from '../utils/file-signature.js';
 import { canEditQuickLink, rowVisible, visibleWhere } from '../authorize/index.ts';
 
@@ -41,7 +42,7 @@ const VISIBILITY_VALUES = ['all', 'private'];
  * So groß darf ein Kachelbild werden.
  *
  * 128 KB, und die Zahl kommt aus einer Messung statt aus Vorsicht: der
- * Zuschnitt (utils/avatar-crop.js) liefert 256x256 als JPEG bei Qualität 0.88,
+ * Zuschnitt (utils/avatar-crop.ts) liefert 256x256 als JPEG bei Qualität 0.88,
  * also 20 bis 40 KB als Data-URL. Hier stand zuerst der Wert des
  * Mitglieder-Fotos - 512 KB, das Fünfzehnfache dessen, was je ankommt.
  *
@@ -250,7 +251,7 @@ router.put('/order', validateRequest(), (req, res) => {
   const visible = new Set(listQuickLinksFor(me).map((s) => s.id));
   const ordered = ids.filter((id) => visible.has(id));
 
-  db.transaction(() => {
+  withTx(db.get(), () => {
     const stmt = db.get().prepare('UPDATE quick_links SET position = ? WHERE id = ?');
     ordered.forEach((id, index) => stmt.run(index, id));
   });

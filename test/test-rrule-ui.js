@@ -1,5 +1,5 @@
 /**
- * Test: Wiederholungsfelder der Oberfläche (public/rrule-ui.js, #756)
+ * Test: Wiederholungsfelder der Oberfläche (public/rrule-ui.ts, #756)
  *
  * Der Anlassfall: Ein per CalDAV eingelesener Serientermin verlor seine
  * Wiederholung, sobald man in Yuvomi irgendein anderes Feld änderte - und der
@@ -27,9 +27,9 @@ import { getSupportedLocales } from '../public/i18n.js';
 
 const {
   parseRRule, buildRRule, describeRRule, renderRRuleFields, getRRuleValues,
-  bindRRuleEvents, monthEndHintText,
+  bindRRuleEvents, monthEndHintText, recurrenceRow,
 } =
-  await import('../public/rrule-ui.js');
+  await import('../public/rrule-ui.ts');
 
 // --------------------------------------------------------
 // Ein DOM-Ersatz, klein genug zum Lesen: getRRuleValues fragt ausschließlich per
@@ -63,7 +63,8 @@ function formRoot(html) {
   return {
     querySelector(selector) {
       if (!values.has(selector)) return null;
-      return { value: values.get(selector), checked: false };
+      const tag = new RegExp(`<input\\b[^>]*id="${selector.slice(1)}"[^>]*>`).exec(html)?.[0] ?? '';
+      return { value: values.get(selector), checked: /\schecked\b/.test(tag) };
     },
     querySelectorAll(selector) {
       return selector.includes('rrule-day--active') ? activeDays : [];
@@ -74,7 +75,7 @@ function formRoot(html) {
 
 /** Das Formular so lesen, wie „Speichern" es liest. */
 function roundTrip(rule, mutate) {
-  const root = formRoot(renderRRuleFields('event', rule, { allowCount: true }));
+  const root = formRoot(renderRRuleFields('event', rule, { expandsFromStart: false, allowCount: true }));
   mutate?.(root);
   return getRRuleValues(root, 'event');
 }
@@ -104,8 +105,16 @@ test('describeRRule beschreibt auch die eingelesene Schreibweise', () => {
   assert.notEqual(describeRRule('RRULE:FREQ=WEEKLY;BYDAY=WE'), '');
 });
 
+test('die Zeile der Leseansicht nennt Takt, Wochentage und Ende; ohne Regel hat sie keinen Wert', () => {
+  assert.deepEqual(recurrenceRow('FREQ=WEEKLY;BYDAY=WE'), { icon: 'repeat', label: 'rrule.labelRepeat', value: 'rrule.freqWeekly (rrule.dayWe)' });
+  for (const none of [null, undefined, '']) assert.equal(recurrenceRow(none).value, '');
+  assert.equal(describeRRule('FREQ=MONTHLY;BYDAY=WE'), 'rrule.freqMonthly', 'Wochentage nur bei WEEKLY');
+  assert.equal(describeRRule('FREQ=DAILY;COUNT=5'), 'rrule.freqDaily · rrule.summaryCount{"count":5}');
+  assert.match(describeRRule('FREQ=DAILY;UNTIL=20261010'), /^rrule\.freqDaily · rrule\.summaryUntil\{"date":"[^"]*10[^"]*"\}$/);
+});
+
 test('das Formular zeigt eine eingelesene Serie als Wiederholung an', () => {
-  const html = renderRRuleFields('event', 'RRULE:FREQ=WEEKLY;BYDAY=WE', { allowCount: true });
+  const html = renderRRuleFields('event', 'RRULE:FREQ=WEEKLY;BYDAY=WE', { expandsFromStart: false, allowCount: true });
   assert.match(html, /<option value="WEEKLY" selected>/, 'die Frequenz muss vorausgewählt sein');
   assert.doesNotMatch(html, /id="event-rrule-details"[^>]*hidden/, 'die Detailfelder dürfen nicht verborgen sein');
 });
@@ -155,7 +164,7 @@ function eventRoot(html) {
 }
 
 test('ohne gewaehlte Wiederholung sagt das Formular, dass der Takt einstellbar ist', () => {
-  const html = renderRRuleFields('event', null, { allowCount: true });
+  const html = renderRRuleFields('event', null, { expandsFromStart: false, allowCount: true });
   assert.match(html, /id="event-rrule-hint"/, 'der Hinweis fehlt ganz');
   assert.doesNotMatch(html, /id="event-rrule-hint"[^>]*hidden/,
     'genau hier ist der Irrtum moeglich - der Hinweis muss sichtbar sein');
@@ -167,7 +176,7 @@ test('Hinweis und Detailbereich sind komplementaer, nie beide da und nie beide w
   // "sind das die einzigen vier Takte?", und sobald der Takt sichtbar
   // danebensteht, hat sie sich erledigt. Zwei Zustaende, nie ein dritter.
   for (const [label, rule] of [['ohne Regel', null], ['mit Regel', 'RRULE:FREQ=WEEKLY;INTERVAL=2']]) {
-    const html = renderRRuleFields('event', rule, { allowCount: true });
+    const html = renderRRuleFields('event', rule, { expandsFromStart: false, allowCount: true });
     const hintHidden    = /id="event-rrule-hint"[^>]*hidden/.test(html);
     const detailsHidden = /id="event-rrule-details"[^>]*hidden/.test(html);
     assert.notEqual(hintHidden, detailsHidden, `${label}: beide ${hintHidden ? 'verborgen' : 'sichtbar'}`);
@@ -188,14 +197,14 @@ test('die Beschreibung des Auswahlfelds folgt dem Hinweis, nicht nur sein hidden
   // gewaehlt ist.
   const freqTag = (html) => html.slice(html.indexOf('id="task-rrule-freq"') - 200,
     html.indexOf('id="task-rrule-freq"') + 200);
-  assert.match(freqTag(renderRRuleFields('task', null, {})), /aria-describedby="task-rrule-hint"/,
+  assert.match(freqTag(renderRRuleFields('task', null, { expandsFromStart: false })), /aria-describedby="task-rrule-hint"/,
     'ohne Wiederholung: ohne die Zuordnung liest ein Screenreader die Auswahl ohne ihre Erklaerung vor');
-  assert.doesNotMatch(freqTag(renderRRuleFields('task', 'FREQ=WEEKLY', {})), /aria-describedby/,
+  assert.doesNotMatch(freqTag(renderRRuleFields('task', 'FREQ=WEEKLY', { expandsFromStart: false })), /aria-describedby/,
     'mit Wiederholung: der Hinweis ist beantwortet und darf auch nicht mehr vorgelesen werden');
 });
 
 test('die Referenz wird beim Umschalten mitgefuehrt, nicht nur beim Rendern', () => {
-  const root = eventRoot(renderRRuleFields('event', null, { allowCount: true }));
+  const root = eventRoot(renderRRuleFields('event', null, { expandsFromStart: false, allowCount: true }));
   const freq = root.get('#event-rrule-freq');
 
   bindRRuleEvents(root, 'event');
@@ -209,7 +218,7 @@ test('die Referenz wird beim Umschalten mitgefuehrt, nicht nur beim Rendern', ()
 });
 
 test('die Auswahl einer Frequenz nimmt den Hinweis weg und holt den Takt hervor', () => {
-  const html = renderRRuleFields('event', null, { allowCount: true });
+  const html = renderRRuleFields('event', null, { expandsFromStart: false, allowCount: true });
   const root = eventRoot(html);
   const freq = root.get('#event-rrule-freq');
   const hint = root.get('#event-rrule-hint');
@@ -341,7 +350,7 @@ test('der Schalter traegt die Spur der geteilten Toggle-Komponente', () => {
   // kein sichtbares An/Aus, kein Fokusring. Der Nachbar-Schalter in derselben
   // Datei hat sie, meiner nicht - eine Komponente halb zu benutzen ist
   // schlimmer, als sie gar nicht zu benutzen.
-  const html = renderRRuleFields('probe', 'FREQ=MONTHLY', {});
+  const html = renderRRuleFields('probe', 'FREQ=MONTHLY', { expandsFromStart: false });
   const block = html.slice(html.indexOf('probe-rrule-monthday'));
   const label = block.slice(0, block.indexOf('</label>'));
   assert.match(label, /class="toggle__track"/,
@@ -453,7 +462,7 @@ test('der Monatsletzten-Hinweis sagt in jedem Modul, was dort passiert (#960)', 
   // Funktion zwei Texte KENNT, sagt nichts darueber, ob der Kalender die Option
   // auch setzt.
   const kalender = renderRRuleFields('event', 'FREQ=MONTHLY', { allowCount: true, expandsFromStart: true });
-  const aufgabe  = renderRRuleFields('task', 'FREQ=MONTHLY', { allowFromCompletion: true });
+  const aufgabe  = renderRRuleFields('task', 'FREQ=MONTHLY', { expandsFromStart: false, allowFromCompletion: true });
 
   // MIT DEN SPITZEN KLAMMERN, sonst prueft der Test sich selbst weg: unter dem
   // Loader liefert `t()` den Schluessel, und `rrule.lastDayOfMonthHint` ist ein
@@ -618,61 +627,46 @@ test('die konkrete Vorschau wird erst mit der Monatsletzten-Wahl sichtbar und vo
   assert.equal(checkbox.getAttribute('aria-describedby'), null);
 });
 
-test('jeder Aufrufer des Wiederholungsformulars beantwortet die Expansionsfrage (#960)', async () => {
-  // DER TEST OBEN BEWEIST NICHTS UEBER DIE AUFRUFER. Er uebergibt die Option
-  // selbst, also bleibt er gruen, auch wenn calendar.js sie gar nicht setzt -
-  // gemessen, nicht vermutet: das Entfernen im Aufrufer liess ihn durchgehen.
-  //
-  // Geprueft wird deshalb eine REGEL, keine Liste: wer das Formular einbindet,
-  // muss `expandsFromStart` NENNEN. Rechnet das Modul die Regel vom Startdatum
-  // aus (Kalender), steht dort true; schreibt es ein einzelnes Datum fort
-  // (Aufgaben), false. Ein neues Modul kann die Frage damit nicht stillschweigend
-  // ueberspringen und den falschen Hinweis erben - es muss sie beantworten.
-  const { readFileSync, readdirSync } = await import('node:fs');
-  const dir = new URL('../public/pages/', import.meta.url);
-
-  const aufrufe = [];
-  for (const datei of readdirSync(dir).filter((f) => f.endsWith('.js'))) {
-    const quelle = readFileSync(new URL(datei, dir), 'utf8');
-    for (const m of quelle.matchAll(/renderRRuleFields\s*\(/g)) {
-      // Von der Klammer an so weit lesen, wie der Aufruf reicht - die Optionen
-      // stehen im letzten Argument und koennen ueber Zeilen laufen.
-      let tiefe = 0, i = m.index + m[0].length - 1;
-      for (; i < quelle.length; i++) {
-        if (quelle[i] === '(') tiefe++;
-        else if (quelle[i] === ')' && --tiefe === 0) break;
-      }
-      aufrufe.push({ datei, text: quelle.slice(m.index, i + 1) });
+test('das geteilte Widget kennt keine Feld-IDs eines Moduls (#960)', () => {
+  // Jeder Aufrufer beantwortet die Expansionsfrage im Typ (RRuleFieldOptions,
+  // `expandsFromStart` ist Pflicht - `npm run typecheck` haelt das); was der
+  // Kalender dem Widget uebergibt, misst test:calendar-occurrence-scope am
+  // echten Formular. Hier bleibt die Gegenseite, zur Laufzeit gemessen: das
+  // Widget fragt beim Binden und Auffrischen keine Feld-ID eines Moduls ab,
+  // weder im eigenen Root noch im Dokument - das Startdatum kommt nur aus
+  // `getStartDate`.
+  const root = eventRoot(renderRRuleFields('event', 'FREQ=MONTHLY;BYMONTHDAY=-1', {
+    expandsFromStart: true, startDate: '2026-09-15',
+  }));
+  /** @type {string[]} */
+  const asked = [];
+  const recording = (/** @type {(sel: string) => unknown} */ lookup) => (/** @type {string} */ sel) => {
+    asked.push(sel);
+    return lookup(sel);
+  };
+  const decoy = { value: '2026-02-10', addEventListener() {} };
+  const host = /** @type {{ document?: unknown }} */ (/** @type {unknown} */ (globalThis));
+  const hadDocument = 'document' in host;
+  const before = host.document;
+  host.document = {
+    querySelector: recording((sel) => (/modal-/.test(sel) ? decoy : null)),
+    getElementById: recording((id) => (/modal-/.test(id) ? decoy : null)),
+    querySelectorAll: () => [],
+  };
+  try {
+    const watched = /** @type {HTMLElement} */ (/** @type {unknown} */ (
+      { ...root, querySelector: recording(root.querySelector) }));
+    bindRRuleEvents(watched, 'event', { expandsFromStart: true, getStartDate: () => '2026-09-15' });
+    for (const id of ['#event-rrule-freq', '#event-rrule-last-day', '#event-rrule-end']) {
+      root.get(id)?.fire('change');
     }
+  } finally {
+    if (hadDocument) host.document = before;
+    else delete host.document;
   }
-
-  assert.ok(aufrufe.length >= 2, `Reichweite: ${aufrufe.length} Aufrufe gefunden`);
-  for (const { datei, text } of aufrufe) {
-    assert.match(text, /expandsFromStart\s*:\s*(true|false)/,
-      `${datei} bindet das Wiederholungsformular ein, ohne zu sagen, ob es die Regel vom Startdatum aus ausrechnet - der Monatsletzten-Hinweis waere dort geraten`);
-  }
-
-  // Und die eine Antwort, die aus der Sache folgt: der Kalender expandiert.
-  const kal = aufrufe.find((a) => a.datei === 'calendar.js');
-  assert.ok(kal, 'calendar.js bindet das Formular ein');
-  assert.match(kal.text, /expandsFromStart\s*:\s*true/,
-    'der Kalender expandiert die Serie ueber expandRecurringEvents und zeigt den ersten Monatsletzten');
-  assert.match(kal.text, /\bstartDate\s*(?::|[,}])/,
-    'das Startdatum muss als expliziter Wert aus dem Kalender kommen, nicht aus einem DOM-Selektor im Widget');
-
-  const kalenderQuelle = readFileSync(new URL('../public/pages/calendar.js', import.meta.url), 'utf8');
-  const bindStart = kalenderQuelle.indexOf("bindRRuleEvents(panel, 'event', {");
-  const bindEnd = kalenderQuelle.indexOf('});', bindStart);
-  const bindCall = kalenderQuelle.slice(bindStart, bindEnd + 3);
-  assert.match(bindCall, /getStartDate\s*:/,
-    'der Kalender muss auch spätere Datumsänderungen ausdrücklich an das Widget liefern');
-  assert.match(bindCall, /#modal-allday[^]*#modal-allday-start[^]*#modal-start-date/,
-    'das vom Kalender gelieferte Datum muss seinem aktiven Ganztags- oder Zeitfeld folgen');
-  assert.doesNotMatch(
-    readFileSync(new URL('../public/rrule-ui.js', import.meta.url), 'utf8'),
-    /modal-(?:allday-)?start-date|modal-allday-start/,
-    'das geteilte Widget darf keine privaten Feld-IDs des Kalenders erraten'
-  );
+  assert.ok(asked.length > 0, 'die Messung hat keine Abfrage gesehen');
+  assert.deepEqual(asked.filter((sel) => /modal-/.test(sel)), [],
+    'das geteilte Widget darf keine privaten Feld-IDs des Kalenders erraten');
 });
 
 // --------------------------------------------------------
@@ -813,18 +807,8 @@ test('ohne Startdatum wird kein Tag erfunden (#1607)', () => {
   assert.equal(getRRuleValues(root, 'task').recurrence_rule, 'FREQ=WEEKLY');
 });
 
-test('der Kalender meldet JEDE Startaenderung an die Wochentags-Vorauswahl (#1607)', async () => {
-  const { readFileSync } = await import('node:fs');
-  const quelle = readFileSync(new URL('../public/pages/calendar.js', import.meta.url), 'utf8');
-  for (const feld of ['#modal-start-date', '#modal-allday-start']) {
-    // assert.ok statt assert.match: ein Fehlschlag druckte sonst die ganze Datei.
-    assert.ok(quelle.includes(`'${feld}')?.addEventListener('change', recurrenceBinding.refreshStartDate)`),
-      `${feld} aendert den Start, ohne dass die Vorauswahl nachzieht`);
-  }
-  const toggle = quelle.slice(quelle.indexOf("alldayCheck.addEventListener('change'"));
-  assert.ok(toggle.slice(0, toggle.indexOf('});')).includes('recurrenceBinding.refreshStartDate()'),
-    'der Ganztags-Schalter wechselt das aktive Startfeld');
-});
+// Dass der Kalender jede Startaenderung an die Vorauswahl meldet, misst
+// test:calendar-occurrence-scope am echten Formular.
 
 // --------------------------------------------------------
 // #1607 (9): ein Serienende vor dem Start. Der Dialog pruefte am Ende-Feld nur,
@@ -835,7 +819,7 @@ test('der Kalender meldet JEDE Startaenderung an die Wochentags-Vorauswahl (#160
 // --------------------------------------------------------
 
 test('seriesEndsBeforeStart erkennt ein Ende vor dem Starttag, nicht am Starttag (#1607)', async () => {
-  const { seriesEndsBeforeStart } = await import('../public/utils/recurrence-scope.js');
+  const { seriesEndsBeforeStart } = await import('../public/utils/recurrence-scope.ts');
   assert.equal(typeof seriesEndsBeforeStart, 'function', 'die Pruefung fehlt');
   const { endsBeforeStart } = await import('../server/services/recurrence.js');
   const faelle = [
@@ -857,25 +841,180 @@ test('seriesEndsBeforeStart erkennt ein Ende vor dem Starttag, nicht am Starttag
   }
 });
 
-test('das Formular des Kalenders meldet ein Serienende vor dem Start am Ende-Feld (#1607)', async () => {
+test('jede Sprache hat den Satz fuer ein Serienende vor dem Start (#1607)', async () => {
+  // Dass das Speichern ihn am Ende-Feld meldet, misst
+  // test:calendar-occurrence-scope am echten Formular.
   const { readFileSync, readdirSync } = await import('node:fs');
-  const quelle = readFileSync(new URL('../public/pages/calendar.js', import.meta.url), 'utf8');
-  const von = quelle.indexOf('async function saveEvent(');
-  const save = quelle.slice(von, quelle.indexOf('\nasync function ', von + 10));
-  const pruefung = save.indexOf('seriesEndConflict(');
-  assert.ok(pruefung !== -1, 'saveEvent fragt nicht, ob die Serie vor ihrem Start endet');
-  assert.ok(pruefung < save.indexOf("api.post('/calendar'"), 'die Pruefung steht hinter dem Absenden');
-  assert.ok(/function seriesEndConflict\([^)]*\) \{[^]*?seriesEndsBeforeStart\(/.test(quelle),
-    'die Pruefung des Kalenders ruft nicht die geteilte Regel');
-  const block = save.slice(pruefung, pruefung + 400);
-  // Seit R19 sammelt saveEvent alle Feldfehler und meldet sie zusammen
-  // (reportFieldErrors) - der Eintrag nennt weiter Feld und Text.
-  assert.ok(block.includes("fieldErrors.push([overlay.querySelector('#event-rrule-until'), t('calendar.recurrenceEndBeforeStart')])"),
-    'der Fehler gehoert an das Feld, das ihn verursacht, mit einem uebersetzten Text');
-
   const dir = new URL('../public/locales/', import.meta.url);
   for (const datei of readdirSync(dir).filter((f) => f.endsWith('.json'))) {
     const text = JSON.parse(readFileSync(new URL(datei, dir), 'utf8')).calendar?.recurrenceEndBeforeStart;
     assert.ok(typeof text === 'string' && text.length > 5, `${datei} hat keinen Text fuer das Serienende vor dem Start`);
   }
+});
+
+// --------------------------------------------------------
+// #2876: monatlich am n-ten Wochentag
+//
+// Der 18.01.2026 ist der dritte Sonntag, der 10.02.2026 der zweite Dienstag, der
+// 29.03.2026 der fuenfte Sonntag, der 22.02.2026 der vierte und zugleich letzte.
+// --------------------------------------------------------
+
+const EVENT_OPTS = { expandsFromStart: true, allowCount: true, allowNthWeekday: true };
+
+const nthSelects = (/** @type {string} */ html) => {
+  const pick = (/** @type {string} */ id) => new RegExp(`<select[^>]*id="event-rrule-${id}"[^>]*>([\\s\\S]*?)</select>`).exec(html)?.[1] ?? '';
+  const selected = (/** @type {string} */ body) => /<option value="([^"]*)"[^>]*\bselected\b/.exec(body)?.[1];
+  return [selected(pick('nth-ordinal')), selected(pick('nth-weekday'))];
+};
+const nthOn = (/** @type {string} */ html) => /id="event-rrule-nth"[^>]*\schecked/.test(html);
+const kept = (/** @type {string} */ rule, /** @type {any} */ opts) => getRRuleValues(/** @type {any} */ (formRoot(renderRRuleFields('event', rule, opts))), 'event').recurrence_rule;
+
+/** Das gebundene Formular mit einem Startdatum, das der Test verschieben kann. */
+function nthForm(/** @type {string|null} */ rule, /** @type {string} */ startDate) {
+  const state = { start: startDate };
+  const root = /** @type {any} */ (eventRoot(renderRRuleFields('event', rule, { ...EVENT_OPTS, startDate })));
+  const binding = bindRRuleEvents(root, 'event', { expandsFromStart: true, getStartDate: () => state.start });
+  return {
+    root,
+    move(/** @type {string} */ date) { state.start = date; binding.refreshStartDate(); },
+    toggle(/** @type {string} */ id, /** @type {boolean} */ on) { const el = /** @type {any} */ (root).get(`#event-rrule-${id}`); el.checked = on; el.fire('change'); },
+    pick(/** @type {string} */ id, /** @type {string} */ value) { const el = /** @type {any} */ (root).get(`#event-rrule-${id}`); el.value = value; el.fire('change'); },
+    rule: () => getRRuleValues(root, 'event').recurrence_rule,
+  };
+}
+
+test('#2876: der Schalter schreibt den Wochentag des Starts als ordinales BYDAY', () => {
+  const form = nthForm('FREQ=MONTHLY', '2026-01-18');
+  form.toggle('nth', true);
+  assert.equal(form.rule(), 'FREQ=MONTHLY;BYDAY=3SU');
+});
+
+test('#2876: ein Start in der fuenften Woche schlaegt "letzter" vor', () => {
+  const form = nthForm('FREQ=MONTHLY', '2026-03-29');
+  form.toggle('nth', true);
+  assert.equal(form.rule(), 'FREQ=MONTHLY;BYDAY=-1SU');
+});
+
+test('#2876: eine gespeicherte Regel steht beim Oeffnen wieder da, beide Schreibweisen', () => {
+  for (const rule of ['FREQ=MONTHLY;BYDAY=3SU', 'RRULE:FREQ=MONTHLY;BYDAY=+3SU', 'FREQ=MONTHLY;BYDAY=SU;BYSETPOS=3;WKST=SU']) {
+    const html = renderRRuleFields('event', rule, { ...EVENT_OPTS, startDate: '2026-02-10' });
+    assert.ok(nthOn(html), rule);
+    assert.deepEqual(nthSelects(html), ['3', 'SU'], rule);
+    assert.equal(kept(rule, EVENT_OPTS), rule, `${rule} geht im Wortlaut zurueck`);
+  }
+});
+
+test('#2876: Intervall, Anzahl und Ende bleiben neben dem Wochentag stehen', () => {
+  for (const rule of ['FREQ=MONTHLY;INTERVAL=3;BYDAY=-1FR;COUNT=4', 'FREQ=MONTHLY;INTERVAL=2;BYDAY=1MO;UNTIL=20270131']) {
+    const form = nthForm(rule, '2026-01-05');
+    /** @type {any} */ (form.root).get('#event-rrule-interval').value = '5';
+    assert.equal(form.rule(), rule.replace(/INTERVAL=\d/, 'INTERVAL=5'));
+  }
+});
+
+test('#2876: eine fremde Form wird beim Aendern des Intervalls nicht zum Monatstag', () => {
+  const form = nthForm('FREQ=MONTHLY;BYDAY=SU;BYSETPOS=3', '2026-01-18');
+  /** @type {any} */ (form.root).get('#event-rrule-interval').value = '2';
+  assert.equal(form.rule(), 'FREQ=MONTHLY;INTERVAL=2;BYDAY=3SU');
+});
+
+test('#2876: eine Regel, die die Auswahl nicht kennt, bleibt unveraendert', () => {
+  for (const rule of ['FREQ=MONTHLY;BYDAY=5SU', 'FREQ=MONTHLY;BYDAY=2MO,4MO', 'FREQ=YEARLY;BYMONTH=3;BYDAY=3SU']) {
+    assert.ok(!nthOn(renderRRuleFields('event', rule, EVENT_OPTS)), rule);
+    assert.equal(kept(rule, EVENT_OPTS), rule);
+  }
+});
+
+test('#2876: der Vorschlag folgt dem Startdatum, eine eigene Wahl bleibt', () => {
+  const follow = nthForm('FREQ=MONTHLY;BYDAY=3SU', '2026-01-18');
+  follow.move('2026-02-10');
+  assert.equal(follow.rule(), 'FREQ=MONTHLY;BYDAY=2TU');
+
+  const own = nthForm('FREQ=MONTHLY;BYDAY=1MO', '2026-01-18');
+  own.move('2026-02-10');
+  assert.equal(own.rule(), 'FREQ=MONTHLY;BYDAY=1MO');
+
+  const last = nthForm('FREQ=MONTHLY;BYDAY=-1SU', '2026-03-29');
+  last.move('2026-02-22');
+  assert.equal(last.rule(), 'FREQ=MONTHLY;BYDAY=-1SU', 'der 22.02. ist auch der letzte');
+
+  const fresh = nthForm(null, '2026-01-18');
+  fresh.move('2026-02-10');
+  fresh.pick('freq', 'MONTHLY');
+  fresh.toggle('nth', true);
+  assert.equal(fresh.rule(), 'FREQ=MONTHLY;BYDAY=2TU');
+});
+
+test('#2876: "letzter Tag" und "am Wochentag" schliessen sich aus', () => {
+  const form = nthForm('FREQ=MONTHLY;BYMONTHDAY=-1', '2026-01-18');
+  form.toggle('nth', true);
+  assert.equal(form.rule(), 'FREQ=MONTHLY;BYDAY=3SU');
+  form.toggle('last-day', true);
+  assert.equal(form.rule(), 'FREQ=MONTHLY;BYMONTHDAY=-1');
+  assert.equal(/** @type {any} */ (form.root).get('#event-rrule-nth').checked, false);
+});
+
+test('#2876: passt der Start nicht zur Wahl, nennt der Hinweis den ersten Termin', () => {
+  const form = nthForm('FREQ=MONTHLY;INTERVAL=2', '2026-01-19');
+  const hint = () => /** @type {any} */ (form.root).get('#event-rrule-nth-hint');
+  form.toggle('nth', true);
+  assert.equal(hint().hidden, true, 'der Vorschlag passt zum Start');
+  form.pick('nth-weekday', 'SU');
+  assert.equal(hint().hidden, false);
+  assert.match(hint().textContent, /2026-03-15/, 'Januar ist vorbei, mit Intervall 2 folgt der Maerz');
+});
+
+test('#2876: a series with its own zone counts the weekday there, the hint speaks in the dates of the form', () => {
+  // 2026-02-16T04:30Z: third Sunday 23:30 in New York, Monday the 16th in the form in Berlin.
+  const state = { start: '2026-02-16', rule: '2026-02-15' };
+  const root = /** @type {any} */ (eventRoot(renderRRuleFields('event', 'FREQ=MONTHLY', { ...EVENT_OPTS, startDate: state.start, ruleDate: state.rule })));
+  const binding = bindRRuleEvents(root, 'event', { expandsFromStart: true, getStartDate: () => state.start, getRuleDate: () => state.rule });
+  const rule = () => getRRuleValues(root, 'event').recurrence_rule;
+  const hint = root.get('#event-rrule-nth-hint');
+  root.get('#event-rrule-nth').checked = true;
+  root.get('#event-rrule-nth').fire('change');
+  assert.equal(rule(), 'FREQ=MONTHLY;BYDAY=3SU');
+  assert.equal(hint.hidden, true);
+  Object.assign(state, { start: '2026-02-23', rule: '2026-02-22' });
+  binding.refreshStartDate();
+  assert.equal(rule(), 'FREQ=MONTHLY;BYDAY=4SU', 'the choice follows in that zone');
+  const ordinal = root.get('#event-rrule-nth-ordinal');
+  ordinal.value = '1';
+  ordinal.fire('change');
+  assert.match(hint.textContent, /"startDate":"2026-02-23","firstDate":"2026-03-02"/, 'Sunday 1 March there, Monday the 2nd in the form');
+});
+
+test('#2876: die Zusammenfassung nennt den Wochentag', () => {
+  assert.equal(describeRRule('FREQ=MONTHLY;BYDAY=3SU'), 'rrule.freqMonthly (rrule.nthSU3)');
+  assert.equal(describeRRule('FREQ=MONTHLY;BYDAY=FR;BYSETPOS=-1'), 'rrule.freqMonthly (rrule.nthFRlast)');
+});
+
+test('#2876: ohne das Angebot (Aufgaben) bleibt eine ordinale Regel unberuehrt', () => {
+  const opts = { expandsFromStart: false };
+  const rule = 'FREQ=MONTHLY;BYDAY=3SU';
+  assert.doesNotMatch(renderRRuleFields('event', rule, opts), /rrule-nth/);
+  assert.equal(kept(rule, opts), rule);
+});
+
+test('#2876: a form that does not offer the choice (tasks) keeps it when interval or end change', () => {
+  const opts = { expandsFromStart: false };
+  /** @param {string} rule @param {(form: any) => void} change */
+  const after = (rule, change) => {
+    const root = /** @type {any} */ (eventRoot(renderRRuleFields('event', rule, opts)));
+    change(root);
+    return getRRuleValues(root, 'event').recurrence_rule;
+  };
+  const interval = (/** @type {any} */ root) => { root.get('#event-rrule-interval').value = '2'; };
+  assert.equal(after('FREQ=MONTHLY;BYDAY=3SU', interval), 'FREQ=MONTHLY;INTERVAL=2;BYDAY=3SU');
+  assert.equal(after('FREQ=MONTHLY;BYDAY=SU;BYSETPOS=3', interval), 'FREQ=MONTHLY;INTERVAL=2;BYDAY=3SU');
+  // Another answer to the same question replaces it.
+  assert.equal(after('FREQ=MONTHLY;BYDAY=3SU', (root) => { root.get('#event-rrule-freq').value = 'YEARLY'; }), 'FREQ=YEARLY');
+  assert.equal(after('FREQ=MONTHLY;BYDAY=3SU', (root) => { root.get('#event-rrule-last-day').checked = true; }), 'FREQ=MONTHLY;BYMONTHDAY=-1');
+});
+
+test('das Ende der Serie traegt den geteilten Datumswaehler, kein natives Feld (#442)', () => {
+  const html = renderRRuleFields('event', 'FREQ=WEEKLY;UNTIL=20260930', { expandsFromStart: false, allowCount: true });
+  assert.match(html, /<yuvomi-datepicker [^>]*id="event-rrule-until"/);
+  assert.equal(/<yuvomi-datepicker [^>]*id="event-rrule-until"[^>]*>/.exec(html)?.[0].includes('type="date"'), true);
+  assert.equal(html.includes('<input type="date"'), false);
 });

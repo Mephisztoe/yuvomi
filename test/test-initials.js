@@ -3,7 +3,7 @@
  *
  * Drei Zusagen:
  *
- * 1. DIE REGEL als Tabelle am Helfer `public/utils/initials.js`.
+ * 1. DIE REGEL als Tabelle am Helfer `public/utils/initials.ts`.
  * 2. ES GIBT NUR DIESEN EINEN. Der Guard liest jede JS-Datei unter `public/`
  *    und wird rot, wenn dort wieder eine eigene Initialen-Regel steht - an
  *    ihrer DEFINITION (eine Funktion oder Variable dieses Namens) und an ihrer
@@ -15,15 +15,23 @@
  *    richtig schrieb (김민수 -> 민수) - ein Aufrufer, der eine eigene Regel
  *    behielte oder zurueckbekaeme, schriebe 김.
  *
- * Laeuft mit dem Browser-Loader. `/utils/initials.js` ist dort KEIN Stub, die
- * Seiten laden also den echten Helfer; `/components/user-multi-select.js` ist
+ * Laeuft mit dem Browser-Loader. `/utils/initials.ts` ist dort KEIN Stub, die
+ * Seiten laden also den echten Helfer; `/components/user-multi-select.ts` ist
  * einer, darum wird die Komponente hier ueber ihren Dateipfad geladen.
  */
 
 import test from 'node:test';
+import { markupOf } from './lit-markup.js';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { eachRule } from './css-rules.js';
+import { appSources } from './app-sources.js';
+import { stage } from './overview-harness/stage.js';
+import { DESKTOP, PHONE, elementOf } from './css-cascade.js';
+import { appCss } from './drawn-app.js';
+// drawn-app.js laesst die Bausteine der Shell ihre echten Nachbarn laden (der Loader gibt den Seiten Stubs).
+import { drawing, first, len, val } from './drawn-masters.js';
+import { readFileSync } from './read-source.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
@@ -33,7 +41,7 @@ installMiniDom();
 
 const {
   initials, compactInitials, graphemes, resolveInitials, setInitialsRoster, clearInitialsRoster,
-} = await import('../public/utils/initials.js');
+} = await import('../public/utils/initials.ts');
 
 const PUBLIC = new URL('../public/', import.meta.url);
 const read = (rel) => readFileSync(new URL(rel, PUBLIC), 'utf8');
@@ -261,17 +269,17 @@ function findLocalRules(source) {
 // Die Kopien aus v2.71, woertlich. Jede muss dem Detektor auffallen - sonst
 // ist er fuer genau die Form blind, die es schon einmal gab.
 const FORMER_COPIES = {
-  'router.js (accountInitials)': "function accountInitials(name) {\n  return String(name || '').trim().split(/\\s+/).map((w) => w[0] ?? '').join('').toUpperCase().slice(0, 2);\n}",
-  'settings/pages/admin-family.js, admin-permissions.js': "function initials(name) {\n  if (!name) return '?';\n  return name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();\n}",
-  'settings/pages/personal-account.js': "function initials(name) {\n  if (!name) return '?';\n  return name\n    .split(' ')\n    .map((part) => part[0])\n    .slice(0, 2)\n    .join('')\n    .toUpperCase();\n}",
+  'router.ts (accountInitials)': "function accountInitials(name) {\n  return String(name || '').trim().split(/\\s+/).map((w) => w[0] ?? '').join('').toUpperCase().slice(0, 2);\n}",
+  'settings/pages/admin-family.ts, admin-permissions.ts': "function initials(name) {\n  if (!name) return '?';\n  return name.split(' ').map((w) => w[0]).slice(0, 2).join('').toUpperCase();\n}",
+  'settings/pages/personal-account.ts': "function initials(name) {\n  if (!name) return '?';\n  return name\n    .split(' ')\n    .map((part) => part[0])\n    .slice(0, 2)\n    .join('')\n    .toUpperCase();\n}",
   'pages/birthdays.js': "function initials(name) {\n  return String(name || '')\n    .split(/\\s+/)\n    .filter(Boolean)\n    .slice(0, 2)\n    .map((part) => part[0]?.toUpperCase() || '')\n    .join('') || '?';\n}",
   'pages/tasks.js, dashboard.js, housekeeping.js': "function initials(name = '') {\n  return name.split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase();\n}",
   'pages/rewards.js': "function initials(name = '') {\n  return name.split(' ').filter(Boolean).map((p) => p[0]).join('').slice(0, 2).toUpperCase() || '?';\n}",
   'pages/contacts.js': "function initials(name) {\n  const parts = String(name || '').trim().split(/\\s+/).filter(Boolean);\n  if (!parts.length) return '?';\n  const first = parts[0][0] || '';\n  const last  = parts.length > 1 ? parts[parts.length - 1][0] : '';\n  return (first + last).toUpperCase();\n}",
   'pages/calendar.js (personInitials)': "function personInitials(name) {\n  return String(name ?? '')\n    .split(' ')\n    .map((w) => w[0] ?? '')\n    .join('')\n    .toUpperCase()\n    .slice(0, 2);\n}",
   'pages/schedule.js': "  const initials = (name ?? '').split(' ').map((w) => w[0] ?? '').join('').toUpperCase().slice(0, 2);",
-  'utils/seal-pair.js': "  const initials = name.split(/\\s+/).map((w) => w[0] ?? '').join('').toUpperCase().slice(0, 2);",
-  'components/user-multi-select.js (zweimal)': "    const initials = (u.display_name ?? '')\n      .split(' ')\n      .map((w) => w[0] ?? '')\n      .join('')\n      .toUpperCase()\n      .slice(0, 2);",
+  'utils/seal-pair.ts': "  const initials = name.split(/\\s+/).map((w) => w[0] ?? '').join('').toUpperCase().slice(0, 2);",
+  'components/user-multi-select.ts (zweimal)': "    const initials = (u.display_name ?? '')\n      .split(' ')\n      .map((w) => w[0] ?? '')\n      .join('')\n      .toUpperCase()\n      .slice(0, 2);",
 };
 
 // Dieselben Regeln OHNE den verraeterischen Namen: nur die Form bleibt.
@@ -286,7 +294,7 @@ test('der Detektor sieht jede der frueheren Kopien, am Namen und an der Form', (
 
 test('der Detektor laesst den Aufruf des Helfers durch', () => {
   for (const ok of [
-    "import { initials } from '/utils/initials.js';",
+    "import { initials } from '/utils/initials.ts';",
     "const text = fits ? initials(u.display_name) : compactInitials(u.display_name);",
     "const memberInitials = initials(m.display_name, '?');",
     "swatchLabel: initials(u.display_name),",
@@ -302,31 +310,24 @@ test('der Detektor laesst den Aufruf des Helfers durch', () => {
 // Netflix). Die Namensregel waere dort falsch - ein Dienst hat keinen
 // Rufnamen. Ausgenommen ist die Datei fuer GENAU diese Form, nicht ganz.
 const NOT_A_PERSON = {
-  'pages/subscriptions.js': 'schneidet zwei Zeichen und macht sie gross',
+  'pages/subscriptions/views/card.ts': 'schneidet zwei Zeichen und macht sie gross',
+  'pages/subscriptions/dialogs/subscription.ts': 'schneidet zwei Zeichen und macht sie gross',
 };
 
-function publicScripts(dir = '') {
-  return readdirSync(new URL(dir, PUBLIC), { withFileTypes: true }).flatMap((entry) => {
-    const rel = `${dir}${entry.name}`;
-    if (entry.isDirectory()) return rel === 'vendor' ? [] : publicScripts(`${rel}/`);
-    return /\.(?:js|mjs|html)$/.test(entry.name) ? [rel] : [];
-  });
-}
-
 test('unter public/ steht keine eigene Initialen-Regel mehr', () => {
-  const files = publicScripts();
-  assert.ok(files.includes('pages/tasks.js') && files.includes('router.js'), 'der Lauf sieht Seiten und Router');
+  const files = appSources({ html: true });
+  assert.ok(files.includes('pages/tasks/index.ts') && files.includes('router.ts'), 'der Lauf sieht Seiten und Router');
   assert.ok(files.length > 100, `der Lauf sieht den ganzen Baum (${files.length} Dateien)`);
 
   const found = [];
   for (const rel of files) {
-    if (rel === 'utils/initials.js') continue;
+    if (rel === 'utils/initials.ts') continue;
     for (const hit of findLocalRules(read(rel))) {
       if (NOT_A_PERSON[rel] === hit.why) continue;
       found.push(`${rel}:${hit.line} ${hit.why}: ${hit.text.replace(/\s+/g, ' ')}`);
     }
   }
-  assert.deepEqual(found, [], 'Initialen kommen aus /utils/initials.js - siehe den Kopf jener Datei');
+  assert.deepEqual(found, [], 'Initialen kommen aus /utils/initials.ts - siehe den Kopf jener Datei');
 
   // Die Ausnahme darf nicht veralten: gibt es die Form dort nicht mehr, faellt sie weg.
   for (const [rel, why] of Object.entries(NOT_A_PERSON)) {
@@ -392,15 +393,9 @@ test('Avatar-Stapel kippt mit der Schreibrichtung (alle Stylesheets)', () => {
     }
   }
   assert.ok(seen >= 8, `zu wenige Avatar-Stapel-Regeln gefunden (${seen}) - umbenannt?`);
-
-  // Im Dashboard schiebt der Rand am Zeilenanfang den Stapel ans Zeilenende.
-  const dashboard = [...eachRule(read('styles/dashboard.css'))]
-    .find((r) => r.at.length === 0 && r.selector === '.widget__rows > .list-row > .avatar-stack');
-  assert.ok(dashboard, 'Regel nicht gefunden: .widget__rows > .list-row > .avatar-stack (Zeilen der Listen-Kacheln, DW-P1-4)');
-  assert.match(dashboard.body, /margin-inline-start:\s*auto/, 'der Stapel steht am Zeilenende');
 });
-test('Avatar-Stapel und Personenauswahl (components/user-multi-select.js)', async () => {
-  const ums = await import('../public/components/user-multi-select.js');
+test('Avatar-Stapel und Personenauswahl (components/user-multi-select.ts)', async () => {
+  const ums = await import('../public/components/user-multi-select.ts');
   const user = { id: 1, display_name: MINSU, color: '#34C759', avatar_color: '#34C759' };
 
   assertShows(ums.renderAvatarStack([user], { size: 28 }), '민수', 'Stapel 28px');
@@ -409,84 +404,70 @@ test('Avatar-Stapel und Personenauswahl (components/user-multi-select.js)', asyn
   assert.ok(SHOWS(ums.renderAvatarStack([{ ...user, display_name: '김 Smith' }], { size: 22 }), '김S'), 'Stapel gemischt: beide Zeichen bleiben');
   assertShows(ums.renderAvatarStack([{ ...user, display_name: '김 민수' }], { size: 28 }), '민수', 'Stapel: mit Leerraum wie ohne');
 
-  // Die Passrechnung: der Rand (2px je Seite) zaehlt in die Scheibe.
-  const css = read('styles/user-multi-select.css');
-  assert.match(css, /\.avatar-stack__item \{[^}]*border: 2px solid/, 'der Rand, mit dem der Stapel rechnet');
+  // Die Passrechnung: der Rand der gezeichneten Scheibe zaehlt in sie hinein.
+  const { css, el: disc } = first('tasks', '.avatar-stack__item');
+  const rim = len(val(css, disc, 'border-left-width', DESKTOP));
+  assert.ok(rim > 0, 'die Scheibe hat einen Rand');
   for (const size of [20, 22, 24]) {
     const html = ums.renderAvatarStack([user], { size });
     assertShows(html, '수', `Stapel ${size}px: ein Zeichen, zwei passen nicht`);
     const font = Number(/font-size:(\d+)px/.exec(html)[1]);
-    assert.ok(2 * font > size - 4, `Stapel ${size}px: zwei Geviert-Zeichen (${2 * font}px) passten wirklich nicht`);
+    assert.ok(2 * font > size - 2 * rim, `Stapel ${size}px: zwei Geviert-Zeichen (${2 * font}px) passten wirklich nicht`);
   }
   const wide = ums.renderAvatarStack([user], { size: 28 });
-  assert.ok(2 * Number(/font-size:(\d+)px/.exec(wide)[1]) <= 28 - 4, 'Stapel 28px: zwei Geviert-Zeichen passen');
+  assert.ok(2 * Number(/font-size:(\d+)px/.exec(wide)?.[1]) <= 28 - 2 * rim, 'Stapel 28px: zwei Geviert-Zeichen passen');
   assert.ok(!SHOWS(ums.renderAvatarStack([user], { size: 16 }), '수'), 'unter 20px bleibt die Scheibe ohne Text');
 });
 
-test('Ueberlappungszeichen (utils/seal-pair.js)', async () => {
-  const { isSoloHousehold } = await import('../public/utils/household.js');
-  const { whoMark } = await import('../public/utils/seal-pair.js');
+test('Ueberlappungszeichen (utils/seal-pair.ts)', async () => {
+  const { isSoloHousehold } = await import('../public/utils/household.ts');
+  const { whoMark } = await import('../public/utils/seal-pair.ts');
   assert.equal(isSoloHousehold(), false, 'ohne gezaehlten Haushalt erscheint das Zeichen');
   // 20px breit, neben dem kleinen Siegel 16px, bei 10px Schrift: ein Zeichen.
   assertShows(whoMark({ display_name: MINSU, avatar_color: '#34C759' }), '수', 'Siegel-Avatar');
   assert.ok(SHOWS(whoMark({ display_name: 'Anna Maria Schmidt' }), 'AS'), 'lateinisch: zwei Buchstaben');
 });
 
-test('Kontozeile der Seitenleiste (router.js)', () => {
-  // router.js laesst sich hier nicht laden (der Loader stubt seine Nachbarn),
-  // also laeuft die Funktion selbst: ihr Quelltext, mit dem ECHTEN Helfer.
-  const router = read('router.js');
-  assert.match(router, /^import \{ initials \} from '\/utils\/initials\.js';$/m, 'der Router laedt den Helfer');
-  const start = router.indexOf('function syncSidebarAccount(');
-  const end = router.indexOf('\n}\n', start);
-  assert.ok(start > 0 && end > start);
-  const source = router.slice(start, end + 2);
+/** Die Kontozeile, wie die Shell sie fuer diesen Nutzer baut (shell/router/sidebar-account.ts). */
+const { routerState } = await import('../public/shell/router/state.ts');
+const { sidebarAccountEl } = await import('../public/shell/router/sidebar-account.ts');
+function accountRow(/** @type {string} */ name) {
+  const s = stage();
+  const before = routerState.currentUser;
+  try {
+    routerState.currentUser = /** @type {any} */ ({ display_name: name });
+    return /** @type {any} */ (sidebarAccountEl()).outerHTML;
+  } finally {
+    routerState.currentUser = before;
+    s.restore();
+  }
+}
 
-  const node = () => ({
-    textContent: '', style: {}, dataset: {},
-    classList: { toggle() {} }, setAttribute() {}, replaceChildren() {},
-    querySelector() { return null; }, querySelectorAll() { return []; },
-  });
-  const avatar = node();
-  const parts = {
-    '.nav-sidebar__account-trigger': node(), '.nav-sidebar__avatar': avatar, '.nav-sidebar__account-name': node(),
-  };
-  const root = { querySelector: (sel) => parts[sel], querySelectorAll: () => [] };
-  // Der Nutzer steht im geteilten Zustand des Routers (`routerState`, #1657).
-  const run = (currentUser) => new Function(
-    'routerState', 'initials', 'prefersInkText', 't', 'withUpdateHint', 'pendingUpdateVersion', 'document',
-    `${source}\nreturn syncSidebarAccount;`,
-  )({ currentUser }, initials, () => false, (key) => key, (label) => label, () => null, { querySelector: () => null })(root);
-
+test('Kontozeile der Seitenleiste', () => {
   // Seit R20 als `data-initials` (Zeichnung per ::before), nicht als Text.
-  run({ display_name: MINSU });
-  assert.equal(avatar.dataset.initials, '민수');
-  run({ display_name: 'Anna Maria Schmidt' });
-  assert.equal(avatar.dataset.initials, 'AS');
+  assertShows(accountRow(MINSU), '민수', 'Kontozeile');
+  assertShows(accountRow('Anna Maria Schmidt'), 'AS', 'Kontozeile lateinisch');
 });
 
-test('Einstellungen: Familie, Konto und Rechte', async () => {
-  const family = await import('../public/settings/pages/admin-family.js');
-  const account = await import('../public/settings/pages/personal-account.js');
-  const permissions = await import('../public/settings/pages/admin-permissions.js');
+test('Einstellungen: Familie und Rechte', async () => {
+  const family = await import('../public/settings/pages/admin-family/avatar.ts');
+  const permissions = await import('../public/settings/pages/admin-permissions.ts');
   const user = { id: 1, display_name: MINSU, avatar_color: '#34C759' };
 
-  assertShows(family.__test.avatarHtml(user), '민수', 'Familie');
-  assertShows(account.__test.avatarHtml(user), '민수', 'Konto');
-  assertShows(permissions.memberChipHtml(user), '민수', 'Rechte');
-  assert.ok(SHOWS(family.__test.avatarHtml({}), '\\?'), 'Familie ohne Namen: ?');
-  assert.ok(SHOWS(account.__test.avatarHtml(null), '\\?'), 'Konto ohne Namen: ?');
-  assert.ok(SHOWS(permissions.memberChipHtml({ id: 2, display_name: '' }), '\\?'), 'Rechte ohne Namen: ?');
+  assertShows(markupOf(family.avatar(user, 'sm')), '민수', 'Familie');
+  assertShows(markupOf(permissions.memberChip(user)), '민수', 'Rechte');
+  assert.ok(SHOWS(markupOf(family.avatar({}, 'sm')), '\\?'), 'Familie ohne Namen: ?');
+  assert.ok(SHOWS(markupOf(permissions.memberChip({ id: 2, display_name: '' })), '\\?'), 'Rechte ohne Namen: ?');
 });
 
 test('Kalender: die Scheibe im Filterblatt', async () => {
-  const { __test: calendar } = await import('../public/pages/calendar.js');
-  const html = calendar.personFilterChipsHtml([{ id: 1, display_name: MINSU, avatar_color: '#34C759' }]);
+  const { __test: calendar } = await import('../public/pages/calendar/index.ts');
+  const html = calendar.personFilterChipsHtml(/** @type {import('../public/pages/calendar/state.ts').CalendarUser[]} */ (/** @type {unknown} */ ([{ id: 1, display_name: MINSU, avatar_color: '#34C759' }])));
   assertShows(html, '민수', 'Filterblatt');
 });
 
 test('Dienstplan: die Kopfzeile einer Spur', async () => {
-  const { __test: schedule } = await import('../public/pages/schedule.js');
+  const { scheduleDoor: schedule } = await import('./schedule-door.js');
   const state = schedule.scheduleState();
   const before = state.users;
   state.users = [{ id: 5, display_name: MINSU }];
@@ -498,42 +479,42 @@ test('Dienstplan: die Kopfzeile einer Spur', async () => {
 });
 
 test('Kontakte: ein verknuepftes Haushaltsmitglied', async () => {
-  const { __test: contacts } = await import('../public/pages/contacts.js');
-  const html = contacts.renderContactItem({
+  const { __test: contacts } = /** @type {{ __test: any }} */ (await import('../public/pages/contacts/index.ts'));
+  const html = markupOf(contacts.renderContactItem({
     id: 1, name: MINSU, category: 'family', family_user_id: 5, family_display_name: MINSU, family_avatar_color: '#34C759',
-  });
+  }));
   assertShows(html, '민수', 'Kontaktzeile');
   // Erstes und letztes Wort - die Regel, die die Kontakte schon hatten und die
   // jetzt ueberall gilt.
-  const latin = contacts.renderContactItem({
+  const latin = markupOf(contacts.renderContactItem({
     id: 2, name: 'Anna Maria Schmidt', category: 'family', family_user_id: 6, family_display_name: 'Anna Maria Schmidt',
-  });
+  }));
   assert.ok(SHOWS(latin, 'AS'), 'drei Woerter: das erste und das letzte, wie ueberall');
 });
 
 // R19 (Critique 2026-10-16): "Die Kontakte-Avatare zeigen die Kategorie statt
 // der Person." Ein Kontakt ohne Konto traegt jetzt seine Initialen.
 test('R19: Kontakte ohne Konto - die Scheibe zeigt die Person, nicht die Kategorie', async () => {
-  const { __test: contacts } = await import('../public/pages/contacts.js');
-  const html = contacts.renderContactItem({ id: 3, name: 'Anna Maria Schmidt', category: 'doctor' });
+  const { __test: contacts } = /** @type {{ __test: any }} */ (await import('../public/pages/contacts/index.ts'));
+  const html = markupOf(contacts.renderContactItem({ id: 3, name: 'Anna Maria Schmidt', category: 'doctor' }));
   assert.ok(SHOWS(html, 'AS'), 'die Initialen der Person');
   assert.match(html, /class="contact-item__icon contact-item__icon--initials" aria-hidden="true">AS</);
   assert.doesNotMatch(html.slice(0, html.indexOf('contact-item__body')), /data-lucide|contact-cat-icon|<svg/, 'kein Kategoriezeichen in der Scheibe');
-  assertShows(contacts.renderContactItem({ id: 4, name: MINSU, category: 'family' }), '민수', 'Kontaktzeile ohne Konto');
+  assertShows(markupOf(contacts.renderContactItem({ id: 4, name: MINSU, category: 'family' })), '민수', 'Kontaktzeile ohne Konto');
 });
 
 test('Geburtstage: Zeile und Vorschau', async () => {
-  const { __test: birthdays } = await import('../public/pages/birthdays.js');
+  const { __test: birthdays } = await import('../public/pages/birthdays/index.ts');
   const row = {
     id: 9, name: MINSU, birth_date: '1990-10-06', next_birthday: '2026-10-06', next_age: 36, days_until: 10,
   };
-  assertShows(birthdays.birthdayItemHtml(row), '민수', 'Zeile ohne Verknuepfung');
-  assertShows(birthdays.birthdayItemHtml({ ...row, family_user_id: 5, family_display_name: MINSU }), '민수', 'Zeile eines Mitglieds');
-  assertShows(birthdays.birthdayPreviewHtml(MINSU, null), '민수', 'Vorschau');
+  assertShows(markupOf(birthdays.birthdayItemHtml(row)), '민수', 'Zeile ohne Verknuepfung');
+  assertShows(markupOf(birthdays.birthdayItemHtml({ ...row, family_user_id: 5, family_display_name: MINSU })), '민수', 'Zeile eines Mitglieds');
+  assertShows(markupOf(birthdays.birthdayPreviewHtml(MINSU, null)), '민수', 'Vorschau');
 });
 
 test('Belohnungen: die Punktestandszeile', async () => {
-  const { __test: rewards } = await import('../public/pages/rewards.js');
+  const { __test: rewards } = /** @type {{ __test: any }} */ (await import('../public/pages/rewards/index.ts'));
   const s = rewards.state;
   const before = { user: s.user, overview: s.overview, catalog: s.catalog, redemptions: s.redemptions, prevBalances: s.prevBalances };
   const member = { id: 3, display_name: MINSU, avatar_color: '#34C759', balance: 20 };
@@ -543,42 +524,42 @@ test('Belohnungen: die Punktestandszeile', async () => {
     s.catalog = [];
     s.redemptions = [];
     s.prevBalances = new Map();
-    assertShows(rewards.renderStandingRow(member), '민수', 'Punktestand');
+    assertShows(markupOf(rewards.renderStandingRow(member)), '민수', 'Punktestand');
   } finally {
     Object.assign(s, before);
   }
 });
 
 test('Hauspersonal: die Zeile einer Kraft', async () => {
-  const { __test: hk } = await import('../public/pages/housekeeping.js');
+  const { __test: hk } = /** @type {{ __test: any }} */ (await import('../public/pages/housekeeping/index.ts'));
   const state = hk.state();
   const before = state.workers;
   state.workers = [{ id: 7, display_name: MINSU, current_session: null, today_session: null }];
   try {
-    assertShows(hk.renderWorkerSummary(), '민수', 'Kraft');
+    assertShows(markupOf(hk.renderWorkerSummary()), '민수', 'Kraft');
   } finally {
     state.workers = before;
   }
 });
 
 test('Uebersicht: Familie, Geburtstage, Dienstplan, Belohnungen und Wandansicht', async () => {
-  const { __test: dashboard, renderUpcomingBirthdays } = await import('../public/pages/dashboard.js');
+  const { __test: dashboard, renderUpcomingBirthdays } = await import('../public/pages/dashboard/index.ts');
   const user = { id: 1, display_name: MINSU, avatar_color: '#34C759' };
 
-  assertShows(dashboard.renderFamilyWidget([user, { id: 2, display_name: 'Anna Maria Schmidt' }], { upcomingEvents: [] }), '민수', 'Familie');
-  assertShows(renderUpcomingBirthdays([{ id: 1, name: MINSU, days_until: 3, next_birthday: '2026-10-06', next_age: 9 }], '1x2'), '민수', 'Geburtstage');
+  assertShows(markupOf(dashboard.renderFamilyWidget([user, { id: 2, display_name: 'Anna Maria Schmidt' }], { upcomingEvents: [] })), '민수', 'Familie');
+  assertShows(markupOf(renderUpcomingBirthdays([{ id: 1, name: MINSU, days_until: 3, next_birthday: '2026-10-06', next_age: 9 }], '1x2')), '민수', 'Geburtstage');
 
   const type = { id: 1, name: 'Frueh', short_code: 'F', color: '#6C3AED' };
   const schedule = { hasTypes: true, entries: [{ user_id: 1, shift_type: type }] };
-  assertShows(dashboard.renderScheduleWidget(schedule, [user], '1x2'), '민수', 'Dienstplan');
+  assertShows(markupOf(dashboard.renderScheduleWidget(schedule, [user], '1x2')), '민수', 'Dienstplan');
 
-  const rewards = dashboard.renderRewardsWidget({
+  const rewards = markupOf(dashboard.renderRewardsWidget({
     view: 'household', me: 99, standings: [{ id: 1, display_name: MINSU, avatar_color: '#34C759', balance: 10 }],
     catalog: [], recent: [],
-  }, '2x2');
+  }, '2x2'));
   assertShows(rewards, '민수', 'Belohnungen');
 
-  const wall = dashboard.renderWallWho({ users: [user] }, { allRows: [{ who: { id: 1 } }] });
+  const wall = markupOf(dashboard.renderWallWho({ users: /** @type {import('../public/pages/dashboard/state.ts').OverviewMember[]} */ ([user]) }, /** @type {import('../public/pages/dashboard/wall/program.ts').WallModel} */ ({ allRows: [/** @type {import('../public/pages/dashboard/today/program.ts').TodayRow} */ ({ who: /** @type {import('../public/pages/dashboard/state.ts').OverviewMember} */ ({ id: 1 }) })] })));
   assertShows(wall, '민수', 'Wandansicht');
 });
 
@@ -685,18 +666,17 @@ test('der Haushalt gilt fuer JEDEN Aufruf des Helfers, und nur bis zum Abmelden'
 });
 
 test('mit Haushalt: JEDER Aufrufer zeigt fuer Linda LI und fuer Leo LE', async () => {
-  const ums = await import('../public/components/user-multi-select.js');
-  const { whoMark } = await import('../public/utils/seal-pair.js');
-  const family = await import('../public/settings/pages/admin-family.js');
-  const account = await import('../public/settings/pages/personal-account.js');
-  const permissions = await import('../public/settings/pages/admin-permissions.js');
-  const { __test: calendar } = await import('../public/pages/calendar.js');
-  const { __test: schedule } = await import('../public/pages/schedule.js');
-  const { __test: contacts } = await import('../public/pages/contacts.js');
-  const { __test: birthdays } = await import('../public/pages/birthdays.js');
-  const { __test: rewards } = await import('../public/pages/rewards.js');
-  const { __test: hk } = await import('../public/pages/housekeeping.js');
-  const { __test: dashboard, renderUpcomingBirthdays } = await import('../public/pages/dashboard.js');
+  const ums = await import('../public/components/user-multi-select.ts');
+  const { whoMark } = await import('../public/utils/seal-pair.ts');
+  const family = await import('../public/settings/pages/admin-family/avatar.ts');
+  const permissions = await import('../public/settings/pages/admin-permissions.ts');
+  const { __test: calendar } = await import('../public/pages/calendar/index.ts');
+  const { scheduleDoor: schedule } = await import('./schedule-door.js');
+  const { __test: contacts } = /** @type {{ __test: any }} */ (await import('../public/pages/contacts/index.ts'));
+  const { __test: birthdays } = await import('../public/pages/birthdays/index.ts');
+  const { __test: rewards } = /** @type {{ __test: any }} */ (await import('../public/pages/rewards/index.ts'));
+  const { __test: hk } = /** @type {{ __test: any }} */ (await import('../public/pages/housekeeping/index.ts'));
+  const { __test: dashboard, renderUpcomingBirthdays } = await import('../public/pages/dashboard/index.ts');
 
   const withState = (state, patch, run) => {
     const before = Object.fromEntries(Object.keys(patch).map((key) => [key, state[key]]));
@@ -711,57 +691,36 @@ test('mit Haushalt: JEDER Aufrufer zeigt fuer Linda LI und fuer Leo LE', async (
     'Stapel 22px': (name) => ums.renderAvatarStack([person(name)], { size: 22 }),
     Personenauswahl: (name) => ums.renderUserMultiSelect([person(name)], [], 'assignees', 'tasks.assignedTo'),
     'Siegel-Avatar': (name) => whoMark(person(name)),
-    'Einstellungen Familie': (name) => family.__test.avatarHtml(person(name)),
-    'Einstellungen Konto': (name) => account.__test.avatarHtml(person(name)),
-    'Einstellungen Rechte': (name) => permissions.memberChipHtml(person(name)),
+    'Einstellungen Familie': (name) => markupOf(family.avatar(person(name), 'sm')),
+    'Einstellungen Rechte': (name) => markupOf(permissions.memberChip(person(name))),
     'Kalender Filterblatt': (name) => calendar.personFilterChipsHtml([person(name)]),
     'Dienstplan Spur': (name) => withState(schedule.scheduleState(), { users: [{ id: 5, display_name: name }] },
       () => schedule.overviewLaneHeader(5)),
-    Kontaktzeile: (name) => contacts.renderContactItem({
+    Kontaktzeile: (name) => markupOf(contacts.renderContactItem({
       id: 1, name, category: 'family', family_user_id: 5, family_display_name: name, family_avatar_color: '#34C759',
-    }),
-    Geburtstagszeile: (name) => birthdays.birthdayItemHtml({
+    })),
+    Geburtstagszeile: (name) => markupOf(birthdays.birthdayItemHtml({
       id: 9, name, birth_date: '1990-10-06', next_birthday: '2026-10-06', next_age: 36, days_until: 10,
       family_user_id: 5, family_display_name: name,
-    }),
-    Geburtstagsvorschau: (name) => birthdays.birthdayPreviewHtml(name, null),
+    })),
+    Geburtstagsvorschau: (name) => markupOf(birthdays.birthdayPreviewHtml(name, null)),
     'Belohnungen Punktestand': (name) => {
       const member = { id: 3, display_name: name, avatar_color: '#34C759', balance: 20 };
       return withState(rewards.state, {
         user: { role: 'admin' }, overview: { me: 1, balances: [member] }, catalog: [], redemptions: [], prevBalances: new Map(),
-      }, () => rewards.renderStandingRow(member));
+      }, () => markupOf(rewards.renderStandingRow(member)));
     },
     Hauspersonal: (name) => withState(hk.state(), {
       workers: [{ id: 7, display_name: name, current_session: null, today_session: null }],
-    }, () => hk.renderWorkerSummary()),
-    'Uebersicht Familie': (name) => dashboard.renderFamilyWidget([person(name), { id: 2, display_name: 'Anna Schmidt' }], { upcomingEvents: [] }),
-    'Uebersicht Geburtstage': (name) => renderUpcomingBirthdays([{ id: 1, name, days_until: 3, next_birthday: '2026-10-06', next_age: 9 }], '1x2'),
-    'Uebersicht Dienstplan': (name) => dashboard.renderScheduleWidget({ hasTypes: true, entries: [{ user_id: 1, shift_type: shift }] }, [person(name)], '1x2'),
-    'Uebersicht Belohnungen': (name) => dashboard.renderRewardsWidget({
+    }, () => markupOf(hk.renderWorkerSummary())),
+    'Uebersicht Familie': (name) => markupOf(dashboard.renderFamilyWidget([person(name), { id: 2, display_name: 'Anna Schmidt' }], { upcomingEvents: [] })),
+    'Uebersicht Geburtstage': (name) => markupOf(renderUpcomingBirthdays([{ id: 1, name, days_until: 3, next_birthday: '2026-10-06', next_age: 9 }], '1x2')),
+    'Uebersicht Dienstplan': (name) => markupOf(dashboard.renderScheduleWidget({ hasTypes: true, entries: [{ user_id: 1, shift_type: shift }] }, [person(name)], '1x2')),
+    'Uebersicht Belohnungen': (name) => markupOf(dashboard.renderRewardsWidget({
       view: 'household', me: 99, standings: [{ id: 1, display_name: name, avatar_color: '#34C759', balance: 10 }], catalog: [], recent: [],
-    }, '2x2'),
-    'Uebersicht Wandansicht': (name) => dashboard.renderWallWho({ users: [person(name)] }, { allRows: [{ who: { id: 1 } }] }),
-  };
-
-  // Die Kontozeile der Seitenleiste: derselbe Weg wie im Test weiter oben.
-  const router = read('router.js');
-  const start = router.indexOf('function syncSidebarAccount(');
-  const source = router.slice(start, router.indexOf('\n}\n', start) + 2);
-  const node = () => ({
-    textContent: '', style: {}, dataset: {}, classList: { toggle() {} }, setAttribute() {}, replaceChildren() {},
-    querySelector() { return null; }, querySelectorAll() { return []; },
-  });
-  CALLERS['Seitenleiste Kontozeile'] = (name) => {
-    const avatar = node();
-    const parts = { '.nav-sidebar__account-trigger': node(), '.nav-sidebar__avatar': avatar, '.nav-sidebar__account-name': node() };
-    // Der Nutzer steht im geteilten Zustand des Routers (`routerState`, #1657).
-    new Function(
-      'routerState', 'initials', 'prefersInkText', 't', 'withUpdateHint', 'pendingUpdateVersion', 'document',
-      `${source}\nreturn syncSidebarAccount;`,
-    )({ currentUser: { display_name: name } }, initials, () => false, (key) => key, (label) => label, () => null, { querySelector: () => null })(
-      { querySelector: (sel) => parts[sel], querySelectorAll: () => [] },
-    );
-    return `<span>${avatar.dataset.initials ?? avatar.textContent}</span>`;
+    }, '2x2')),
+    'Uebersicht Wandansicht': (name) => markupOf(dashboard.renderWallWho({ users: /** @type {import('../public/pages/dashboard/state.ts').OverviewMember[]} */ ([person(name)]) }, /** @type {import('../public/pages/dashboard/wall/program.ts').WallModel} */ ({ allRows: [/** @type {import('../public/pages/dashboard/today/program.ts').TodayRow} */ ({ who: /** @type {import('../public/pages/dashboard/state.ts').OverviewMember} */ ({ id: 1 }) })] }))),
+    'Seitenleiste Kontozeile': accountRow,
   };
 
   // Positivkontrolle: OHNE Haushalt zeigt jeder Aufrufer LJ - sonst traefe
@@ -880,14 +839,56 @@ test('die kleine Scheibe: jede aufloesbare Kollisionsgruppe ist auch dort aufgel
 
 // R19 (Critique 2026-10-16): Avatar-Stapel mit 2px Luft statt Ueberlappung -
 // die 6px Ueberlappung bei 22px schnitt die Initialen des Nachbarn an.
-test('R19: der Avatar-Stapel ueberlappt nicht, die Scheiben stehen mit 2px Luft', () => {
-  const sheets = ['user-multi-select.css', 'calendar.css', 'dashboard.css', 'tasks.css', 'meals.css'];
-  for (const name of sheets) {
-    const css = read(`styles/${name}`);
-    for (const m of css.matchAll(/([^{}]*\.avatar-stack[^{}]*)\{([^}]*)\}/g)) {
-      assert.doesNotMatch(m[2], /margin-(?:left|right|inline-start|inline-end):\s*(?:-|calc\(\s*-)/, `${name}: ${m[1].trim()} ueberlappt wieder`);
+test('R19: der Avatar-Stapel ueberlappt nirgends, zwischen den Scheiben bleibt Luft', () => {
+  // Je Seite und Lage des Stapels einmal - die Abzuege wiederholen dieselbe Zeile hundertfach.
+  const pages = new Set();
+  const spots = new Set();
+  for (const { m, css, els } of drawing('.avatar-stack')) for (const stack of els) {
+    const spot = `${m.page}: ${stack.parentElement?.className} > ${stack.className} (${stack.children.length})`;
+    if (spots.has(spot)) continue;
+    spots.add(spot);
+    pages.add(m.page);
+    for (const env of [DESKTOP, PHONE]) {
+      assert.ok(len(val(css, stack, 'gap', env)) >= 2, `${spot}: Luft zwischen den Scheiben`);
+      for (const disc of stack.children) for (const side of ['margin-left', 'margin-right']) {
+        assert.ok(len(val(css, disc, side, env) ?? '0px') >= 0, `${spot}: ${side} zieht die Scheibe ueber den Nachbarn`);
+      }
     }
   }
-  const stack = read('styles/user-multi-select.css');
-  assert.match(stack, /\.avatar-stack \{[^}]*gap:\s*var\(--space-0h\)/, '2px Luft als logische Luecke');
+  assert.ok(pages.size >= 5, `Reichweite: ${[...pages]}`);
+});
+
+test('in den Listen-Kacheln des Dashboards steht der Avatar-Stapel am Zeilenende', async () => {
+  const ums = await import('../public/components/user-multi-select.ts');
+  const { renderUrgentTasks } = await import('../public/pages/dashboard/tiles/tasks.ts');
+  const tile = markupOf(renderUrgentTasks([{ id: 1, title: 'Muell', priority: 'none' }]));
+  // Der Loader gibt der Kachel einen leeren Stapel; hier kommt der echte an seine Stelle.
+  const row = elementOf(tile, '.widget__rows > .list-row');
+  row.insertAdjacentHTML('beforeend', ums.renderAvatarStack([{ id: 1, display_name: 'Ada', color: '#34C759' }], { size: 28 }));
+  const stack = /** @type {any} */ (row.querySelector('.avatar-stack'));
+  for (const env of [DESKTOP, PHONE]) assert.equal(val(appCss('dashboard.css'), stack, 'margin-left', env), 'auto');
+});
+
+test('Avatar-Stapel und Personenauswahl: die Schrift liest sich auf jeder gewaehlten Farbe, und nur #RRGGBB kommt ins Markup', async () => {
+  const ums = await import('../public/components/user-multi-select.ts');
+  const { contrastRatio } = await import('../public/utils/contrast.ts');
+  const { token } = await import('./css-cascade.js');
+  const { AVATAR_FALLBACK_COLOR } = await import('../public/utils/color.ts');
+  const { renderFamilyWidget } = await import('../public/pages/dashboard/tiles/family.ts');
+  const { markupOf } = await import('./lit-markup.js');
+  for (const color of ['#FDE047', '#1E3A8A', '#34C759', '#808080', 'red;position:fixed', null]) {
+    const user = { id: 1, display_name: 'Ada', color, avatar_color: color };
+    for (const html of [ums.renderAvatarStack([user], { size: 28 }), ums.renderUserMultiSelect([user], [], 'assignees', 'tasks.assignedTo')]) {
+      const [, ground, ink] = /background-color:([^;"]+);color:([^;"]+)/.exec(String(html)) ?? [];
+      assert.equal(ground, /^#[0-9A-F]{6}$/.test(color ?? '') ? color : AVATAR_FALLBACK_COLOR, `${color}: der Grund`);
+      assert.ok(Number(contrastRatio(ink.startsWith('var(') ? token(ink.slice(4, -1)) : ink, ground)) >= 4.5, `${color}: ${ink} auf ${ground}`);
+    }
+  }
+  // Die Familie der Uebersicht setzt Grund und Schrift selbst.
+  for (const color of ['#FDE047', '#1E3A8A', '#34C759', null]) {
+    const html = markupOf(renderFamilyWidget([/** @type {any} */ ({ id: 1, display_name: 'Ada', avatar_color: color })], {}));
+    const [, ground, ink] = /class="family-widget-avatar"[^>]*background:([^;"]+);\s*color:([^;"]+)/.exec(html) ?? assert.fail(html);
+    assert.equal(ground, color ?? AVATAR_FALLBACK_COLOR);
+    assert.ok(Number(contrastRatio(ink.startsWith('var(') ? token(ink.slice(4, -1)) : ink, ground)) >= 4.5, `Familie: ${ink} auf ${ground}`);
+  }
 });

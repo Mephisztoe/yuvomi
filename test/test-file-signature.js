@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { contentMatchesMime, hasSignature, dataUrlContentMatches } from '../server/utils/file-signature.js';
 import { readDataUrlFile } from '../server/utils/data-url-file.js';
+import { ODT, ODS, ODP, DOCX, XLSX, zip, openDocument, officeOpenXml, dataUrl as fileUrl } from './opendocument-fixtures.js';
 
 // Echte Dateiköpfe, so kurz wie möglich - der Rest der Datei spielt keine Rolle.
 const HEADS = {
@@ -28,6 +29,9 @@ const HEADS = {
     Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00]),
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':
     Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00]),
+  [ODT]: openDocument(ODT),
+  [ODS]: openDocument(ODS),
+  [ODP]: openDocument(ODP),
 };
 
 test('echte Köpfe werden als ihr eigener Typ erkannt', () => {
@@ -184,44 +188,8 @@ test('dataUrlContentMatches: Zeilenumbrüche im base64 stören nicht', () => {
   assert.equal(dataUrlContentMatches(folded), true);
 });
 
-// --------------------------------------------------------
-// Verdrahtung: greift die Regel ueberall, wo hochgeladen wird?
-// --------------------------------------------------------
-// Die Unit-Tests oben pruefen die Regel. Sie bleiben gruen, wenn jemand den
-// Aufruf aus einer Route entfernt oder eine SECHSTE Upload-Route baut, die ihn
-// nie hatte - und genau so ist die Luecke aus #937 entstanden: fuenf Stellen,
-// fuenf eigene Regexe, jede glaubte dem Praefix. Deshalb hier eine Regel ueber
-// alle Routen statt einer Allowlist, die beim naechsten Modul veraltet.
-
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const ROUTES_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server', 'routes');
-
-/** Alle .js unter server/routes/, auch in Unterordnern. */
-function routeFiles(dir = ROUTES_DIR) {
-  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) return routeFiles(full);
-    // .ts too: a route file written in TypeScript (phase 2 onward) is a route file.
-    return /\.(js|ts)$/.test(entry.name) ? [path.relative(ROUTES_DIR, full)] : [];
-  });
-}
-
-// Nimmt diese Datei Dateiinhalt als data-URL entgegen? Erkannt am Merkmal, das
-// alle fuenf teilen: sie pruefen ein `data:`-Praefix oder eine MIME-Allowlist.
-const ACCEPTS_UPLOAD = /data:image\/|data:\(\[\^|ALLOWED_MIME|;base64,/;
-
-// Der AUFRUF, nicht der Name. Die erste Fassung suchte den blossen Bezeichner
-// und zaehlte damit die Import-Zeile als Beleg: die Gegenprobe - Aufruf raus,
-// Import stehen lassen - blieb gruen, also genau im Fehlerzustand. Gesucht wird
-// deshalb `name(` mit einem Argument, und Import-Zeilen fallen vorher weg.
-// `readDataUrlFile` (server/utils/data-url-file.js, #2810) ist der geteilte
-// Leser von Dokument und Termin-Anhang; dass er den Inhalt prueft, haelt der
-// Fall "readDataUrlFile" unten am Verhalten, nicht am Text.
-const CHECKS_CONTENT = /\b(?:contentMatchesMime|dataUrlContentMatches|readDataUrlFile)\s*\([^)]/;
-const withoutImports = (src) => src.replace(/^\s*import\s[^;]*;/gm, '');
+// Verdrahtung (#937): jede Route, die eine data-URL annimmt, prueft auch deren Inhalt -
+// haelt die Lint-Regel UPLOAD-CONTENT (F16), ueber alle Dateien unter server/routes/.
 
 test('readDataUrlFile: der geteilte Leser prueft Form, Typ, Leere, Grenze und Inhalt, in dieser Reihenfolge', () => {
   const limits = { allowed: new Set(['application/pdf', 'text/plain']), maxBytes: 16 };
@@ -239,26 +207,75 @@ test('readDataUrlFile: der geteilte Leser prueft Form, Typ, Leere, Grenze und In
   assert.equal(readDataUrlFile(url('text/plain', Buffer.alloc(16, 0x61)), limits).fault, null);
 });
 
-test('jede Route, die eine data-URL annimmt, prueft auch deren Inhalt', () => {
-  const offenders = [];
-  let checked = 0;
-  for (const file of routeFiles()) {
-    const src = fs.readFileSync(path.join(ROUTES_DIR, file), 'utf8');
-    if (!ACCEPTS_UPLOAD.test(src)) continue;
-    checked++;
-    if (!CHECKS_CONTENT.test(withoutImports(src))) offenders.push(file);
+// --------------------------------------------------------
+// OpenDocument (#3797)
+// --------------------------------------------------------
+
+const ALLOWED = new Set([ODT, ODS, ODP, DOCX, XLSX]);
+const faultOf = (/** @type {string} */ type, /** @type {Buffer} */ bytes, /** @type {string | undefined} */ name, maxBytes = 1 << 20) =>
+  readDataUrlFile(fileUrl(type, bytes), { allowed: ALLOWED, maxBytes, name }).fault;
+
+test('OpenDocument: a ZIP, a DOCX or another kind renamed to it is refused, and the reverse', () => {
+  const plain = zip([{ name: 'notes.txt', data: 'made up' }]);
+  assert.equal(faultOf(ODT, plain, 'notes.odt'), 'content');
+  assert.equal(faultOf(ODT, officeOpenXml(), 'letter.odt'), 'content');
+  assert.equal(faultOf(ODS, openDocument(ODT), 'letter.ods'), 'content');
+  assert.equal(faultOf(DOCX, openDocument(ODT), 'letter.docx'), 'content');
+  assert.equal(faultOf(XLSX, openDocument(ODS), 'sheet.xlsx'), 'content');
+  assert.equal(faultOf(DOCX, officeOpenXml(), 'letter.docx'), null);
+});
+
+test('OpenDocument: the mimetype entry has to be first, stored, exact and complete', () => {
+  const content = { name: 'content.xml', data: 'made up' };
+  const broken = {
+    compressed: zip([{ name: 'mimetype', data: ODT, deflate: true }, content]),
+    'not first': zip([content, { name: 'mimetype', data: ODT }]),
+    longer: zip([{ name: 'mimetype', data: `${ODT}\n` }, content]),
+    template: openDocument(`${ODT}-template`),
+    'another name': zip([{ name: 'mimetypes', data: ODT }]),
+    'cut off': openDocument(ODT).subarray(0, 60),
+    'ends with the type': openDocument(ODT).subarray(0, 38 + ODT.length),
+    'header only': openDocument(ODT).subarray(0, 4),
+  };
+  for (const [label, bytes] of Object.entries(broken)) {
+    assert.equal(faultOf(ODT, bytes, 'letter.odt'), 'content', label);
   }
-  // Die Zahl steht hier, weil eine leere Liste zweierlei heissen kann: alles
-  // sauber, oder der Sucher findet nichts mehr. Sie darf steigen (neue
-  // Upload-Route), aber nicht unter die sieben fallen, die es gibt.
-  //
-  // Sie stand auf fuenf, und das war die Zahl, die der Sucher SAH: er las nur
-  // die unmittelbaren Kinder von server/routes/. Zwei Upload-Pfade liegen aber
-  // eine Ebene tiefer - `inventory/items.js` (Inventarfoto) und
-  // `calendar/helpers.js` (Termin-Anhang) -, und beide nahmen ihre data-URL
-  // ungeprueft entgegen, waehrend dieser Test gruen behauptete, es gebe keine
-  // solche Stelle mehr. Eine Zahl, die aus derselben blinden Quelle kommt wie
-  // die Pruefung, bestaetigt nur deren blinden Fleck.
-  assert.ok(checked >= 7, `nur ${checked} Upload-Routen gefunden - der Sucher greift nicht mehr`);
-  assert.deepEqual(offenders, [], `Upload-Routen ohne Inhaltspruefung: ${offenders.join(', ')}`);
+});
+
+test('OpenDocument: a password-protected file keeps its readable mimetype entry and is accepted', () => {
+  const locked = zip([
+    { name: 'mimetype', data: ODT },
+    { name: 'content.xml', data: Buffer.alloc(64, 0xa7) },
+    { name: 'META-INF/manifest.xml', data: '<manifest:encryption-data/>', deflate: true },
+  ]);
+  assert.equal(faultOf(ODT, locked, 'secret.odt'), null);
+});
+
+test('OpenDocument: a browser that names no type is answered by the file name and the content', () => {
+  for (const sent of ['', 'application/octet-stream', 'application/zip', 'application/x-zip-compressed']) {
+    for (const [ext, type] of [['odt', ODT], ['ods', ODS], ['odp', ODP]]) {
+      const read = readDataUrlFile(fileUrl(sent, openDocument(type)), { allowed: ALLOWED, maxBytes: 1 << 20, name: `Familie.${ext.toUpperCase()}` });
+      assert.equal(read.fault, null, `${sent} ${ext}`);
+      assert.equal(read.file.mime, type);
+    }
+  }
+  const unnamed = 'application/octet-stream';
+  assert.equal(faultOf(unnamed, zip([{ name: 'a', data: 'a' }]), 'a.odt'), 'content');
+  assert.equal(faultOf(unnamed, officeOpenXml(), 'a.odt'), 'content');
+  assert.equal(faultOf(unnamed, openDocument(ODT), 'a.zip'), 'type');
+  assert.equal(faultOf(unnamed, openDocument(ODT), undefined), 'type');
+  assert.equal(faultOf('', openDocument(ODT), 'a.zip'), 'shape');
+});
+
+test('OpenDocument: templates and flat XML stay refused, and the size limit holds', () => {
+  const unnamed = 'application/octet-stream';
+  for (const name of ['a.ott', 'a.ots', 'a.otp', 'a.fodt']) {
+    assert.equal(faultOf(unnamed, openDocument(`${ODT}-template`), name), 'type', name);
+  }
+  assert.equal(faultOf(`${ODT}-template`, openDocument(`${ODT}-template`), 'a.ott'), 'type');
+  assert.equal(faultOf('application/vnd.oasis.opendocument.text-flat-xml', Buffer.from('<office:document/>'), 'a.fodt'), 'type');
+  assert.equal(faultOf(ODT, Buffer.from('<?xml version="1.0"?><office:document/>'), 'a.odt'), 'content');
+  const bytes = openDocument(ODT);
+  assert.equal(faultOf(ODT, bytes, 'a.odt', bytes.length), null);
+  assert.equal(faultOf(ODT, bytes, 'a.odt', bytes.length - 1), 'size');
 });

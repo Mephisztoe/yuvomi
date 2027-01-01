@@ -40,6 +40,7 @@ import assert from 'node:assert/strict';
 import express from 'express';
 
 const dbmod = await import('../server/db.js');
+const { resolveRequestModuleAccess } = await import('../server/authorize/index.ts');
 const { default: remindersRouter } = await import('../server/routes/reminders.js');
 const { buildRouter: buildNotificationsRouter } = await import('../server/routes/notifications.js');
 const { default: modulesRouter } = await import('../server/routes/modules.js');
@@ -59,10 +60,9 @@ db.prepare("INSERT INTO sync_config (key, value) VALUES ('disabled_modules', '[]
 /** @type {string[]} */
 const sentTests = [];
 const emailService = {
-  getPublicConfig: () => ({}),
+  getPublicConfig: (/** @type {unknown} */ _db) => ({}),
   isEnvControlled: () => false,
-  /** @param {string} to */
-  sendTest: async (to) => { sentTests.push(to); return { ok: true }; },
+  sendTest: async (/** @type {unknown} */ _db, /** @type {string} */ to) => { sentTests.push(to); return { ok: true }; },
 };
 const notificationService = { providers: {}, testChannel: async () => ({ ok: true }) };
 const weatherFetch = async () => ({ ok: true, status: 200, json: async () => ({ results: [] }) });
@@ -81,6 +81,7 @@ app.use((/** @type {any} */ req, /** @type {any} */ _res, /** @type {() => void}
   req.authRole = member ? 'member' : 'admin';
   req.authMethod = 'session';
   req.session = { userId: id, role: req.authRole };
+  req.sessionModuleAccess = resolveRequestModuleAccess(dbmod.get(), req);
   next();
 });
 // The order of server/index.js. The stubs carry only what these routes call.
@@ -538,7 +539,7 @@ function passes(method, mount, pattern, { params = {}, query = {}, body } = {}) 
  * @type {Array<[string, string, string, string, { params?: Record<string, unknown>, query?: Record<string, unknown>, body?: unknown }]>}
  */
 const FRONTEND_CALLS = [
-  // public/reminders.js and public/pages/dashboard.js (bell, wall)
+  // public/reminders.ts and public/pages/dashboard.js (bell, wall)
   ['reminders.js pending', 'GET', '/api/v1/reminders', '/pending', {}],
   ['dashboard.js pending on a wall', 'GET', '/api/v1/reminders', '/pending', { query: { audience: 'household' } }],
   ['reminders.js dismiss', 'PATCH', '/api/v1/reminders', '/:id/dismiss', { params: { id: '42' }, body: {} }],
@@ -547,11 +548,11 @@ const FRONTEND_CALLS = [
   ['tasks.js load', 'GET', '/api/v1/reminders', '/', { query: { entity_type: 'task', entity_id: '12' } }],
   ['tasks.js save', 'POST', '/api/v1/reminders', '/', { body: { entity_type: 'task', entity_id: 12, remind_at: '2099-01-01T08:00:00' } }],
   ['tasks.js remove', 'DELETE', '/api/v1/reminders', '/', { query: { entity_type: 'task', entity_id: '12' } }],
-  // public/pages/calendar.js: load, save the set (naive UTC, at most five), remove
+  // public/pages/calendar/: load, save the set (naive UTC, at most five), remove
   ['calendar.js load', 'GET', '/api/v1/reminders', '/all', { query: { entity_type: 'event', entity_id: '7' } }],
   ['calendar.js save', 'PUT', '/api/v1/reminders', '/', { query: { entity_type: 'event', entity_id: '7' }, body: { remind_ats: ['2099-01-01T07:45:00', '2099-01-01T07:00:00'] } }],
   ['calendar.js remove', 'DELETE', '/api/v1/reminders', '/', { query: { entity_type: 'event', entity_id: '7' } }],
-  // public/settings/pages/notifications.js through public/api.js
+  // public/settings/pages/notifications.ts through public/api.js
   ['notifications.js providers', 'GET', '/api/v1/notifications', '/providers', {}],
   ['notifications.js list', 'GET', '/api/v1/notifications', '/channels', {}],
   ['notifications.js create ntfy', 'POST', '/api/v1/notifications', '/channels', { body: { provider: 'ntfy', name: 'Familie', enabled: true, config: { baseUrl: 'https://ntfy.sh', topic: 'family', priority: 'default', authType: 'token' }, secrets: { token: 'tk' } } }],
@@ -561,31 +562,31 @@ const FRONTEND_CALLS = [
   ['notifications.js delete', 'DELETE', '/api/v1/notifications', '/channels/:id', { params: { id: '3' } }],
   // router.js, boot-fetch.js and the module settings pages
   ['router.js list', 'GET', '/api/v1/modules', '/', {}],
-  ['modules-active.js admin list', 'GET', '/api/v1/modules', '/', { query: { admin: '1' } }],
-  ['modules-active.js info', 'GET', '/api/v1/modules', '/install/info', {}],
-  ['modules-active.js enable', 'PATCH', '/api/v1/modules', '/:id', { params: { id: 'weather-plus' }, body: { enabled: true } }],
+  ['modules-active.ts admin list', 'GET', '/api/v1/modules', '/', { query: { admin: '1' } }],
+  ['modules-active.ts info', 'GET', '/api/v1/modules', '/install/info', {}],
+  ['modules-active.ts enable', 'PATCH', '/api/v1/modules', '/:id', { params: { id: 'weather-plus' }, body: { enabled: true } }],
   ['router.js disable', 'PATCH', '/api/v1/modules', '/:id', { params: { id: 'weather-plus' }, body: { enabled: false } }],
-  ['modules-active.js delete', 'DELETE', '/api/v1/modules', '/:id', { params: { id: 'weather-plus' } }],
-  ['modules-install.js github', 'POST', '/api/v1/modules', '/install/github', { body: { url: 'https://github.com/owner/repo' } }],
-  ['modules-install.js github retry', 'POST', '/api/v1/modules', '/install/github', { body: { url: 'owner/repo', overwrite: true, path: '' } }],
-  ['modules-install.js zip', 'POST', '/api/v1/modules', '/install/zip', { query: {} }],
-  ['modules-install.js zip retry', 'POST', '/api/v1/modules', '/install/zip', { query: { overwrite: '1', path: 'packages/a' } }],
+  ['modules-active.ts delete', 'DELETE', '/api/v1/modules', '/:id', { params: { id: 'weather-plus' } }],
+  ['modules-install.ts github', 'POST', '/api/v1/modules', '/install/github', { body: { url: 'https://github.com/owner/repo' } }],
+  ['modules-install.ts github retry', 'POST', '/api/v1/modules', '/install/github', { body: { url: 'owner/repo', overwrite: true, path: '' } }],
+  ['modules-install.ts zip', 'POST', '/api/v1/modules', '/install/zip', { query: {} }],
+  ['modules-install.ts zip retry', 'POST', '/api/v1/modules', '/install/zip', { query: { overwrite: '1', path: 'packages/a' } }],
   ['extension-i18n.js asset', 'GET', '/api/v1/modules', '/assets/:id/{*assetPath}', { params: { id: 'weather-plus', assetPath: ['locales', 'de.json'] } }],
-  // public/settings/pages/admin-permissions.js, admin-family.js, admin-api.js
-  ['admin-permissions.js catalog', 'GET', '/api/v1/permissions', '/catalog', {}],
-  ['admin-permissions.js role', 'GET', '/api/v1/permissions', '/role/:familyRole', { params: { familyRole: 'child' } }],
-  ['admin-permissions.js member', 'GET', '/api/v1/permissions', '/user/:userId', { params: { userId: '5' } }],
-  ['admin-permissions.js save role', 'PUT', '/api/v1/permissions', '/role/:familyRole', { params: { familyRole: 'child' }, body: { modules: { tasks: 'read', 'ext:weather-plus': 'none' }, widgets: { 'weather-plus:now': 'allow' }, capabilities: { notes_edit_others: 'none' } } }],
-  ['admin-permissions.js save member', 'PUT', '/api/v1/permissions', '/user/:userId', { params: { userId: '5' }, body: { modules: {}, widgets: {}, capabilities: {} } }],
-  // public/settings/pages/admin-email.js through public/api.js
-  ['admin-email.js load', 'GET', '/api/v1/email', '/config', {}],
-  ['admin-email.js save', 'PUT', '/api/v1/email', '/config', { body: { host: 'smtp.example', secure: 'starttls', user: 'me', fromAddress: 'yuvomi@nas', fromName: 'Yuvomi', port: 587, pass: 'secret' } }],
-  ['admin-email.js save all env-locked', 'PUT', '/api/v1/email', '/config', { body: {} }],
-  ['admin-email.js test', 'POST', '/api/v1/email', '/test', { body: {} }],
+  // public/settings/pages/admin-permissions.ts, admin-family.ts, admin-api.ts
+  ['admin-permissions.ts catalog', 'GET', '/api/v1/permissions', '/catalog', {}],
+  ['admin-permissions.ts role', 'GET', '/api/v1/permissions', '/role/:familyRole', { params: { familyRole: 'child' } }],
+  ['admin-permissions.ts member', 'GET', '/api/v1/permissions', '/user/:userId', { params: { userId: '5' } }],
+  ['admin-permissions.ts save role', 'PUT', '/api/v1/permissions', '/role/:familyRole', { params: { familyRole: 'child' }, body: { modules: { tasks: 'read', 'ext:weather-plus': 'none' }, widgets: { 'weather-plus:now': 'allow' }, capabilities: { notes_edit_others: 'none' } } }],
+  ['admin-permissions.ts save member', 'PUT', '/api/v1/permissions', '/user/:userId', { params: { userId: '5' }, body: { modules: {}, widgets: {}, capabilities: {} } }],
+  // public/settings/pages/admin-email.ts through public/api.js
+  ['admin-email.ts load', 'GET', '/api/v1/email', '/config', {}],
+  ['admin-email.ts save', 'PUT', '/api/v1/email', '/config', { body: { host: 'smtp.example', secure: 'starttls', user: 'me', fromAddress: 'yuvomi@nas', fromName: 'Yuvomi', port: 587, pass: 'secret' } }],
+  ['admin-email.ts save all env-locked', 'PUT', '/api/v1/email', '/config', { body: {} }],
+  ['admin-email.ts test', 'POST', '/api/v1/email', '/test', { body: {} }],
   ['api.js test with recipient', 'POST', '/api/v1/email', '/test', { body: { to: 'me@example' } }],
-  // public/pages/dashboard.js and public/settings/weather-location.js
+  // public/pages/dashboard.js and public/settings/weather-location.ts
   ['dashboard.js weather', 'GET', '/api/v1/weather', '/', { query: { lang: 'de' } }],
-  ['weather-location.js geocode', 'GET', '/api/v1/weather', '/geocode', { query: { name: 'Wien', lang: 'pt-BR' } }],
+  ['weather-location.ts geocode', 'GET', '/api/v1/weather', '/geocode', { query: { name: 'Wien', lang: 'pt-BR' } }],
   ['dashboard.js icon', 'GET', '/api/v1/weather', '/icon/:code', { params: { code: '10d' } }],
 ];
 

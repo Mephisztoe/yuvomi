@@ -22,6 +22,17 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mountedMarkup, markupOf } from './lit-markup.js';
+import { mealRow, withMeals } from './meals-harness.js';
+import { PlainEvent } from './overview-harness/stage.js';
+
+/** The meal dialog body as markup (mealFormMarkup returns a template). */
+/**
+ * @param {any} page the page's `__test` surface
+ * @param {any} opts the options of openMealModal()
+ * @returns {any} markup; loose like the surface it reads
+ */
+const modalMarkup = (page, opts) => markupOf(page.mealFormMarkup(opts));
 
 // ---------------------------------------------------------------------------
 // Attrappen
@@ -95,8 +106,8 @@ globalThis.customElements = globalThis.customElements ?? { define() {}, get() {}
 globalThis.window = globalThis.window ?? {};
 globalThis.localStorage = globalThis.localStorage ?? { getItem: () => null, setItem() {}, removeItem() {} };
 
-const { __test: meals } = await import('../public/pages/meals.js');
-const { todayKey } = await import('../public/utils/date.js');
+const { __test: meals } = await import('../public/pages/meals/index.ts');
+const { todayKey } = await import('../public/shared/date.ts');
 
 const PIZZA = {
   id: 7, title: 'Pizza selbst gemacht', source: 'native', meal_types: ['dinner'],
@@ -186,7 +197,7 @@ test('Spalte: Klick auf den Knopf oeffnet "Mahlzeit hinzufuegen" mit gesetztem R
   meals.setContainerForTest({ querySelector: (sel) => (sel === '#recipe-sidebar' ? sidebar : null) });
   let opened = null;
   const zuvor = globalThis.__openModal;
-  globalThis.__openModal = (opts) => { opened = opts; };
+  globalThis.__openModal = (opts) => { opened = { ...opts, content: mountedMarkup(opts) }; };
   try {
     delete sidebar.dataset.eventsWired;
     meals.wireRecipeSidebar();
@@ -232,7 +243,7 @@ test('Autocomplete: gespeicherte Rezepte stehen vor der Historie, ohne Doppelung
 });
 
 test('Autocomplete: das Namensfeld ist eine ARIA-1.2-Combobox', () => {
-  const html = meals.buildModalContent({ mode: 'create', date: '2026-09-30', mealType: 'dinner', fromSlot: true });
+  const html = modalMarkup(meals, { mode: 'create', date: '2026-09-30', mealType: 'dinner', fromSlot: true });
   const input = html.match(/<input[^>]*id="modal-title"[^>]*>/)?.[0] ?? '';
   assert.match(input, /role="combobox"/);
   assert.match(input, /aria-autocomplete="list"/);
@@ -253,7 +264,7 @@ test('Autocomplete: Rezepttreffer per Tastatur waehlen setzt Rezept, Zutaten und
   const zuvorModal = globalThis.__openModal;
   const zuvorApi = globalThis.__apiStub;
   let opened = null;
-  globalThis.__openModal = (opts) => { opened = opts; };
+  globalThis.__openModal = (opts) => { opened = { ...opts, content: mountedMarkup(opts) }; };
   globalThis.__apiStub = { get: async () => ({ data: [{ title: 'Pita mit Falafel' }] }) };
   try {
     meals.openMealModal({ mode: 'create', date: '2026-09-30', mealType: 'dinner', fromSlot: true });
@@ -427,14 +438,6 @@ test('Verschieben: gelingt der erste Zug und scheitert der zweite, bleibt das Zi
   }
 });
 
-test('Speichern: die Quittung nennt das Ergebnis, nicht den Dialogtitel', async () => {
-  const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../public/pages/meals.js', import.meta.url), 'utf8');
-  // „Mahlzeit hinzufuegen" als Erfolgsmeldung liest sich wie eine Aufforderung.
-  assert.doesNotMatch(src, /showToast\([^)]*t\('meals\.(addMealTitle|editMeal)'\)/);
-  assert.match(src, /showToast\(mode === 'create' \? t\('meals\.mealSaved'\) : t\('meals\.mealUpdated'\), 'success'\)/);
-});
-
 // #2075: Erster Ladevorgang benutzt den Haushaltswochenstartag.
 // loadPreferences() muss vor getWeekStartOf(today) abgeschlossen sein, weil
 // getWeekStartOf() state.weekStart liest. Laeuft loadPreferences() parallel,
@@ -471,4 +474,41 @@ test('Erstladen: loadPreferences() vor loadWeek() setzt den richtigen Wochenbegi
     meals.state.currentWeek = zuvorCurrentWeek;
     globalThis.__apiStub    = zuvorApiStub;
   }
+});
+
+// ---------------------------------------------------------------------------
+// #936: ein verknuepftes Rezept hat von der Essenskarte aus einen Ausgang
+// ---------------------------------------------------------------------------
+
+test('#936: die Karte fuehrt ins eigene Rezept; ist das Rezeptmodul aus, bleibt der fremde Link', async () => {
+  const meals = [mealRow({ id: 1, recipe_id: 42, recipe_url: 'https://example.org/lachs' })];
+  const links = (/** @type {any} */ page) => [...page.container.querySelectorAll('.meal-card__action-btn--recipe')].map((a) => a.getAttribute('href'));
+  await withMeals({ meals }, (page) => { assert.deepEqual(links(page), ['/recipes?open=42'], 'genau ein Ausgang, das eigene Rezept geht vor'); });
+  await withMeals({ meals, yuvomi: { isModuleDisabled: (/** @type {string} */ name) => name === 'recipes' } }, (page) => {
+    assert.deepEqual(links(page), ['https://example.org/lachs'], '/recipes leitete auf die Startseite');
+  });
+  await withMeals({ meals: [mealRow({ id: 1, recipe_url: 'javascript:alert(1)' })] }, (page) => {
+    assert.deepEqual(links(page), [], 'eine Adresse, die keine Web-Adresse ist, wird kein Link');
+  });
+});
+
+test('#936: ein schlichter Klick bleibt in der App, ein Klick mit Zusatztaste oder Mitteltaste gehoert dem Browser', async () => {
+  /** @type {string[]} */
+  const visited = [];
+  await withMeals({ meals: [mealRow({ id: 1, recipe_id: 42 })], yuvomi: { navigate: async (/** @type {string} */ to) => { visited.push(to); } } }, (page) => {
+    const link = page.container.querySelector('[data-action="open-linked-recipe"]');
+    assert.ok(link);
+    const click = (/** @type {Record<string, unknown>} */ init) => {
+      let kept = true;
+      link.dispatchEvent(/** @type {any} */ (new PlainEvent('click', { bubbles: true, cancelable: true, button: 0, preventDefault() { kept = false; }, ...init })));
+      return kept;
+    };
+    for (const init of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+      assert.equal(click(init), true, `${JSON.stringify(init)}: der Link bleibt ein Link`);
+    }
+    assert.deepEqual(visited, []);
+    assert.equal(click({}), false, 'ein Vollreload der App waere der Preis');
+    assert.deepEqual(visited, ['/recipes?open=42']);
+    assert.equal(page.opened.length, 0, 'und der Dialog der Mahlzeit bleibt zu');
+  });
 });

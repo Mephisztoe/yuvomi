@@ -17,6 +17,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { markupOf } from './lit-markup.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class HTMLElement extends EventTarget {};
 globalThis.CustomEvent = globalThis.CustomEvent ?? class CustomEvent extends Event {
@@ -36,14 +37,20 @@ globalThis.customElements = {
   get(name) { return defined.get(name); },
 };
 
-await import('../public/components/category-manager.js');
-await import('../public/components/tag-manager.js');
+await import('../public/components/category-manager/index.ts');
+const { groupSection } = await import('../public/components/category-manager/markup.ts');
+const { moveCategory } = await import('../public/components/category-manager/reorder.ts');
+await import('../public/components/tag-manager.ts');
 const CategoryManager = defined.get('yuvomi-category-manager');
 const TagManager = defined.get('yuvomi-tag-manager');
-const { __test: subscriptions } = await import('../public/pages/subscriptions.js');
-const { __test: quickLinks, openQuickLinksManager } = await import('../public/components/quick-links-manager.js');
-const { sortableSet } = await import('../public/utils/sortable.js');
-const { __test: family } = await import('../public/settings/pages/admin-family.js');
+// The test hooks take partial rows and fake nodes on purpose, as they did when the page was untyped JS; the parts themselves are typed.
+const { __test: subscriptions } = /** @type {any} */ (await import('../public/pages/subscriptions/index.ts'));
+// The quick-links manager renders with lit-html since Phase 3, P2: lit-html needs a real DOM
+// (TreeWalker, <template>) and does not load on test/mini-dom.js. Its cases here moved to the
+// browser (test:quick-links-browser, test:component-harness) - see each former case below.
+const { sortableSet } = await import('../public/utils/sortable.ts');
+const { memberRow } = await import('../public/settings/pages/admin-family/members.ts');
+const { inviteRow } = await import('../public/settings/pages/admin-family/invites.ts');
 
 // ---------------------------------------------------------------------------
 // Lesen des Markups
@@ -119,7 +126,7 @@ function categoryManager(cats, opts = {}) {
 
 test('Kategorien: Zeile endet [Mehr][Griff], Umbenennen/Auf/Ab/Loeschen im Menue, Loeschen danger', () => {
   const manager = categoryManager([{ key: 'a', name: 'Lebensmittel' }, { key: 'b', name: 'Wohnen' }, { key: 'c', name: 'Freizeit' }]);
-  const rows = rowsOf(manager._groupSectionHtml({ key: '', labelKey: '' }), 'cat-row');
+  const rows = rowsOf(markupOf(groupSection(manager, { key: '', labelKey: '' })), 'cat-row');
   assert.equal(rows.length, 3);
   rows.forEach((row, i) => {
     const zone = endzone(row);
@@ -140,7 +147,7 @@ test('Kategorien: Zeile endet [Mehr][Griff], Umbenennen/Auf/Ab/Loeschen im Menue
 test('Kategorien: Unterkategorien tragen dieselbe Endzone', () => {
   const manager = categoryManager([{ key: 'a', name: 'Haushalt', type: 'expense', subcategories: [{ key: 's1', name: 'Strom' }, { key: 's2', name: 'Wasser' }] }],
     { supportsSubcategories: true, groups: [{ key: 'expense', labelKey: 'x', subcategories: true }] });
-  const html = manager._groupSectionHtml({ key: 'expense', labelKey: 'x', subcategories: true });
+  const html = markupOf(groupSection(manager, { key: 'expense', labelKey: 'x', subcategories: true }));
   const subRows = rowsOf(html, 'cat-subrow');
   assert.equal(subRows.length, 2);
   for (const row of subRows) {
@@ -159,7 +166,6 @@ test('Kategorien: Unterkategorien tragen dieselbe Endzone', () => {
 function reorderRig(keys) {
   const manager = categoryManager(keys.map((key) => ({ key, name: key.toUpperCase() })));
   manager._renderGroup = () => {};
-  manager._announceMove = () => {};
   const focused = [];
   const rows = new Map();
   for (const key of keys) {
@@ -196,7 +202,7 @@ test('Kategorien: Pfeiltasten am Griff verschieben die Zeile, der Fokus bleibt a
     assert.deepEqual(manager._cats.map((c) => c.key), ['b', 'a']);
     assert.deepEqual(focused, ['b:handle']);
     // Derselbe Schritt aus dem Menue gibt den Fokus an den Mehr-Knopf.
-    const menu = manager._move('b', 1);
+    const menu = moveCategory(manager, 'b', 1);
     await new Promise((r) => setImmediate(r));
     answers[1]();
     await menu;
@@ -245,7 +251,7 @@ test('Kategorien: ein Zug zur Zeit - ein zweiter Schritt waehrend der Anfrage en
 
 test('Tags: Zeile endet [Mehr] ohne Griff, Umbenennen und Entfernen (danger) im Menue', () => {
   const manager = new TagManager();
-  const row = manager._rowMarkup('einkauf', 4, 0);
+  const row = markupOf(manager._rowMarkup('einkauf', 4, 0));
   const zone = endzone(row);
   assertD10(zone, { sortable: false }, 'Tag-Zeile');
   assert.deepEqual(zone, ['more']);
@@ -307,7 +313,7 @@ test('Tags: Escape im Umbenennen bricht nur die Zeile ab, nicht den Dialog', () 
 test('Abos: Zeile endet [Mehr][Griff], Bearbeiten/Auf/Ab/Loeschen im Menue, Loeschen danger', () => {
   const cats = [{ id: 1, name: 'Streaming', color: '#123456' }, { id: 2, name: 'Software', color: '#654321' }];
   for (const [items, kind] of [[cats, 'categories'], [[{ id: 7, name: 'Karte' }, { id: 8, name: 'Konto' }], 'methods']]) {
-    const rows = rowsOf(subscriptions.metadataRows(items, kind).replace(/<li data-id/g, '<li class="meta" data-id'), 'meta');
+    const rows = rowsOf(markupOf(subscriptions.metadataRows(items, kind)).replace(/<li data-id/g, '<li class="meta" data-id'), 'meta');
     assert.equal(rows.length, 2);
     rows.forEach((row, i) => {
       const zone = endzone(row.split('subscriptions-metadata-row__edit')[0]);
@@ -328,7 +334,7 @@ test('Abos: Zeile endet [Mehr][Griff], Bearbeiten/Auf/Ab/Loeschen im Menue, Loes
 });
 
 test('Abos: eine einzelne Zeile hat weder Griff noch Auf/Ab', () => {
-  const [row] = rowsOf(subscriptions.metadataRows([{ id: 1, name: 'Streaming', color: '#123456' }], 'categories').replace(/<li data-id/g, '<li class="meta" data-id'), 'meta');
+  const [row] = rowsOf(markupOf(subscriptions.metadataRows([{ id: 1, name: 'Streaming', color: '#123456' }], 'categories')).replace(/<li data-id/g, '<li class="meta" data-id'), 'meta');
   assert.deepEqual(endzone(row), ['more']);
   assert.deepEqual(menuItems(row).map((x) => x.action), ['meta-edit', 'meta-delete']);
 });
@@ -337,20 +343,8 @@ test('Abos: eine einzelne Zeile hat weder Griff noch Auf/Ab', () => {
 // Schnelllinks-Verwalter
 // ---------------------------------------------------------------------------
 
-test('Schnelllinks: Zeile endet [Bearbeiten][Griff], der Griff ist ein Knopf mit Namen', () => {
-  const link = { id: 3, name: 'Wiki', url: 'https://wiki.example', color: null, icon_name: null, icon_data: null, visibility: 'shared' };
-  const row = quickLinks.listRowHtml(link, true, 2, 3);
-  const zone = endzone(row);
-  assertD10(zone, { sortable: true }, 'Schnelllink');
-  assert.deepEqual(zone, ['action', 'handle']);
-  assert.match(handleTag(row), /data-sortable-handle/);
-  assert.doesNotMatch(handleTag(row), /aria-hidden/);
-  assert.match(handleTag(row), /aria-label="shopping\.reorderHandle\{&quot;name&quot;:&quot;Wiki&quot;\}, shopping\.reorderPosition\{&quot;index&quot;:2,&quot;total&quot;:3\}"/);
-  // Eine fremde Kachel: keine Handlung, der Griff bleibt (die Reihe gehoert dem Haushalt).
-  assert.deepEqual(endzone(quickLinks.listRowHtml(link, false, 1, 3)), ['handle']);
-  // Eine Kachel allein hat keine Reihenfolge.
-  assert.deepEqual(endzone(quickLinks.listRowHtml(link, true, 1, 1)), ['action']);
-});
+// Schnelllinks: [Bearbeiten][Griff] - held in the browser since Phase 3, P2
+// (test:component-harness, "the row ends [edit][handle] ...").
 
 // ---------------------------------------------------------------------------
 // Familie (Mitglieder, Einladungen)
@@ -362,38 +356,43 @@ const member = (id, name, extra = {}) => ({
 });
 
 test('Familie: Mitgliedszeile endet [Mehr][Griff], der Zeilentipp bearbeitet, Entfernen danger im Menue (R22 D13)', () => {
-  const row = family.memberHtml(member(2, 'Zoe', { birth_date: '2010-04-05', phone: '0170 1', email: 'z@x.de' }), 1, { orderable: true, aligned: true });
+  const row = markupOf(memberRow(member(2, 'Zoe', { birth_date: '2010-04-05', phone: '0170 1', email: 'z@x.de' }), 1, { orderable: true, aligned: true }));
   const zone = endzone(row);
   assertD10(zone, { sortable: true }, 'Mitglied');
   assert.deepEqual(zone, ['more', 'handle'], 'kein Stift neben Mehr und Griff');
   // Der Name ist der Knopf der Zeile: er traegt Bearbeiten, seine Flaeche deckt die Zeile (settings.css).
-  assert.match(row, /<button type="button" class="settings-member__name settings-member__open" data-edit-user="2" data-member-name aria-label="[^"]*Zoe[^"]*">Zoe<\/button>/);
+  assert.match(row, /<button type="button" class="settings-member__name settings-member__open" data-member-name data-edit-user="2" aria-label="[^"]*Zoe[^"]*">Zoe<\/button>/);
   assert.doesNotMatch(row, /edit-2|pencil/, 'kein Stift-Zeichen');
   // Der Geburtstag steht nicht in der Zeile, Telefon und Adresse schon.
   assert.doesNotMatch(row, /05\.04|2010|memberBirthday/);
   assert.match(row, /z@x\.de/);
   const items = menuItems(row);
-  assert.deepEqual(items.map((x) => x.action), ['remove-member']);
-  assert.ok(items[0].danger);
-  assert.match(items[0].tag, /data-delete-user="2"/);
+  assert.deepEqual(items.map((x) => x.action), ['reset-member-layout', 'remove-member']);
+  assert.ok(!items[0].danger);
+  assert.match(items[0].tag, /data-reset-layout="2"/);
   assert.match(items[0].tag, /data-name="Zoe"/);
+  assert.ok(items[1].danger);
+  assert.match(items[1].tag, /data-delete-user="2"/);
+  assert.match(items[1].tag, /data-name="Zoe"/);
   assert.doesNotMatch(row, /row-action--danger/);
 });
 
-test('Familie: die eigene Zeile haelt den Platz des Mehr-Knopfs frei, der Griff bleibt zuletzt', () => {
-  const row = family.memberHtml(member(1, 'Mara', { role: 'admin' }), 1, { orderable: true, aligned: true });
-  assert.deepEqual(endzone(row), ['handle']);
+test('Familie: die eigene Zeile hat Layout zuruecksetzen im Mehr-Menue, der Griff bleibt zuletzt', () => {
+  const row = markupOf(memberRow(member(1, 'Mara', { role: 'admin' }), 1, { orderable: true, aligned: true }));
+  assert.deepEqual(endzone(row), ['more', 'handle']);
+  assert.deepEqual(menuItems(row).map((x) => x.action), ['reset-member-layout']);
   assert.match(row, /data-edit-user="1"/, 'auch die eigene Zeile oeffnet per Tipp');
-  assert.ok(row.indexOf('settings-member__slot') < row.indexOf('settings-member__drag'), 'der freie Platz steht vor dem Griff');
-  // Ehemalig: kein Bearbeiten, der Platzhalter des Griffs am Ende.
-  const former = family.memberHtml(member(3, 'Alt', { deactivated_at: '2026-01-01T00:00:00Z' }), 1, { orderable: false, aligned: true });
+  assert.ok(row.indexOf('popover-menu__trigger') < row.indexOf('settings-member__drag'), 'das Mehr-Menue steht vor dem Griff');
+  // Ehemalig: kein Bearbeiten, kein Layout-Zuruecksetzen, aber Reaktivieren und Entfernen, der Platzhalter des Griffs am Ende.
+  const former = markupOf(memberRow(member(3, 'Alt', { deactivated_at: '2026-01-01T00:00:00Z' }), 1, { orderable: false, aligned: true }));
   assert.deepEqual(endzone(former), ['more']);
+  assert.deepEqual(menuItems(former).map((x) => x.action), ['reactivate-member', 'remove-member']);
   assert.doesNotMatch(former, /data-edit-user/, 'Ehemalige lassen sich nicht bearbeiten');
   assert.ok(former.indexOf('popover-menu__trigger') < former.indexOf('settings-member__drag--none'));
 });
 
 test('Familie: Einladung widerrufen steht im Mehr-Menue (danger)', () => {
-  const row = family.inviteHtml({ id: 9, display_name: 'Oma', family_role: 'other', role: 'member', expires_at: '2026-12-01T00:00:00Z' });
+  const row = markupOf(inviteRow({ id: 9, display_name: 'Oma', family_role: 'other', role: 'member', expires_at: '2026-12-01T00:00:00Z' }));
   assert.deepEqual(endzone(row), ['more']);
   const items = menuItems(row);
   assert.deepEqual(items.map((x) => x.action), ['revoke-invite']);
@@ -406,7 +405,7 @@ test('Familie: Einladung widerrufen steht im Mehr-Menue (danger)', () => {
 // ---------------------------------------------------------------------------
 
 test('sortableSet: clear() gibt alle frei, eine nach dem Schliessen fertige Instanz stirbt sofort', async () => {
-  assert.equal(typeof sortableSet, 'function', 'utils/sortable.js exportiert sortableSet');
+  assert.equal(typeof sortableSet, 'function', 'utils/sortable.ts exportiert sortableSet');
   const destroyed = [];
   let release;
   const late = new Promise((r) => { release = r; });
@@ -429,27 +428,69 @@ test('sortableSet: clear() gibt alle frei, eine nach dem Schliessen fertige Inst
   assert.equal(destroyed.at(-1), 'weg');
 });
 
-test('Abos und Schnelllinks: der Verwalten-Dialog gibt seine Sortable-Instanzen beim Schliessen und Neuaufbau frei', async () => {
+test('Abos: der Verwalten-Dialog gibt seine Sortable-Instanzen beim Schliessen und Neuaufbau frei', async () => {
+  /** @type {any[]} */
   const opened = [];
   globalThis.__openModal = (opts) => { opened.push(opts); };
   globalThis.__apiStub = { get: async () => ({ data: [] }) };
   try {
     subscriptions.openMetadataModal();
-    await openQuickLinksManager();
   } finally {
     delete globalThis.__openModal;
     delete globalThis.__apiStub;
   }
-  assert.equal(opened.length, 2, 'beide Dialoge gehen auf');
+  assert.equal(opened.length, 1, 'der Dialog geht auf');
   for (const opts of opened) assert.equal(typeof opts.onClose, 'function', `${opts.title}: kein onClose, die Instanzen verwaisen`);
-  const { readFileSync } = await import('node:fs');
-  for (const [file, name] of [['../public/pages/subscriptions.js', 'metaSortables'], ['../public/components/quick-links-manager.js', 'manageSortables']]) {
-    const src = readFileSync(new URL(file, import.meta.url), 'utf8');
-    assert.match(src, new RegExp(`onClose: \\(\\) => ${name}\\.clear\\(\\)`), `${file}: onClose gibt frei`);
-    assert.match(src, new RegExp(`${name}\\.clear\\(\\);\\n\\s*(?:for |${name}\\.add)`), `${file}: der Neuaufbau gibt erst frei`);
-    assert.doesNotMatch(src, /\bmakeSortable\(/, `${file}: keine Instanz am Merker vorbei`);
+  // The quick-links manager is held by behaviour since Phase 3, P1 (test:quick-links-browser,
+  // "sortable: a rebuilt manager frees the instance of the old list ..."), and since P2 it
+  // does not load here at all (lit-html needs a real DOM). The subscriptions manager is held
+  // by behaviour since subscriptions PR 3: the loader's sortableSet writes 'add' and 'clear'
+  // in their order (globalThis.__sortableSetLog), makeSortable writes each instance it makes
+  // (globalThis.__sortableCalls).
+  const [{ onClose, onSave }] = opened;
+  /** @type {string[]} */
+  const log = [];
+  /** @type {{ el: { id: string } }[]} */
+  const made = [];
+  const hooks = /** @type {any} */ (globalThis);
+  hooks.__sortableSetLog = log;
+  hooks.__sortableCalls = made;
+  try {
+    onClose();
+    assert.deepEqual(log, ['clear'], 'onClose gibt die Instanzen frei');
+    log.length = 0;
+    // Two drawn rebuilds: each frees the instances of the one before it, before it adds.
+    onSave(metadataPanel());
+    onSave(metadataPanel());
+    assert.deepEqual(log, ['clear', 'add', 'add', 'clear', 'add', 'add'], 'der Neuaufbau gibt erst frei, dann legt er an');
+    await new Promise((resolve) => setTimeout(resolve, 0)); // a lazy instance past the set shows up too
+    assert.equal(made.length, 4, 'jede Instanz geht durch den Merker, keine an ihm vorbei');
+    assert.deepEqual(made.map(({ el }) => el.id),
+      ['subscription-category-list', 'subscription-method-list', 'subscription-category-list', 'subscription-method-list']);
+  } finally {
+    delete hooks.__sortableSetLog;
+    delete hooks.__sortableCalls;
   }
 });
+
+/**
+ * The panel of the subscriptions manager as onSave() wires it: an element for every selector,
+ * and the two lists with two rows each, so both get a sortable instance (fewer than two rows
+ * get none). lit-html does not draw on test/mini-dom.js, so the panel is a stand-in.
+ */
+function metadataPanel() {
+  /** @param {string} [id] @returns {any} */
+  const element = (id = '') => ({
+    id, value: '', hidden: false, dataset: {}, children: [], isConnected: true,
+    addEventListener() {}, removeEventListener() {},
+    querySelector: () => element(), querySelectorAll: () => [], closest: () => element(),
+  });
+  const lists = ['subscription-category-list', 'subscription-method-list'].map((id) => ({ ...element(id), children: [element(), element()] }));
+  return {
+    ...element('panel'),
+    querySelectorAll: (/** @type {string} */ selector) => (selector === '#subscription-category-list, #subscription-method-list' ? lists : []),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Ein Zug, der nicht gespeichert werden kann, nimmt sich zurueck (Codex an #2177)
@@ -477,8 +518,8 @@ function fakeList(ids, extra = {}) {
 }
 
 test('restoreOrder: haengt die Zeilen in die gespeicherte Folge zurueck', async () => {
-  const { restoreOrder } = await import('../public/utils/sortable.js');
-  assert.equal(typeof restoreOrder, 'function', 'utils/sortable.js exportiert restoreOrder');
+  const { restoreOrder } = await import('../public/utils/sortable.ts');
+  assert.equal(typeof restoreOrder, 'function', 'utils/sortable.ts exportiert restoreOrder');
   const list = fakeList([2, 1, 3]);
   restoreOrder(list, [1, 2, 3], (row) => row.dataset.id);
   assert.deepEqual(list.order(), ['1', '2', '3']);
@@ -556,92 +597,25 @@ test('Abos: die Sperre gilt je Liste - ein Zahlungsart-Zug neben einem haengende
   }
 });
 
-test('Schnelllinks: scheitert das Speichern eines Schritts, steht wieder die gespeicherte Reihenfolge da', { timeout: 5000 }, async () => {
-  const items = [{ id: 1, name: 'A', url: 'https://a.example' }, { id: 2, name: 'B', url: 'https://b.example' }];
-  let onKeydown = null;
-  const list = fakeList([1, 2], {
-    addEventListener: (type, fn) => { if (type === 'keydown') onKeydown = fn; },
-    querySelectorAll() { return [...this.children]; },
-  });
-  for (const row of list.children) {
-    row.querySelector = () => null;
-    row.handle = { focus() {}, closest: (sel) => (sel === '[data-sortable-handle]' ? row.handle : row) };
-    row.closest = () => row;
-  }
-  // nextElementSibling/previousElementSibling aus der Folge der Liste.
-  for (const row of list.children) {
-    Object.defineProperty(row, 'nextElementSibling', { get: () => list.children[list.children.indexOf(row) + 1] ?? null });
-    Object.defineProperty(row, 'previousElementSibling', { get: () => list.children[list.children.indexOf(row) - 1] ?? null });
-  }
-  const el = () => ({ addEventListener() {} });
-  const panel = { querySelector: (sel) => (sel === '#quick-link-manage-list' ? list : el()), querySelectorAll: () => [] };
-  let failed;
-  const done = new Promise((r) => { failed = r; });
-  globalThis.__openModal = (opts) => opts.onSave(panel);
-  globalThis.__apiStub = {
-    get: async () => ({ data: items }),
-    put: async () => { failed(); throw new Error('offline'); },
-  };
-  try {
-    await openQuickLinksManager();
-    assert.ok(onKeydown, 'der Tastaturpfad ist verdrahtet');
-    const first = list.children[0];
-    onKeydown({ key: 'ArrowDown', target: first.handle, preventDefault() {} });
-    assert.deepEqual(list.order(), ['2', '1'], 'der Schritt haengt die Zeile sofort um');
-    await done;
-    await new Promise((r) => setImmediate(r));
-    assert.deepEqual(list.order(), ['1', '2'], 'nach dem Fehlschlag zurueck auf den Stand des Servers');
-  } finally {
-    delete globalThis.__openModal;
-    delete globalThis.__apiStub;
-  }
-});
+// Schnelllinks: a refused move goes back - held in the browser since Phase 3, P2
+// (test:quick-links-browser, "reorder refused: ...").
 
-test('Schnelllinks: ein Zug zur Zeit - scheitert der erste, steht kein zweiter gespeichert neben der Anzeige (Codex an #2177)', { timeout: 5000 }, async () => {
-  const items = [{ id: 1, name: 'A', url: 'https://a.example' }, { id: 2, name: 'B', url: 'https://b.example' }, { id: 3, name: 'C', url: 'https://c.example' }];
-  let onKeydown = null;
-  const list = fakeList([1, 2, 3], { addEventListener: (type, fn) => { if (type === 'keydown') onKeydown = fn; } });
-  for (const row of list.children) {
-    row.querySelector = () => null;
-    row.handle = { focus() {}, closest: (sel) => (sel === '[data-sortable-handle]' ? row.handle : row) };
-    row.closest = () => row;
-    Object.defineProperty(row, 'nextElementSibling', { get: () => list.children[list.children.indexOf(row) + 1] ?? null });
-    Object.defineProperty(row, 'previousElementSibling', { get: () => list.children[list.children.indexOf(row) - 1] ?? null });
-  }
-  const el = () => ({ addEventListener() {} });
-  const panel = { querySelector: (sel) => (sel === '#quick-link-manage-list' ? list : el()), querySelectorAll: () => [] };
-  const answers = [];
-  const sent = [];
-  globalThis.__openModal = (opts) => opts.onSave(panel);
-  globalThis.__apiStub = {
-    get: async () => ({ data: items }),
-    put: (_path, body) => new Promise((resolve, reject) => { sent.push(body.ids.join(',')); answers.push({ ok: () => resolve({ data: true }), fail: () => reject(new Error('offline')) }); }),
-  };
-  try {
-    await openQuickLinksManager();
-    const [a, , c] = list.children;
-    onKeydown({ key: 'ArrowDown', target: a.handle, preventDefault() {} });
-    onKeydown({ key: 'ArrowUp', target: c.handle, preventDefault() {} });
-    await new Promise((r) => setImmediate(r));
-    assert.deepEqual(sent, ['2,1,3'], 'der zweite Schritt waehrend der Anfrage entfaellt');
-    answers[0].fail();
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-    assert.deepEqual(list.order(), ['1', '2', '3'], 'angezeigt ist, was gespeichert ist');
-  } finally {
-    delete globalThis.__openModal;
-    delete globalThis.__apiStub;
-  }
-});
+// Schnelllinks: one move at a time - held in the browser since Phase 3, P2
+// (test:quick-links-browser, "reorder: one move at a time ...").
 
 // ---------------------------------------------------------------------------
 // Einstellungen > Navigation: Reihenfolge der Module (#2180)
 // ---------------------------------------------------------------------------
 
-const navigation = await import('../public/settings/pages/modules-navigation.js');
+const navRows = await import('../public/settings/pages/modules-navigation/rows.ts');
+const { groupRows } = await import('../public/settings/pages/modules-navigation/view.ts');
 
+/** Die Zeilen einer Gruppe als Markup, wie das Blatt sie zeichnet. @param {any[]} rows */
+const sectionRowsHtml = (rows) => markupOf(groupRows(rows, { rows, mobile: [], busyId: null, savingPlaces: false }));
+
+/** @returns {any} */
 function navRow(id, label, extra = {}) {
-  return { type: 'built-in', id, orderId: id, section: 'plan', label, icon: 'calendar', enabled: true, hidden: false, locked: false, sortable: true, ...extra };
+  return { type: 'built-in', id, orderId: id, section: 1, label, icon: 'calendar', enabled: true, hidden: false, locked: false, sortable: true, ...extra };
 }
 
 /** Jede `<div class="settings-module-row ...">` bis zur naechsten ist eine Zeile. */
@@ -661,7 +635,7 @@ function navEndzone(row) {
 }
 
 test('Navigation: Zeile endet [Ausblenden][Mehr][Griff], kein sichtbares Auf/Ab-Paar mehr (#2180)', () => {
-  const html = navigation.__test.sectionRowsHtml([
+  const html = sectionRowsHtml([
     navRow('dashboard', 'Uebersicht', { locked: true, sortable: false }),
     navRow('calendar', 'Kalender'),
     navRow('tasks', 'Aufgaben'),
@@ -692,14 +666,14 @@ test('Navigation: Zeile endet [Ausblenden][Mehr][Griff], kein sichtbares Auf/Ab-
 });
 
 test('Navigation: allein in der Gruppe - weder Griff noch Menue, aber der Platz bleibt (Augen in einer Spur)', () => {
-  const [row] = navRowsOf(navigation.__test.sectionRowsHtml([navRow('budget', 'Budget')]));
+  const [row] = navRowsOf(sectionRowsHtml([navRow('budget', 'Budget')]));
   assert.deepEqual(navEndzone(row), ['action']);
   assert.equal(menuItems(row).length, 0);
   assert.equal((row.match(/settings-module-row__slot/g) || []).length, 2, 'Platzhalter fuer Mehr und Griff');
 });
 
 test('Navigation: ein Drittmodul ohne Ausblenden endet [Mehr][Griff]', () => {
-  const html = navigation.__test.sectionRowsHtml([
+  const html = sectionRowsHtml([
     navRow('third-party-a', 'Alpha', { type: 'third-party', status: 'x', accent: '' }),
     navRow('third-party-b', 'Beta', { type: 'third-party', status: 'x', accent: '' }),
   ]);
@@ -708,133 +682,21 @@ test('Navigation: ein Drittmodul ohne Ausblenden endet [Mehr][Griff]', () => {
   for (const row of rows) assert.deepEqual(navEndzone(row), ['more', 'handle']);
 });
 
-/** Eine Gruppe aus Attrappen: Zeilen mit Griff, Mehr-Knopf und den zwei Menue-Eintraegen. */
-function navRig(ids, { locked = [] } = {}) {
-  const focused = [];
-  const list = {
-    children: [],
-    appendChild(row) { this.remove(row); this.children.push(row); row.parentElement = this; return row; },
-    insertBefore(row, ref) {
-      this.remove(row);
-      const at = this.children.indexOf(ref);
-      this.children.splice(at < 0 ? this.children.length : at, 0, row);
-      row.parentElement = this;
-      return row;
-    },
-    remove(row) { const i = this.children.indexOf(row); if (i >= 0) this.children.splice(i, 1); },
-    order() { return this.children.map((row) => row.dataset.moduleRowId); },
-  };
-  const rows = new Map();
-  for (const id of [...locked, ...ids]) {
-    const row = { dataset: { moduleRowId: id }, querySelector: () => null };
-    if (!locked.includes(id)) {
-      row.dataset.moduleOrderId = id;
-      row.dataset.moduleName = id.toUpperCase();
-      const parts = {
-        handle: { focus: () => focused.push(`${id}:handle`), setAttribute(name, value) { this[name] = value; } },
-        more: { focus: () => focused.push(`${id}:more`) },
-        up: { dataset: { action: 'module-move-up' }, disabled: false },
-        down: { dataset: { action: 'module-move-down' }, disabled: false },
-      };
-      parts.handle.closest = (sel) => (sel === '[data-module-handle]' ? parts.handle : row);
-      parts.up.closest = () => row;
-      parts.down.closest = () => row;
-      row.querySelector = (sel) => ({
-        '[data-module-handle]': parts.handle,
-        '.row-action--more': parts.more,
-        '[data-action="module-move-up"]': parts.up,
-        '[data-action="module-move-down"]': parts.down,
-      })[sel] ?? null;
-      row.parts = parts;
-    }
-    list.appendChild(row);
-    rows.set(id, row);
+// Pfeiltasten, Mehr-Menue, Fokus, ein Speichern zur Zeit und der Rueckfall bei einem Fehler:
+// test:settings-module-lists-browser. Hier die Rechnung dahinter.
+test('Navigation: ein Schritt bleibt in seiner Gruppe und geht nie ueber eine gesperrte Zeile hinweg (#2180)', () => {
+  const rows = [
+    navRow('dashboard', 'Uebersicht', { locked: true, sortable: false }),
+    navRow('budget', 'Budget', { section: 2 }),
+    ...['calendar', 'tasks', 'notes'].map((id) => navRow(id, id)),
+  ];
+  const order = (/** @type {any[]} */ list) => list.map((row) => row.id);
+  assert.deepEqual(order(navRows.stepRow(rows, 'tasks', -1)), ['dashboard', 'budget', 'tasks', 'calendar', 'notes']);
+  assert.deepEqual(order(navRows.stepRow(rows, 'calendar', 1)), ['dashboard', 'budget', 'tasks', 'calendar', 'notes']);
+  for (const [id, delta] of /** @type {Array<[string, number]>} */ ([['calendar', -1], ['notes', 1], ['budget', 1], ['dashboard', 1], ['gone', 1]])) {
+    assert.equal(navRows.stepRow(rows, id, delta), rows, `${id}: kein Zug, also auch kein Speichern`);
   }
-  const answers = [];
-  const lock = { saving: false, queued: false };
-  const toasts = [];
-  const drained = [];
-  const reorder = navigation.createModuleReorder({
-    save: () => new Promise((resolve, reject) => { answers.push({ order: list.order().join(','), ok: resolve, fail: () => reject(new Error('offline')) }); }),
-    lock,
-    notify: (ok) => toasts.push(ok),
-    afterSave: async () => {
-      if (!lock.queued) return;
-      lock.queued = false;
-      drained.push({ order: list.order().join(','), saving: lock.saving });
-    },
-  });
-  reorder.adopt(list);
-  const press = (id, key) => reorder.onKeydown({ key, target: rows.get(id).parts.handle, preventDefault() {} });
-  const pick = (id, which) => {
-    const item = rows.get(id).parts[which];
-    return reorder.onClick({ target: { closest: () => item } });
-  };
-  return { list, rows, reorder, focused, answers, lock, toasts, drained, press, pick };
-}
-
-test('Navigation: Pfeiltaste am Griff verschiebt die Zeile, der Fokus bleibt auf dem Griff, Labels ziehen nach', { timeout: 5000 }, async () => {
-  const { list, rows, focused, answers, toasts, press } = navRig(['calendar', 'tasks', 'notes'], { locked: ['dashboard'] });
-  const run = press('tasks', 'ArrowUp');
-  assert.deepEqual(list.order(), ['dashboard', 'tasks', 'calendar', 'notes'], 'nie ueber die gesperrte Zeile hinweg');
-  assert.deepEqual(focused, ['tasks:handle']);
-  assert.equal(answers.length, 1);
-  assert.equal(answers[0].order, 'dashboard,tasks,calendar,notes');
-  answers[0].ok();
-  assert.equal(await run, true);
-  assert.deepEqual(toasts, [true]);
-  assert.match(rows.get('tasks').parts.handle['aria-label'], /reorderPosition\{"index":1,"total":3\}/);
-  assert.equal(rows.get('tasks').parts.up.disabled, true, 'oben angekommen: Nach oben gesperrt');
-  assert.equal(rows.get('calendar').parts.up.disabled, false);
-  // Am oberen Rand passiert nichts, keine Anfrage.
-  assert.equal(press('tasks', 'ArrowUp'), null);
-  assert.equal(answers.length, 1);
-});
-
-test('Navigation: Nach unten aus dem Mehr-Menue gibt den Fokus an den Mehr-Knopf der Zeile', { timeout: 5000 }, async () => {
-  const { list, focused, answers, pick } = navRig(['calendar', 'tasks']);
-  const run = pick('calendar', 'down');
-  assert.deepEqual(list.order(), ['tasks', 'calendar']);
-  assert.deepEqual(focused, ['calendar:more']);
-  answers[0].ok();
-  assert.equal(await run, true);
-});
-
-test('Navigation: ein Zug zur Zeit - waehrend des Speicherns entfaellt ein Schritt, ein Zug per Ziehen wird zurueckgenommen', { timeout: 5000 }, async () => {
-  const { list, rows, answers, press, reorder } = navRig(['a', 'b', 'c']);
-  const first = press('a', 'ArrowDown');
-  assert.deepEqual(list.order(), ['b', 'a', 'c']);
-  assert.equal(press('c', 'ArrowUp'), null, 'der zweite Schritt startet nicht');
-  assert.deepEqual(list.order(), ['b', 'a', 'c']);
-  // Waehrenddessen zieht jemand c nach oben (SortableJS haengt vor onEnd um).
-  list.insertBefore(rows.get('c'), rows.get('b'));
-  assert.equal(await reorder.persist(list), null);
-  assert.deepEqual(list.order(), ['b', 'a', 'c'], 'zurueck auf die Folge, die gerade speichert');
-  assert.equal(answers.length, 1, 'kein zweiter Schreibversuch');
-  answers[0].ok();
-  assert.equal(await first, true);
-});
-
-test('Navigation: scheitert das Speichern, steht wieder die gespeicherte Reihenfolge da', { timeout: 5000 }, async () => {
-  const { list, rows, answers, toasts, press, lock } = navRig(['a', 'b', 'c']);
-  const run = press('c', 'ArrowUp');
-  assert.deepEqual(list.order(), ['a', 'c', 'b']);
-  answers[0].fail();
-  assert.equal(await run, false);
-  assert.deepEqual(list.order(), ['a', 'b', 'c']);
-  assert.deepEqual(toasts, [false]);
-  assert.equal(lock.saving, false, 'die Sperre ist wieder frei');
-  assert.match(rows.get('c').parts.handle['aria-label'], /"index":3/, 'das Label sagt wieder die gespeicherte Position');
-});
-
-test('Navigation: eine waehrend des Sortierens gemerkte Ausblendung wird auch nach einem Fehlschlag gespeichert', { timeout: 5000 }, async () => {
-  const { list, answers, press, lock, drained } = navRig(['a', 'b', 'c']);
-  const run = press('c', 'ArrowUp');
-  // Waehrend der Sortier-Save laeuft, blendet jemand ein Modul aus: der Ausblende-Weg merkt sich das nur.
-  lock.queued = true;
-  answers[0].fail();
-  assert.equal(await run, false);
-  assert.deepEqual(list.order(), ['a', 'b', 'c']);
-  assert.deepEqual(drained, [{ order: 'a,b,c', saving: false }], 'nachgeholt, mit der gespeicherten Reihenfolge und freier Sperre');
-  assert.equal(lock.queued, false);
+  // Ziehen zaehlt unter den Zeilen der Gruppe, die gesperrte eingeschlossen.
+  assert.deepEqual(order(navRows.moveRow(rows, 1, 3, 1)), ['dashboard', 'budget', 'notes', 'calendar', 'tasks']);
+  assert.deepEqual(navRows.shownOrder(rows), ['calendar', 'tasks', 'notes', 'budget'], 'gespeichert wird ohne die gesperrte');
 });

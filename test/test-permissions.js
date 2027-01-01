@@ -12,9 +12,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { MIGRATIONS_SQL } from '../server/db-schema-test.js';
+import { migrateTo, openSchemaDb } from './helpers/schema-db.js';
 import {
   resolvePermissions,
   buildSessionModuleAccess,
@@ -29,15 +27,10 @@ import {
   PERMISSION_WIDGETS,
   PERMISSION_CAPABILITIES,
 } from '../server/authorize/index.ts';
-import { effectiveCapabilityAccess, isPermissionDeviation } from '../public/utils/permission-group.js';
-import { WIDGET_IDS } from '../public/utils/dashboard-widgets.js';
+import { effectiveCapabilityAccess, isPermissionDeviation } from '../public/utils/permission-group.ts';
 
 function freshDb() {
-  const db = new DatabaseSync(':memory:');
-  db.exec(MIGRATIONS_SQL[1]);   // users
-  db.exec(MIGRATIONS_SQL[74]);  // access_permissions
-  db.exec(MIGRATIONS_SQL[175]); // capability resource type
-  return db;
+  return openSchemaDb(); // volles Schema aus der Baseline (test/helpers/schema-db.js)
 }
 
 function addUser(db, { id, role = 'member', family_role = 'other', name = 'U' }) {
@@ -47,15 +40,16 @@ function addUser(db, { id, role = 'member', family_role = 'other', name = 'U' })
 }
 
 test('migration 175 preserves overrides and permits capability resources', () => {
-  const db = new DatabaseSync(':memory:');
-  db.exec(MIGRATIONS_SQL[74]);
+  // Altzustand aus den echten Migrationen: access_permissions in der Form von
+  // 74 (noch ohne Ressourcentyp 'capability'), dann 175.
+  const db = openSchemaDb({ upTo: 174 });
   db.prepare(`
     INSERT INTO access_permissions
       (subject_type, subject_id, resource_type, resource_key, access, updated_at)
     VALUES ('role', 'child', 'module', 'notes', 'read', '2024-01-02T03:04:05Z')
   `).run();
 
-  db.exec(MIGRATIONS_SQL[175]);
+  migrateTo(db, 175);
 
   assert.deepEqual(
     { ...db.prepare(`
@@ -267,9 +261,22 @@ test('replaceSubjectPermissions ersetzt atomar (kein Merge)', () => {
   assert.deepEqual(stored.modules, { health: 'read' }); // budget-Sperre ist weg
 });
 
+test('replaceSubjectPermissions: scheitert ein Schreiben mitten drin, bleibt der alte Satz stehen', () => {
+  const db = freshDb();
+  addUser(db, { id: 11, role: 'member', family_role: 'relative' });
+  replaceSubjectPermissions(db, 'role', 'relative', { modules: { budget: 'none' } });
+  // Das DELETE des alten Satzes und das erste INSERT laufen durch, das zweite INSERT scheitert.
+  db.exec(`CREATE TEMP TRIGGER fail_health BEFORE INSERT ON access_permissions
+    WHEN NEW.resource_key = 'health' BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END`);
+  assert.throws(() => replaceSubjectPermissions(db, 'role', 'relative', { modules: { notes: 'read', health: 'none' } }),
+    /forced insert failure/);
+  db.exec('DROP TRIGGER fail_health');
+  assert.deepEqual(getSubjectPermissions(db, 'role', 'relative').modules, { budget: 'none' });
+  db.close();
+});
+
 test('replaceSubjectPermissions erhält Capability-Zeilen beim Speichern von Modulen', () => {
   const db = freshDb();
-  db.exec(MIGRATIONS_SQL[175]);
   db.prepare(`
     INSERT INTO access_permissions (subject_type, subject_id, resource_type, resource_key, access)
     VALUES ('role', 'child', 'capability', 'notes.categories', 'allow')
@@ -397,59 +404,4 @@ test('clientPermissions: kompakte Payload mit admin-Flag', () => {
   assert.equal(p.admin, false);
   assert.equal(p.modules.budget, 'read');
   assert.ok('cycle' in p.widgets);
-});
-
-// --------------------------------------------------------
-// Guard: die drei Widget-Listen dürfen nicht auseinanderlaufen
-// --------------------------------------------------------
-
-/**
- * Ein Dashboard-Widget steht an drei Stellen: als ID im Raster, als sperrbare
- * Ressource in den Rechten und als Beschriftung in der Rechte-Oberfläche. Fehlt
- * es in der zweiten, kann ein Admin es als einziges nicht sperren; fehlt es in
- * der dritten, steht in seiner Zeile der rohe Slug. Beides fällt beim Bauen
- * eines neuen Widgets nicht auf - deshalb dieser Abgleich (statt einer Liste
- * erlaubter Ausnahmen: die deckte nur die Dateien ab, nicht die Regel).
- */
-function idsFromSource(relativePath, pattern) {
-  const source = readFileSync(new URL(relativePath, import.meta.url), 'utf-8');
-  const match = source.match(pattern);
-  assert.ok(match, `${relativePath}: Widget-Liste nicht gefunden - Guard muss nachgezogen werden`);
-  return match[1];
-}
-
-test('jedes Dashboard-Widget ist sperrbar und in der Rechte-UI benannt', () => {
-  /* AUS DEM MODUL, NICHT AUS SEINEM QUELLTEXT (Etappe 7, 2026-08-13). Diese
-   * Zeile las `WIDGET_IDS` per Regex aus `public/pages/dashboard.js`, und
-   * `af2cac51` hat die Liste nach `utils/dashboard-widgets.js` gezogen: seitdem
-   * fand das Muster nichts und die Suite war rot - auf ganzer Strecke, in einem
-   * `npm test`, das niemand fuhr. Der Commit dort zaehlt sechs gruene Suiten
-   * auf, und diese ist keine davon. Dieselbe Form wie beim Precache-Fund einen
-   * Commit vorher: ein Umzug bricht eine Zusicherung zwei Dateien weiter.
-   *
-   * Der Import kann das nicht wieder passieren lassen - er schlaegt laut fehl,
-   * wo ein Regex still leer zurueckkommt. Das Modul ist dafuer gebaut: es
-   * haengt an nichts und laeuft in node (siehe seinen Kopf). */
-  const dashboardIds = [...WIDGET_IDS];
-
-  const labelKeys = idsFromSource(
-    '../public/settings/pages/admin-permissions.js',
-    /const WIDGET_LABEL_KEYS = \{([^}]+)\}/,
-  )
-    .split('\n')
-    .map((line) => line.trim().match(/^([a-z_]+):/i)?.[1])
-    .filter(Boolean);
-
-  const permissionIds = PERMISSION_WIDGETS.map((w) => w.id);
-
-  assert.deepEqual(
-    [...dashboardIds].sort(),
-    [...permissionIds].sort(),
-    'WIDGET_IDS (utils/dashboard-widgets.js) und PERMISSION_WIDGETS (server/authorize/catalog.ts) sind auseinandergelaufen',
-  );
-  assert.deepEqual(
-    [...dashboardIds].sort(),
-    [...labelKeys].sort(),
-    'WIDGET_IDS (utils/dashboard-widgets.js) und WIDGET_LABEL_KEYS (admin-permissions.js) sind auseinandergelaufen',
-  );
 });

@@ -78,7 +78,7 @@ export function asksHouseholdAudience(query: AudienceQuery): boolean {
  *
  * DER MASSSTAB IST DIE FLAECHE, nicht die Harmlosigkeit: hier steht, was das
  * Programm, „Wer heute dran ist" und ihre Zeilen LESEN (public/pages/
- * dashboard.js `renderWallSurface`, public/utils/today-sheet.js). Der
+ * dashboard.js `renderWallSurface`, public/utils/today-sheet.ts). Der
  * Wochenstreifen, die Familienkarte und die Zahlen der Kacheln sind
  * Haushaltsdaten und stehen trotzdem nicht hier - die Wand zeichnet sie nicht.
  *
@@ -220,7 +220,7 @@ export function modulesOutsideHouseholdAudience(
 type MealRow = Record<string, unknown>;
 
 /**
- * Displays zeigen nur, was die Wand-Zeile braucht: Datum, Typ, Titel und Koch.
+ * Displays zeigen nur, was die Wand-Zeile braucht: Datum, Typ, Titel, Zeit und Koch.
  * `notes` und `created_by` bleiben zurueck (#1903).
  *
  * Anything that is not a list (a module left out, a failed read) passes unchanged, as
@@ -230,11 +230,36 @@ export function wallMeals(rows: unknown, audience: WallAudience): unknown {
   if (!displayWall(audience) || !Array.isArray(rows)) return rows;
   return rows.map(({
     id, date, meal_type, title, recipe_id, cook_user_id, cook_name, cook_color,
-    recipe_has_image, recipe_has_own_image,
+    start_time, duration_minutes, recipe_has_image, recipe_has_own_image,
   }: MealRow) => ({
     id, date, meal_type, title, recipe_id, cook_user_id, cook_name, cook_color,
+    start_time: start_time ?? null, duration_minutes: duration_minutes ?? null,
     recipe_has_image: recipe_has_image ?? null, recipe_has_own_image: recipe_has_own_image ?? null,
   }));
+}
+
+/** The availability rows of the overview, as far as wallFamilyStatuses() reads them. */
+type FamilyStatusRow = Record<string, unknown>;
+
+/**
+ * Die Wand zeigt den Status nur lesend und ohne Notiz (#1591, Review): eine
+ * Notiz ist Freitext und die Wand steht in einem gemeinsamen Raum.
+ *
+ * ANDERS ALS wallMeals/wallPantryExpiring: nicht `displayWall(audience)`
+ * (beide Achsen), sondern `audience.display` allein. Ein gekoppeltes Display
+ * sieht die Familienkarte auch in seiner PERSOeNLICHEN Abfrage (ohne
+ * `?audience=household`) - die Notiz bleibt trotzdem zurueck, denn das
+ * Geraet haengt im gemeinsamen Raum, nicht bei einer Person. Auf der
+ * Haushaltsfassung selbst erscheint `familyStatuses` ohnehin nie (keine
+ * Zeile in HOUSEHOLD_AUDIENCE_SHOWS): die Wand zeichnet die Familienkarte
+ * nicht.
+ *
+ * Anything that is not a list (a module left out, a failed read) passes unchanged, as
+ * does every answer that is not a display account.
+ */
+export function wallFamilyStatuses(rows: unknown, audience: WallAudience): unknown {
+  if (!audience.display || !Array.isArray(rows)) return rows;
+  return rows.map(({ note: _note, ...rest }: FamilyStatusRow) => rest);
 }
 
 /**

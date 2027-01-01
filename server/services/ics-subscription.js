@@ -2,30 +2,38 @@
  * Modul: ICS-Abonnements
  * Zweck: Fetch, Parsing, CRUD und periodischer Sync für ICS-URL-Kalenderabonnements.
  *        Enthält SSRF-Schutz, ETag-basiertes Conditional Fetching und RRULE-Expansion.
- * Abhängigkeiten: node:dns/promises, server/db.js, server/services/ics-parser.js,
+ * Abhängigkeiten: node:dns/promises, server/utils/db-job.ts, server/services/ics-parser.js,
  *                  server/utils/ssrf.js (zentraler SSRF-Schutz),
  *                  server/utils/http.js (node-nativer Safe-HTTP-Client)
  */
 
+import { parseRRule } from './recurrence.js';
 import { localCalendarIdSql, defaultCalendarId, validateCalendarId, importedEventColor } from './local-calendars.js';
 
-import { runExternalJob } from '../utils/restore-state.js';
+import { runDbJob } from '../utils/db-job.ts';
 import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { createLogger } from '../logger.js';
-import * as db from '../db.js';
+import { withTx } from '../db/tx.ts';
+import { carrySeriesComments } from './event-comments.ts';
 import { assignDefaultToEvent, settlePastInheritedReminders } from './sync-assignment.js';
-import { assigneeFields, readAllDefaultAssignees, readDefaultAssignees, writeDefaultAssignees } from './default-assignees.js';
+import { assigneeFields, readAllDefaultAssignees, readDefaultAssignees, validateAssigneeIds, writeDefaultAssignees } from './default-assignees.js';
 import { setEventAssignments } from './event-assignments.ts';
 import { remindAtCompareKey } from '../utils/reminder-schedule.js';
-import { parseICS, expandRRULE, normalizeRecurrenceOverrides, providerStatusOf } from './ics-parser.js';
+import { DST_SHIFT_MS, parseICS, createExpansionBudget, expandRRULE, IcsLimitError, MAX_ICS_ENTRIES, normalizeRecurrenceOverrides, providerStatusOf, rulePicksWeekday, startKeyDay } from './ics-parser.js';
 import { isBlockedAddress, readPrivateNetworkOptIn, createGuardedLookup, BlockedAddressError } from '../utils/ssrf.js';
 import { safeRequest } from '../utils/http.js';
 import { followInboundStartChange } from './calendar-occurrence-overrides.js';
 import { storeImportedExceptions } from './imported-occurrence-key.js';
-import { isValidTimeZone } from '../utils/timezone.js';
+import { isValidTimeZone, utcToWall } from '../utils/timezone.js';
 
 const log = createLogger('ICS');
+
+/**
+ * Die Verbindung, einmal gelesen am Einstieg der Arbeitseinheit (S-E3): in der
+ * Route oder, fuer den Sync, in runDbJob.
+ * @typedef {ReturnType<typeof import('../db.js').get>} Connection
+ */
 
 const SYNC_WINDOW_PAST_MONTHS   = 6;
 const SYNC_WINDOW_FUTURE_MONTHS = 12;
@@ -54,6 +62,20 @@ function isPrivateNetworkAllowed() {
  */
 function icsFailure(message, code, params) {
   return Object.assign(new Error(message), { code }, params ? { params } : {});
+}
+
+/**
+ * Reads or expands a foreign calendar; one that asks for too much
+ * (IcsLimitError) becomes a case the page can name. Which limit it was, and its
+ * number, stay in the message.
+ * @template T
+ * @param {() => T} read
+ * @returns {T}
+ */
+function withinIcsLimits(read) {
+  try { return read(); } catch (err) {
+    throw err instanceof IcsLimitError ? icsFailure(err.message, 'calendar_ics_too_many_events') : err;
+  }
 }
 
 function normalizeUrl(raw) {
@@ -129,7 +151,7 @@ async function fetchAndParse(urlRaw, etag, lastModified) {
   }
 
   return {
-    events:          parseICS(body),
+    events:          withinIcsLimits(() => parseICS(body, { maxEntries: MAX_ICS_ENTRIES })),
     newEtag:         res.headers.get('etag') || null,
     newLastModified: res.headers.get('last-modified') || null,
     notModified:     false,
@@ -143,13 +165,114 @@ function syncWindow() {
   return { windowStart: past.toISOString().slice(0, 10), windowEnd: future.toISOString().slice(0, 10) };
 }
 
+const SERIES_ROW_KEY = /^(.*__)(\d{4}-\d{2}-\d{2})$/;
+
 /**
+ * Lief der letzte Abgleich, bevor Migration 321 die Rechnung auf Ortstage einfuehrte?
+ * @param {Connection} database
+ * @param {{ last_sync?: string | null }} sub
+ */
+function lastSyncBeforeRepair(database, sub) {
+  const repair = database.prepare('SELECT applied_at FROM schema_migrations WHERE version = 321').get();
+  return !!repair && !!sub.last_sync && Date.parse(sub.last_sync) < Date.parse(repair.applied_at);
+}
+
+/**
+ * ERST DER GLEICHE START, DANN DER SCHLUESSEL (#3145). Die alte Rechnung auf
+ * UTC-Tagen schrieb bei mehreren Wochentagen die Zeile `uid__Dienstag` mit dem
+ * Start von Montagabend. Allein nach dem Schluessel wanderte sie auf Dienstag
+ * und naehme Personen und Erinnerungen mit. Ein Vorkommen uebernimmt deshalb
+ * die Zeile seiner Serie mit demselben Feed-Start und gibt ihr seinen
+ * Schluessel. Die Weite einer Zeitumstellung ist Luft: die alten Zeilen
+ * behielten ueber sie hinweg die UTC-Uhrzeit des DTSTART. Gemessen wird am Feed-Stand,
+ * nicht an dem, was jemand von Hand verschoben hat.
+ *
+ * NUR SOLANGE EINE ZEILE DER ALTEN RECHNUNG IM FENSTER STEHT, also hoechstens
+ * beim ersten Abgleich: ihr Schluessel nennt einen anderen Tag als der Ortstag
+ * ihres Starts. Danach zaehlt allein der Schluessel. Verschiebt der Anbieter die
+ * Uhrzeit, naehme sonst jedes Vorkommen die Zeile seines Nachbarn. Regeln ohne
+ * eigenen Wochentag kommen nie her, ihr Schluessel hat sich nicht geaendert.
+ * Im Winter liegt eine alte Zeile von 00:30 um 23:30 auf dem Tag ihres
+ * Schluessels und verraet sich nicht (#4076): beim ersten Abgleich nach
+ * Migration 321 gilt deshalb jede Serie als alt, deren DTSTART in UTC auf einen
+ * anderen Tag faellt.
+ *
+ * Wer seinen Schluessel an eine andere Zeile abgibt und selbst kein Vorkommen
+ * hat, geht wie jede Zeile, die der Feed nicht mehr kennt; von Hand geaenderte
+ * bleiben unter einem eigenen Schluessel stehen.
+ *
+ * @param {Connection} database
+ * @param {number} subId
+ * @param {Map<string, {tzid: string, occurrences: {uid: string, dtstart: string}[], shifted: boolean}>} series  je `uid__`, `shifted`: DTSTART faellt in UTC auf einen anderen Tag
+ * @param {string} windowStart
+ * @param {boolean} [unrepaired]  der letzte Abgleich lief noch mit der alten Rechnung
+ * @returns {number}  entfernte und umbenannte Zeilen
+ */
+function followSeriesStarts(database, subId, series, windowStart, unrepaired = false) {
+  if (!series.size) return 0;
+  const rowsBySeries = new Map();
+  for (const row of database.prepare(`
+    SELECT id, external_calendar_id AS uid, start_datetime, feed_original, user_modified
+    FROM calendar_events WHERE subscription_id = ?
+  `).all(subId)) {
+    const [, prefix, day] = SERIES_ROW_KEY.exec(row.uid ?? '') ?? [];
+    if (!prefix || !series.has(prefix)) continue;
+    const feedStart = row.feed_original ? JSON.parse(row.feed_original).start_datetime : row.start_datetime;
+    if (!rowsBySeries.has(prefix)) rowsBySeries.set(prefix, []);
+    rowsBySeries.get(prefix).push({ ...row, day, feedStart, at: Date.parse(feedStart) });
+  }
+
+  const moves = [], drops = [];
+  for (const [prefix, { tzid, occurrences, shifted }] of series) {
+    const rows = rowsBySeries.get(prefix) ?? [];
+    const legacy = (/** @type {any} */ row) => row.day >= windowStart && row.feedStart?.includes('T')
+      && (utcToWall(row.feedStart, tzid)?.date ?? row.day) !== row.day;
+    if (!rows.some(legacy) && !(unrepaired && shifted)) continue;
+    const byUid = new Map(rows.map((/** @type {any} */ row) => [row.uid, row]));
+    const uids = new Set(occurrences.map((/** @type {any} */ ev) => ev.uid));
+    const claimed = new Set(), taken = new Set();
+    for (const ev of occurrences) {
+      const at = Date.parse(ev.dtstart);
+      const off = (/** @type {any} */ row) => Math.abs(row.at - at);
+      const near = (/** @type {any} */ row) => row && !claimed.has(row) && off(row) <= DST_SHIFT_MS;
+      const own = byUid.get(ev.uid);
+      const row = near(own) ? own : rows.filter(near).sort((/** @type {any} */ a, /** @type {any} */ b) => off(a) - off(b))[0];
+      if (!row) continue;
+      claimed.add(row);
+      if (row.uid === ev.uid) continue;
+      moves.push({ row, uid: ev.uid });
+      taken.add(ev.uid);
+    }
+    for (const row of rows) {
+      if (claimed.has(row)) continue;
+      // Eine geaenderte Zeile ohne Vorkommen gibt auch einen freien alten
+      // Schluessel ab, sonst gaelte die Serie weiter als nicht umgeschrieben.
+      if (!taken.has(row.uid) && !(row.user_modified && legacy(row) && !uids.has(row.uid))) continue;
+      if (row.user_modified) moves.push({ row, uid: `${row.uid}~${row.id}` });
+      else drops.push(row);
+    }
+  }
+
+  const drop = database.prepare('DELETE FROM calendar_events WHERE id = ?');
+  const rename = database.prepare('UPDATE calendar_events SET external_calendar_id = ? WHERE id = ?');
+  // Vor dem Loeschen und vor dem Umbenennen: der Faden findet sich ueber die Schluessel (#3799).
+  carrySeriesComments(database, drops.map((row) => row.id));
+  for (const row of drops) drop.run(row.id);
+  // In zwei Zuegen: (subscription_id, external_calendar_id) ist eindeutig, und
+  // die Zeilen ruecken in einer Kette auf die Schluessel der anderen.
+  for (const { row } of moves) rename.run(`~${row.id}`, row.id);
+  for (const { row, uid } of moves) rename.run(uid, row.id);
+  return drops.length + moves.length;
+}
+
+/**
+ * @param {Connection} database
  * @param {object} sub - Zeile aus ics_subscriptions
  * @param {{ rethrowFetch?: boolean }} [opts] - wer auf das Ergebnis wartet (Anlegen,
  *   Aktualisieren-Knopf), bekommt den Abruffehler geworfen und kann ihn sagen
  *   (#2566). Der Scheduler laesst ihn weg: dort liest niemand, er steht im Log.
  */
-async function syncOne(sub, { rethrowFetch = false } = {}) {
+async function syncOne(database, sub, { rethrowFetch = false } = {}) {
   if (syncingNow.has(sub.id)) {
     log.info(`Subscription ${sub.id} is already syncing - skipped.`);
     return;
@@ -165,25 +288,34 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
     }
 
     if (result.notModified) {
-      db.get().prepare(`UPDATE ics_subscriptions SET last_sync = ? WHERE id = ?`)
+      database.prepare(`UPDATE ics_subscriptions SET last_sync = ? WHERE id = ?`)
         .run(new Date().toISOString(), sub.id);
       return;
     }
 
     const { events, newEtag, newLastModified } = result;
     const { windowStart, windowEnd } = syncWindow();
-    const owner    = db.get().prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get();
+    const owner    = database.prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get();
     const createdBy = sub.created_by ?? owner?.id;
     if (!createdBy) { log.warn('No user found.'); return; }
 
     // RECURRENCE-ID-Overrides zusammenführen: der Master behält die RRULE (sonst
     // überschreibt ein geändertes Einzel-Vorkommen die Serie), verschobene
     // Instanzen bleiben als eigenständige Termine erhalten (#549).
-    const normalized = normalizeRecurrenceOverrides(events);
+    const normalized = /** @type {any[]} */ (normalizeRecurrenceOverrides(events));
     const flatEvents = [];
+    const series = new Map();
+    // Vor dem ersten Schreiben: ueber der Grenze bleibt der bisherige Stand stehen.
+    const budget = createExpansionBudget();
     for (const ev of normalized) {
       if (ev.rrule) {
-        flatEvents.push(...expandRRULE(ev, windowStart, windowEnd));
+        const occurrences = withinIcsLimits(() => expandRRULE(ev, windowStart, windowEnd, budget));
+        if (ev.tzid && rulePicksWeekday(ev.rrule)) {
+          const wall = ev.dtstart.includes('T') ? utcToWall(ev.dtstart, ev.tzid) : null;
+          const shifted = !!wall && wall.date !== startKeyDay(ev);
+          series.set(`${ev.uid}__`, { tzid: ev.tzid, occurrences, shifted });
+        }
+        flatEvents.push(...occurrences);
       } else if (ev.dtstart >= windowStart && ev.dtstart <= windowEnd) {
         flatEvents.push(ev);
       }
@@ -191,25 +323,17 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
 
     const seenUids = new Set(flatEvents.map((e) => e.uid));
 
-    // #459: Vor dem Upsert die bereits vorhandenen UIDs merken, damit die
-    // Standard-Zuweisung nur NEUE Termine trifft (nicht rückwirkend, kein
-    // Wiederkehren nach manuellem Entfernen).
-    const existingUids = new Set(
-      db.get().prepare('SELECT external_calendar_id FROM calendar_events WHERE subscription_id = ?')
-        .all(sub.id).map((r) => r.external_calendar_id)
-    );
-
     // Bekannte UIDs werden nachgeschlagen statt blind eingefügt: ein INSERT mit
     // ON CONFLICT reserviert bei AUTOINCREMENT auch dann eine neue Rowid und
     // schreibt sqlite_sequence fort, wenn das DO UPDATE per WHERE unterdrückt
     // wird. Ein unveränderter Lauf würde also weiterhin schreiben, nur für
     // changes und total_changes() unsichtbar.
-    const findExisting = db.get().prepare(`
+    const findExisting = database.prepare(`
       SELECT id, start_datetime FROM calendar_events
       WHERE subscription_id = ? AND external_calendar_id = ?
     `);
 
-    const insertEvent = db.get().prepare(`
+    const insertEvent = database.prepare(`
       INSERT INTO calendar_events
         (title, description, start_datetime, end_datetime, all_day, location,
          color, external_calendar_id, external_source, subscription_id, recurrence_rule, user_modified, created_by,
@@ -220,7 +344,7 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
     // #2499: die Absage des Anbieters. Wie der Feed-Stand auch an lokal
     // geaenderten Terminen: sie ist kein Nutzerfeld, und eine Wiederzusage
     // (CONFIRMED oder kein STATUS) muss sie wieder aufheben.
-    const updateProviderStatus = db.get().prepare(`
+    const updateProviderStatus = database.prepare(`
       UPDATE calendar_events SET provider_status = ?
       WHERE id = ? AND provider_status IS NOT ?
     `);
@@ -228,7 +352,7 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
     // D#2330: der Feed-Stand (Reset-Vorlage). Jeder Sync schreibt ihn, auch an
     // lokal geänderte Termine (user_modified = 1), deren Felder updateEvent nicht
     // anfasst. Der Vergleich hält unveränderte Läufe ohne Schreibvorgang.
-    const updateFeedOriginal = db.get().prepare(`
+    const updateFeedOriginal = database.prepare(`
       UPDATE calendar_events SET feed_original = ?
       WHERE id = ? AND feed_original IS NOT ?
     `);
@@ -239,7 +363,7 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
     // über die Spalten, die auch gesetzt werden - recurrence_rule bleibt beim
     // Update außen vor, wie zuvor beim ON CONFLICT, und darf deshalb auch den
     // Vergleich nicht auslösen.
-    const updateEvent = db.get().prepare(`
+    const updateEvent = database.prepare(`
       UPDATE calendar_events
       SET title = ?, description = ?, start_datetime = ?, end_datetime = ?,
           all_day = ?, location = ?, color = ?
@@ -254,19 +378,25 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
             )
     `);
 
-    const deleteStale = db.get().prepare(`
-      DELETE FROM calendar_events
+    const staleWhere = `
       WHERE subscription_id = ?
         AND external_calendar_id NOT IN (SELECT value FROM json_each(?))
         AND user_modified = 0
-    `);
+    `;
+    const selectStale = database.prepare(`SELECT id FROM calendar_events ${staleWhere}`);
+    const deleteStale = database.prepare(`DELETE FROM calendar_events ${staleWhere}`);
 
     // Zählt, was den lokalen Stand wirklich verändert hat. Gesehen ist nicht
     // geändert: ein Abo mit 200 Terminen liefert bei jedem Lauf 200 Events,
     // im Regelfall aber keine einzige Änderung.
     let changedEvents = 0;
 
-    db.get().transaction(() => {
+    withTx(database, () => {
+      changedEvents += followSeriesStarts(database, sub.id, series, windowStart, lastSyncBeforeRepair(database, sub));
+      // #459: die Standard-Zuweisung trifft nur NEUE Zeilen (nicht
+      // rueckwirkend, kein Wiederkehren nach manuellem Entfernen). Gemerkt wird
+      // die Zeile, nicht die UID: eine Serie kann eine UID weiterreichen.
+      const insertedIds = [];
       for (const ev of flatEvents) {
         try {
           // NUR die Eigenfarbe des Termins (RFC 7986 COLOR); die Abo-Farbe ist
@@ -299,32 +429,30 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
             // Im Feed verschoben (#1377): die Erinnerungen ziehen mit. Nur wenn
             // das UPDATE griff - eine lokal bearbeitete Zeile (user_modified)
             // behaelt ihren Start und damit auch ihre Erinnerungen.
-            if (updated) followInboundStartChange(db.get(), existing.id, existing.start_datetime, ev.dtstart);
+            if (updated) followInboundStartChange(database, existing.id, existing.start_datetime, ev.dtstart);
           } else {
-            insertEvent.run(ev.summary, ev.description, ev.dtstart, ev.dtend,
+            insertedIds.push(insertEvent.run(ev.summary, ev.description, ev.dtstart, ev.dtend,
               ev.allDay ? 1 : 0, ev.location, color, ev.uid, sub.id, ev.rrule, createdBy, feedOriginal,
-              providerStatusOf(ev));
+              providerStatusOf(ev)).lastInsertRowid);
             changedEvents++;
           }
         } catch (err) { log.error(`Upsert UID ${ev.uid}: ${err.message}`); }
       }
-      changedEvents += deleteStale.run(sub.id, JSON.stringify([...seenUids])).changes;
+      const staleArgs = [sub.id, JSON.stringify([...seenUids])];
+      // Comments belong to the series, and the window drops single occurrences of it.
+      const stale = /** @type {{ id: number }[]} */ (selectStale.all(...staleArgs));
+      carrySeriesComments(database, stale.map((row) => row.id));
+      changedEvents += deleteStale.run(...staleArgs).changes;
 
       // #459, #1897: neu importierte Termine den Standard-Personen zuweisen.
-      const defaultAssignees = readDefaultAssignees(db.get(), 'subscription', sub.id);
+      const defaultAssignees = readDefaultAssignees(database, 'subscription', sub.id);
       if (defaultAssignees.length) {
-        for (const ev of flatEvents) {
-          if (existingUids.has(ev.uid)) continue;
-          const row = db.get().prepare(
-            'SELECT id FROM calendar_events WHERE subscription_id = ? AND external_calendar_id = ?'
-          ).get(sub.id, ev.uid);
-          if (row) assignDefaultToEvent(db.get(), row.id, defaultAssignees);
-        }
+        for (const id of insertedIds) assignDefaultToEvent(database, id, defaultAssignees);
       }
 
-      db.get().prepare(`UPDATE ics_subscriptions SET last_sync = ?, etag = ?, last_modified = ? WHERE id = ?`)
+      database.prepare(`UPDATE ics_subscriptions SET last_sync = ?, etag = ?, last_modified = ? WHERE id = ?`)
         .run(new Date().toISOString(), newEtag, newLastModified, sub.id);
-    })();
+    });
 
     // Ein Lauf, der nichts verändert hat, gehört nicht ins Standard-Log: er
     // wiederholt sich bei jedem Scheduler-Tick.
@@ -341,20 +469,21 @@ async function syncOne(sub, { rethrowFetch = false } = {}) {
  * in #1431, siehe server/utils/restore-state.js).
  */
 function sync(subscriptionId, opts = {}) {
-  return runExternalJob(() => syncUntracked(subscriptionId, opts));
+  return runDbJob((database) => syncUntracked(database, subscriptionId, opts));
 }
 
 /**
  * `rethrowFetch` nur mit einer Id (#2566): ein einzelnes Abo, auf das jemand
  * wartet, wirft seinen Fehler; der Lauf ueber alle faengt ihn je Abo ab.
+ * @param {Connection} database
  */
-async function syncUntracked(subscriptionId, { rethrowFetch = false } = {}) {
+async function syncUntracked(database, subscriptionId, { rethrowFetch = false } = {}) {
   const subs = subscriptionId
-    ? db.get().prepare('SELECT * FROM ics_subscriptions WHERE id = ?').all(subscriptionId)
-    : db.get().prepare('SELECT * FROM ics_subscriptions').all();
+    ? database.prepare('SELECT * FROM ics_subscriptions WHERE id = ?').all(subscriptionId)
+    : database.prepare('SELECT * FROM ics_subscriptions').all();
   const rethrow = Boolean(subscriptionId) && rethrowFetch;
   for (const sub of subs) {
-    try { await syncOne(sub, { rethrowFetch: rethrow }); }
+    try { await syncOne(database, sub, { rethrowFetch: rethrow }); }
     catch (err) {
       log.error(`Subscription ${sub.id} sync failed: ${err.message}`);
       if (rethrow) throw err;
@@ -367,28 +496,41 @@ async function syncUntracked(subscriptionId, { rethrowFetch = false } = {}) {
  * (#1897). Die alte Spalte gilt nicht mehr und wird mit der primaeren Person
  * ueberschrieben, damit ein Aufrufer der Altform nichts Veraltetes liest.
  */
-function withAssignees(sub, ids = readDefaultAssignees(db.get(), 'subscription', sub.id)) {
+/** @param {Connection} database */
+function withAssignees(database, sub, ids = readDefaultAssignees(database, 'subscription', sub.id)) {
   return { ...sub, ...assigneeFields(ids) };
 }
 
-/** Ein Abo mit seinen Standard-Personen, oder undefined. */
-function getOne(subId) {
-  const sub = db.get().prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
-  return sub ? withAssignees(sub) : undefined;
+/**
+ * Ein Abo mit seinen Standard-Personen, oder undefined.
+ * @param {Connection} database
+ */
+function getOne(database, subId) {
+  const sub = database.prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
+  return sub ? withAssignees(database, sub) : undefined;
 }
 
-function getAll(userId) {
-  const sets = readAllDefaultAssignees(db.get(), 'subscription');
-  return db.get().prepare(`
+/**
+ * Who has this subscription in the list (getAll): its owner, and everybody when it is shared.
+ * @param {any} sub @param {any} userId
+ */
+function isKnownTo(sub, userId) {
+  return Boolean(sub.shared) || Number(sub.created_by) === Number(userId);
+}
+
+/** @param {Connection} database */
+function getAll(database, userId) {
+  const sets = readAllDefaultAssignees(database, 'subscription');
+  return database.prepare(`
     SELECT * FROM ics_subscriptions WHERE shared = 1 OR created_by = ? ORDER BY name ASC
-  `).all(userId).map((sub) => withAssignees(sub, sets.get(Number(sub.id)) ?? []));
+  `).all(userId).map((sub) => withAssignees(database, sub, sets.get(Number(sub.id)) ?? []));
 }
 
 /**
  * Reduziert eine ICS-RRULE auf das lokal unterstützte Subset
- * (FREQ / INTERVAL / BYDAY / UNTIL / COUNT) und gibt sie ohne "RRULE:"-Präfix
+ * (FREQ / INTERVAL / BYDAY, monatlich auch mit Ordnungszahl / UNTIL / COUNT) und gibt sie ohne "RRULE:"-Präfix
  * zurück – passend zum rrule()-Validator und zur Recurrence-Engine. Nicht
- * abbildbare Regeln (BYMONTHDAY, Ordinal-BYDAY …) ergeben null → Einzeltermin.
+ * abbildbare Angaben (BYMONTHDAY ausser -1, andere Ordinalzahlen …) fallen weg.
  * COUNT begrenzt endliche Serien; ohne Erhalt würde aus einer 10-fachen
  * Wiederholung eine unendliche Serie (#513). COUNT und UNTIL schließen sich
  * laut RFC 5545 aus – bei beidem gewinnt COUNT (die konkrete Anzahl).
@@ -407,7 +549,12 @@ function toLocalRRule(raw) {
   let rule = `FREQ=${freq}`;
   const interval = parseInt(parts.INTERVAL ?? '1', 10);
   if (Number.isInteger(interval) && interval > 1 && interval < 100) rule += `;INTERVAL=${interval}`;
-  if (parts.BYDAY) {
+  // Monatlich am n-ten Wochentag (#2876), auch als BYDAY + BYSETPOS geschrieben:
+  // gelesen wird mit derselben Funktion, die spaeter rechnet.
+  const nth = parseRRule(body.toUpperCase())?.bydayOrdinal;
+  if (nth) {
+    rule += `;BYDAY=${nth.ordinal}${['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'][nth.weekday]}`;
+  } else if (parts.BYDAY) {
     const days = parts.BYDAY.split(',')
       .map((d) => d.trim())
       .filter((d) => /^(MO|TU|WE|TH|FR|SA|SU)$/.test(d));
@@ -418,15 +565,34 @@ function toLocalRRule(raw) {
   // seit "am letzten Tag des Monats" darstellbar ist, gehoert es dazu. Ohne
   // diese Zeile kaeme eine importierte Monatsletzten-Serie als blosses
   // `FREQ=MONTHLY` an und liefe danach auf dem Tag ihres Startdatums.
+  // Beside a weekday the two limit each other (RFC 5545), and that is how the engine computes them:
+  // "the last Friday, where it is the last day of the month". Dropping one would add dates (#3921).
   if (freq === 'MONTHLY' && String(parts.BYMONTHDAY ?? '').trim() === '-1') rule += ';BYMONTHDAY=-1';
   const count = parts.COUNT ? parseInt(parts.COUNT, 10) : null;
   if (Number.isInteger(count) && count > 0) {
-    rule += `;COUNT=${count}`;
+    // The validator takes four digits; a longer count would leave a rule that cannot be cut (#3921).
+    rule += `;COUNT=${Math.min(Number(count), 9999)}`;
   } else if (parts.UNTIL) {
     const m = /^(\d{8})(T\d{6}Z)?/.exec(parts.UNTIL);
     if (m) rule += `;UNTIL=${m[1]}${m[2] || ''}`;
   }
   return rule;
+}
+
+/**
+ * Der Kalender oder die Personen eines Imports kommen nach dem Laden des Feeds
+ * nicht mehr in Frage (#2947): dieselbe Absage, die die Route vor dem Laden
+ * gegeben haette. Ein TypeError wie die Kalender-Absage davor: Aufrufer, die
+ * den Dienst direkt rufen, sehen dieselbe Art Fehler.
+ */
+class ImportRefusedAfterFeed extends TypeError {
+  /** @param {string} error @param {string | undefined} reason */
+  constructor(error, reason) {
+    super(error);
+    this.name = 'ImportRefusedAfterFeed';
+    /** The 400 the route gives for this before the feed was loaded. */
+    this.answer = { error, reason };
+  }
 }
 
 /**
@@ -449,22 +615,38 @@ function toLocalRRule(raw) {
  * bisher. Die Personen werden nicht gespeichert: ein Import hat keinen
  * Kalender, der sie fuer spaeter tragen koennte.
  *
+ * @param {Connection} database
  * @returns {Promise<{ imported:number, skipped:number, assigned:number, total:number }>}
  *   `assigned`: schon vorhandene Termine, die dabei eine Person dazubekamen
  *   (sie zaehlen auch in `skipped`).
  */
-async function importToLocal(userId, { ics, url, color, localCalendarId = null, assigneeIds = [] } = {}) {
+async function importToLocal(database, userId, { ics, url, color, localCalendarId = null, assigneeIds = [], assertStillAllowed = () => {} } = {}) {
   let rawEvents;
   if (typeof ics === 'string' && ics.trim()) {
-    rawEvents = parseICS(ics);
+    rawEvents = withinIcsLimits(() => parseICS(ics, { maxEntries: MAX_ICS_ENTRIES }));
   } else if (typeof url === 'string' && url.trim()) {
     const result = await fetchAndParse(url, null, null);
     rawEvents = result.events || [];
   } else {
     throw new Error('Either an ICS file or a URL is required.');
   }
-  const calendarCheck = validateCalendarId(db.get(), localCalendarId);
-  if (calendarCheck.error) throw new TypeError(calendarCheck.error);
+  // Die Gates der Route (Modulrecht) gelten nach dem Laden des Feeds (#2947).
+  assertStillAllowed();
+  const calendarCheck = validateCalendarId(database, localCalendarId);
+  // Der Kalender wurde waehrend des Ladens geloescht (#2947): dieselbe 400 wie
+  // davor, mit dem Grund nur fuer "gibt es nicht mehr" - wie die Route.
+  if (calendarCheck.error) {
+    throw new ImportRefusedAfterFeed(calendarCheck.error,
+      calendarCheck.reason === 'calendar_selected_calendar_not_found' ? calendarCheck.reason : undefined);
+  }
+  // Ebenso die Personen (#2947): die Route hat sie vor dem Laden des Feeds
+  // geprueft; wer seitdem aus dem Haushalt fiel, bekommt keinen Termin.
+  if (assigneeIds?.length) {
+    const assigneeCheck = validateAssigneeIds(database, { assignee_user_ids: assigneeIds }, {
+      listField: 'assignee_user_ids', singleField: 'assignee_user_id',
+    });
+    if ('error' in assigneeCheck && assigneeCheck.error) throw new ImportRefusedAfterFeed(assigneeCheck.error, assigneeCheck.reason);
+  }
   // RECURRENCE-ID-Overrides zusammenführen: Master behält die Serie, geänderte
   // Einzel-Vorkommen werden eigenständige Termine statt die Serie zu killen (#549).
   rawEvents = normalizeRecurrenceOverrides(rawEvents);
@@ -475,18 +657,18 @@ async function importToLocal(userId, { ics, url, color, localCalendarId = null, 
   // koennte - seit es lokale Kalender gibt, hat er einen, und die kopierte
   // Farbe hielt ihn bei jedem Umfaerben auf der alten fest. Eine COLOR aus der
   // Datei selbst bleibt wie im Abo-Sync (#891) die Farbe dieses Termins.
-  const { color: fallbackColor, chosen: fallbackChosen } = importedEventColor(db.get(), localCalendarId, color);
+  const { color: fallbackColor, chosen: fallbackChosen } = importedEventColor(database, localCalendarId, color);
   // `series_authored = 1`: die Termine gehoeren nach dem Import dem Nutzer und
   // sind lokale Zeilen wie jede hier angelegte - so hat sie der ausgehende Weg
   // schon behandelt, als er noch `external_source` las (#1935).
-  const insert = db.get().prepare(`
+  const insert = database.prepare(`
     INSERT INTO calendar_events
       (title, description, start_datetime, end_datetime, all_day, location,
        color, external_calendar_id, external_source, subscription_id,
        recurrence_rule, tzid, user_modified, created_by, local_calendar_id, series_authored, color_modified)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local', NULL, ?, ?, 0, ?, ?, 1, ?)
   `);
-  const existsStmt = db.get().prepare(`
+  const existsStmt = database.prepare(`
     SELECT 1 FROM calendar_events e
     WHERE e.created_by = ? AND e.subscription_id IS NULL AND e.external_calendar_id = ?
       AND ${localCalendarIdSql()} = ?
@@ -502,14 +684,14 @@ async function importToLocal(userId, { ics, url, color, localCalendarId = null, 
   // UID in `external_calendar_id`, gehoert dem Konto, das den Sync betreibt, und
   // hat keine `subscription_id` - ohne `external_source = 'local'` haette der
   // Import an ihm Zuweisung, Erinnerungen und Anhangrechte geaendert.
-  const existingAnyCalendar = db.get().prepare(`
+  const existingAnyCalendar = database.prepare(`
     SELECT e.id, e.assigned_to FROM calendar_events e
     WHERE e.created_by = ? AND e.subscription_id IS NULL AND e.external_source = 'local'
       AND e.external_calendar_id = ?
     ORDER BY e.id LIMIT 1
   `);
-  const assigneesOf = db.get().prepare('SELECT user_id FROM event_assignments WHERE event_id = ? ORDER BY user_id');
-  const setPrimary = db.get().prepare('UPDATE calendar_events SET assigned_to = ? WHERE id = ? AND assigned_to IS NULL');
+  const assigneesOf = database.prepare('SELECT user_id FROM event_assignments WHERE event_id = ? ORDER BY user_id');
+  const setPrimary = database.prepare('UPDATE calendar_events SET assigned_to = ? WHERE id = ? AND assigned_to IS NULL');
   const people = [...new Set((assigneeIds ?? []).map(Number))];
   const nowKey = remindAtCompareKey(new Date());
 
@@ -524,8 +706,8 @@ async function importToLocal(userId, { ics, url, color, localCalendarId = null, 
     const added = people.filter((id) => !before.includes(id));
     if (primary == null) setPrimary.run(people[0], eventId);
     if (!added.length) return false;
-    setEventAssignments(db.get(), eventId, [...before, ...added], { grantAssigneesOnly: true });
-    settlePastInheritedReminders(db.get(), eventId, added, nowKey);
+    setEventAssignments(database, eventId, [...before, ...added], { grantAssigneesOnly: true });
+    settlePastInheritedReminders(database, eventId, added, nowKey);
     return true;
   };
 
@@ -534,7 +716,7 @@ async function importToLocal(userId, { ics, url, color, localCalendarId = null, 
   let assigned = 0;
   const total  = rawEvents.length;
 
-  db.get().transaction(() => {
+  withTx(database, () => {
     for (const ev of rawEvents) {
       if (!ev.dtstart) { skipped++; continue; }
       // Ein abgesagter Termin wird gar nicht erst uebernommen (#2499): ohne
@@ -548,7 +730,7 @@ async function importToLocal(userId, { ics, url, color, localCalendarId = null, 
           if (addPeople(existing.id, existing.assigned_to)) assigned++;
           continue;
         }
-      } else if (ev.uid && existsStmt.get(userId, ev.uid, localCalendarId ?? defaultCalendarId(db.get()))) {
+      } else if (ev.uid && existsStmt.get(userId, ev.uid, localCalendarId ?? defaultCalendarId(database))) {
         skipped++;
         continue;
       }
@@ -574,66 +756,71 @@ async function importToLocal(userId, { ics, url, color, localCalendarId = null, 
         // Schluessel in Format A, wo die Uhr der Zeile das Vorkommen kennt
         // (#2000, #2034 Schritt 5).
         if (localRule && Array.isArray(ev.exdates) && ev.exdates.length) {
-          storeImportedExceptions(db.get(), Number(info.lastInsertRowid), ev);
+          storeImportedExceptions(database, Number(info.lastInsertRowid), ev);
         }
-        if (people.length) assignDefaultToEvent(db.get(), Number(info.lastInsertRowid), people);
+        if (people.length) assignDefaultToEvent(database, Number(info.lastInsertRowid), people);
         imported++;
       } catch (err) {
         log.error(`Import UID ${ev.uid}: ${err.message}`);
         skipped++;
       }
     }
-  })();
+  });
 
   log.info(`Imported ${imported}/${total} events for user ${userId} (${skipped} skipped, ${assigned} assigned).`);
   return { imported, skipped, assigned, total };
 }
 
-async function create(userId, { name, url, color, shared, default_assignee_user_ids = [] }) {
+/** @param {Connection} database */
+async function create(database, userId, { name, url, color, shared, default_assignee_user_ids = [] }) {
   const normalizedUrl = normalizeUrl(url);
   await checkSSRF(normalizedUrl);
   // Die Zuweisung steht VOR dem ersten syncOne() in der Zeile - danach gesetzt
   // hätte sie die eben eingelesenen Termine nicht mehr erreicht (#730).
-  const subId = db.get().transaction(() => {
-    const id = Number(db.get().prepare(
+  const subId = withTx(database, () => {
+    const id = Number(database.prepare(
       `INSERT INTO ics_subscriptions (name,url,color,shared,created_by)
        VALUES (?,?,?,?,?)`
     ).run(name, normalizedUrl, color, shared ? 1 : 0, userId).lastInsertRowid);
-    writeDefaultAssignees(db.get(), 'subscription', id, default_assignee_user_ids);
+    writeDefaultAssignees(database, 'subscription', id, default_assignee_user_ids);
     return id;
-  })();
-  const newSub = db.get().prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
+  });
+  const newSub = database.prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
   // Das Abo steht; ein gescheiterter erster Abruf ist eine Warnung, kein
   // Fehlschlag des Anlegens. `syncError` ist der Fehler selbst, die Route
   // macht daraus Text und Fall (#2566).
   let syncError = null;
-  try { await syncOne(newSub, { rethrowFetch: true }); } catch (err) { syncError = err; }
-  return { sub: withAssignees(newSub), syncError };
+  try { await syncOne(database, newSub, { rethrowFetch: true }); } catch (err) { syncError = err; }
+  return { sub: withAssignees(database, newSub), syncError };
 }
 
-function update(userId, subId, fields, isAdmin) {
-  const sub = db.get().prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
-  if (!sub) return null;
+/** @param {Connection} database */
+function update(database, userId, subId, fields, isAdmin) {
+  const sub = database.prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
+  if (!sub || (!isAdmin && !isKnownTo(sub, userId))) return null;
   if (!isAdmin && sub.created_by !== userId) throw new Error('Not authorized.');
+  // Only the owner shares a private one: shared, its address is shown to the administrators.
+  if (fields.shared && !isKnownTo(sub, userId)) throw new Error('Not authorized.');
   const name   = fields.name   !== undefined ? fields.name   : sub.name;
   const color  = fields.color  !== undefined ? fields.color  : sub.color;
   const shared = fields.shared !== undefined ? (fields.shared ? 1 : 0) : sub.shared;
-  db.get().transaction(() => {
-    db.get().prepare(`UPDATE ics_subscriptions SET name = ?, color = ?, shared = ? WHERE id = ?`)
+  withTx(database, () => {
+    database.prepare(`UPDATE ics_subscriptions SET name = ?, color = ?, shared = ? WHERE id = ?`)
       .run(name, color, shared, subId);
     if (fields.default_assignee_user_ids !== undefined) {
-      writeDefaultAssignees(db.get(), 'subscription', subId, fields.default_assignee_user_ids);
+      writeDefaultAssignees(database, 'subscription', subId, fields.default_assignee_user_ids);
     }
-  })();
-  return withAssignees(db.get().prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId));
+  });
+  return withAssignees(database, database.prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId));
 }
 
-function remove(userId, subId, isAdmin) {
-  const sub = db.get().prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
-  if (!sub) return false;
+/** @param {Connection} database */
+function remove(database, userId, subId, isAdmin) {
+  const sub = database.prepare('SELECT * FROM ics_subscriptions WHERE id = ?').get(subId);
+  if (!sub || (!isAdmin && !isKnownTo(sub, userId))) return false;
   if (!isAdmin && sub.created_by !== userId) throw new Error('Not authorized.');
-  db.get().prepare('DELETE FROM ics_subscriptions WHERE id = ?').run(subId);
+  database.prepare('DELETE FROM ics_subscriptions WHERE id = ?').run(subId);
   return true;
 }
 
-export { sync, getAll, getOne, create, update, remove, importToLocal, toLocalRRule, fetchAndParse, normalizeUrl, checkSSRF, isPrivateNetworkAllowed };
+export { isKnownTo, sync, getAll, getOne, create, update, remove, importToLocal, ImportRefusedAfterFeed, toLocalRRule, fetchAndParse, normalizeUrl, checkSSRF, isPrivateNetworkAllowed };

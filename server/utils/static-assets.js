@@ -27,11 +27,18 @@
  * 4. KOMMENTARE: SEIT DEM BUILD NICHT MEHR HIER. Von R19 bis Phase 1a schnitt
  *    dieser Weg Kommentare aus eigenem JS und CSS beim ersten Abruf
  *    (strip-comments.js, docs/DECISIONS.md #13). Seit `npm run build` minifiziert
- *    Vite das JS (Oxc) und das Kopier-Plugin die Blaetter (lightningcss); die
+ *    Vite das JS (Oxc) und das Kopier-Plugin die Blaetter (esbuild, nicht
+ *    lightningcss: scripts/build/vite-plugins.ts nennt den Grund); die
  *    Zeilentreue, fuer die der Schnitt die Zeilen stehen liess, geben die
  *    ausgelieferten Sourcemaps. Gemessen ueber dist/: eigenes JS nach Brotli
  *    0,82 MB (geschnitten aus public/ 0,9), CSS 0,14 MB (0,129). Der ETag ist
  *    wieder einer fuer beide Wege: der Hash der Datei.
+ *
+ * 5. VERSIONIERTE ADRESSEN. Der Build gibt Blaettern, klassischen Skripten und
+ *    Sprachdateien `?v=<Anfang des Inhalts-Hashes>`. server/index.js nennt so
+ *    eine Antwort `immutable`, aber nur, wenn die Version die der Datei ist, die
+ *    jetzt hier liegt (`isCurrentVersion`): sonst bliebe neuer Inhalt ein Jahr
+ *    unter einer alten Adresse (oder umgekehrt) im Browser liegen.
  *
  * Alles haengt an (Aenderungszeit, Groesse) der Datei: aendert sie sich im
  * laufenden Betrieb, werden Hash, Schnitt und Fassung neu gebildet.
@@ -84,6 +91,13 @@ const BROTLI_QUALITY = 11;
  */
 const MAX_STORED_BYTES = 64 * 1024 * 1024;
 const MAX_ENTRIES = 4096;
+
+/**
+ * Die Version einer Datei in ihrer Adresse (`?v=`). Dieselbe Rechnung wie
+ * `contentVersion` in scripts/build/file-versions.ts, das sie schreibt
+ * (test:static-assets haelt beide aneinander) - ein Anfang des Hashes im ETag.
+ */
+const VERSION_LENGTH = 12;
 
 /** Merker an der Anfrage: die Bremse hat sie am Speicher vorbeigeschickt. */
 const BYPASS = Symbol('static-assets.bypass');
@@ -247,6 +261,16 @@ export function createStaticAssets(root, {
       // Inhalts-ETag, wird aber nicht gemerkt: der Speicher gehoert dist/.
       if (!key) return hashOf(filePath);
       return entryFor(key, stat ?? statSync(key)).etag;
+    },
+
+    /**
+     * Ist `version` (aus der Adresse) die der Datei, wie sie jetzt ist?
+     * @param {unknown} version
+     * @param {string} etag - das Ergebnis von etagFor
+     */
+    isCurrentVersion(version, etag) {
+      // W/"<hash>": der Hash beginnt nach den drei Zeichen davor.
+      return typeof version === 'string' && version.length === VERSION_LENGTH && etag.startsWith(version, 3);
     },
 
     /**

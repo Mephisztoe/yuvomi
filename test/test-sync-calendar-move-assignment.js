@@ -31,8 +31,10 @@ process.env.APPLE_CALDAV_URL = 'https://caldav.icloud.example/';
 process.env.APPLE_USERNAME = 'apple-user';
 process.env.APPLE_APP_SPECIFIC_PASSWORD = 'apple-pass';
 
-import { describe, it, beforeEach } from 'node:test';
+import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createCalendarApp } from './calendar-app.js';
 
 // Nach dem Setzen von DB_PATH: server/db.js verbindet BEIM IMPORT.
 const db = (await import('../server/db.js')).get();
@@ -45,6 +47,8 @@ const { fanOutEventReminders } = await import('../server/services/event-reminder
 // Die UID, unter der ein Termin hochgeht, kommt aus EINER Quelle (own-uid.js)
 // und traegt die Kennung der Installation; hier nachgebaut waere sie eine Kopie.
 const { eventUidFor } = await import('../server/services/calendar-outbound.js');
+const { withoutSwitchedOffModules } = await import('../server/services/reminder-origins.js');
+const { getEventsOverlappingDays, getUpcomingEvents } = await import('../server/services/calendar-event-reader.js');
 
 const CAL_A = 'https://dav.example/cal-a/';
 const CAL_B = 'https://dav.example/cal-b/';
@@ -52,8 +56,14 @@ const GCAL_A = 'a@group.calendar.google.com';
 const GCAL_B = 'b@group.calendar.google.com';
 const UID = 'move-me@example.org';
 
-/** @type {number} */ let OWNER; /** @type {number} */ let ANNA;
-/** @type {number} */ let BEN; /** @type {number} */ let CHRIS;
+/** @type {number} */
+let OWNER;
+/** @type {number} */
+let ANNA;
+/** @type {number} */
+let BEN;
+/** @type {number} */
+let CHRIS;
 
 function addUser(username, color) {
   return Number(db.prepare(`
@@ -265,7 +275,7 @@ describe('#1270 - der Umzug nimmt die unangetastete Standard-Zuweisung mit', () 
     const refA = externalCalendar('google', GCAL_A, 'Kalender A', ANNA);
     const refB = externalCalendar('google', GCAL_B, 'Kalender B', BEN);
 
-    google.upsertGoogleEvents([gItem('gev-1')], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gItem('gev-1')], refA, '#4A90E2', {});
     const imported = db.prepare(
       'SELECT id, assigned_to, calendar_ref_id FROM calendar_events WHERE external_calendar_id = ?'
     ).get('gev-1');
@@ -281,8 +291,8 @@ describe('#1270 - der Umzug nimmt die unangetastete Standard-Zuweisung mit', () 
     // ist). Kommt As Absage zuerst, faellt die Zeile und B legt sie neu an; dann
     // greift der INSERT-Zweig und die Zuweisung stimmt auch ohne diesen Fix.
     // Der gemeldete Fall ist der andere.
-    google.upsertGoogleEvents([gItem('gev-1')], refB, '#4A90E2', {});
-    google.upsertGoogleEvents([{ id: 'gev-1', status: 'cancelled' }], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gItem('gev-1')], refB, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [{ id: 'gev-1', status: 'cancelled' }], refA, '#4A90E2', {});
     const moved = db.prepare(
       'SELECT id, assigned_to, calendar_ref_id FROM calendar_events WHERE external_calendar_id = ?'
     ).get('gev-1');
@@ -296,13 +306,13 @@ describe('#1270 - der Umzug nimmt die unangetastete Standard-Zuweisung mit', () 
     const refA = externalCalendar('google', GCAL_A, 'Kalender A', ANNA);
     const refB = externalCalendar('google', GCAL_B, 'Kalender B', BEN);
 
-    google.upsertGoogleEvents([gItem('gev-2')], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gItem('gev-2')], refA, '#4A90E2', {});
     const imported = db.prepare('SELECT id FROM calendar_events WHERE external_calendar_id = ?').get('gev-2');
     db.prepare('UPDATE calendar_events SET assigned_to = ? WHERE id = ?').run(CHRIS, imported.id);
     db.prepare('DELETE FROM event_assignments WHERE event_id = ?').run(imported.id);
     db.prepare('INSERT INTO event_assignments (event_id, user_id) VALUES (?, ?)').run(imported.id, CHRIS);
 
-    google.upsertGoogleEvents([gItem('gev-2')], refB, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gItem('gev-2')], refB, '#4A90E2', {});
     assert.deepEqual(assignmentsOf(imported.id), [CHRIS]);
   });
 
@@ -526,7 +536,7 @@ describe('#1270 - ein hinausgepushter Termin behaelt seine Zuweisung', () => {
 
     // ECHTER Outbound: kein Kalender liefert etwas, der Push laeuft.
     await caldavSync({ createClient: caldavClient(null) });
-    const uid = eventUidFor(id);
+    const uid = eventUidFor(db, id);
     const pushed = rowOf(id);
     assert.equal(pushed.external_source, 'caldav', 'der Push hat die Zeile uebergeben');
     assert.equal(pushed.external_calendar_id, uid, 'und ihr die eigene UID gegeben');
@@ -556,7 +566,7 @@ describe('#1270 - ein hinausgepushter Termin behaelt seine Zuweisung', () => {
 
     // ECHTER Outbound: kein Kalender liefert etwas, der Push laeuft.
     await appleSync({ makeClient: appleClient(null) });
-    const uid = eventUidFor(id);
+    const uid = eventUidFor(db, id);
     const pushed = rowOf(id);
     assert.equal(pushed.external_source, 'apple', 'der Push hat die Zeile uebergeben');
     assert.equal(pushed.external_calendar_id, uid, 'und ihr die eigene UID gegeben');
@@ -579,7 +589,7 @@ describe('#1270 - ein hinausgepushter Termin behaelt seine Zuweisung', () => {
     const refB = externalCalendar('google', GCAL_B, 'Kalender B', BEN);
 
     // Der Stand, den der Google-Outbound nach dem Push schreibt
-    // (google-calendar.js: external_source='google' + calendar_ref_id, das
+    // (google-calendar/outbound.js: external_source='google' + calendar_ref_id, das
     // gewaehlte Ziel bleibt stehen). Von Hand an Anna, die auch A vergibt.
     const id = Number(db.prepare(`
       INSERT INTO calendar_events
@@ -593,7 +603,7 @@ describe('#1270 - ein hinausgepushter Termin behaelt seine Zuweisung', () => {
     db.prepare('INSERT INTO event_assignments (event_id, user_id) VALUES (?, ?)').run(id, ANNA);
 
     // ECHTER Inbound: dieselbe Event-ID, jetzt aus Kalender B.
-    google.upsertGoogleEvents([gItem('gev-push')], refB, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gItem('gev-push')], refB, '#4A90E2', {});
     const moved = rowOf(id);
     assert.equal(Number(moved.calendar_ref_id), refB, 'der Umzug kam an');
     assert.equal(Number(moved.assigned_to), ANNA, 'die Handarbeit bleibt');
@@ -623,7 +633,7 @@ describe('#1270 - ein hinausgepushter Termin behaelt seine Zuweisung', () => {
     const applied = db.prepare('SELECT applied_at FROM schema_migrations WHERE version = 47').get();
     assert.ok(applied, 'Migration 47 steht in schema_migrations');
 
-    google.upsertGoogleEvents([gItem('gev-legacy')], refB, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gItem('gev-legacy')], refB, '#4A90E2', {});
     const moved = rowOf(id);
     assert.equal(Number(moved.calendar_ref_id), refB, 'der Umzug kam an');
     assert.equal(Number(moved.assigned_to), ANNA, 'die Handarbeit bleibt');
@@ -837,27 +847,225 @@ describe('#2202 - eine Ausnahme der Serie erbt beim ersten Import deren Zuweisun
 
   it('Google: die Ausnahme (recurringEventId) uebernimmt die Zuweisung der Serie', () => {
     const refA = externalCalendar('google', GCAL_A, 'Kalender A', ANNA);
-    google.upsertGoogleEvents([gMaster], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gMaster], refA, '#4A90E2', {});
     const master = rowOf('gseries');
     assert.ok(master);
     assignByHand(master.id, [BEN, CHRIS]);
 
-    google.upsertGoogleEvents([gOverride], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gOverride], refA, '#4A90E2', {});
     const override = rowOf(gOverride.id);
     assert.ok(override, 'die Ausnahme ist eine eigene Zeile');
     assert.equal(Number(override.assigned_to), BEN);
     assert.deepEqual(assignmentsOf(override.id), [BEN, CHRIS].sort((a, b) => a - b));
 
     assignByHand(override.id, [CHRIS]);
-    google.upsertGoogleEvents([gMaster, gOverride], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gMaster, gOverride], refA, '#4A90E2', {});
     assert.deepEqual(assignmentsOf(override.id), [CHRIS], 'eine eigene Zuweisung bleibt');
   });
 
   it('Google: ohne Zuweisung an der Serie gilt die Standard-Person', () => {
     const refA = externalCalendar('google', GCAL_A, 'Kalender A', ANNA);
-    google.upsertGoogleEvents([gMaster], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gMaster], refA, '#4A90E2', {});
     assignByHand(rowOf('gseries').id, []);
-    google.upsertGoogleEvents([gOverride], refA, '#4A90E2', {});
+    google.upsertGoogleEvents(db, [gOverride], refA, '#4A90E2', {});
     assert.deepEqual(assignmentsOf(rowOf(gOverride.id).id), [ANNA]);
   });
+});
+
+// ------------------------------------------------------------------------- Birthdays (#2233)
+//
+// The people a birthday names are mirrored onto its event. An exception made in
+// the calendar app of a phone inherits the assignments of its series (#2202), but
+// not these: being named gives no right to change the birthday or its event.
+// In Yuvomi itself a birthday has no exceptions (classifyLocalSeries).
+
+describe('#2233 - being named in a birthday gives no right to an exception the sync imports', () => {
+  /** @type {any} */
+  let server;
+  /** @type {number} */
+  let actor;
+  /** @type {any} */
+  let birthday;
+  /** @type {string} */
+  let uid;
+  /** @type {number | null} the default person of the calendar */
+  let fallback;
+
+  before(async () => {
+    const { default: birthdays } = await import('../server/routes/birthdays.js');
+    const app = await createCalendarApp({
+      mount: ['calendar'], after: [['/api/v1/birthdays', birthdays]],
+      auth: (req, _res, next) => {
+        req.authUserId = actor;
+        req.authRole = 'member';
+        req.session = { userId: actor, role: 'member' };
+        next();
+      },
+    });
+    server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+  });
+  after(() => server.close());
+
+  /** @param {number} who @param {string} method @param {string} path @param {object} [body] */
+  async function as(who, method, path, body) {
+    actor = who;
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/api/v1${path}`, {
+      method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  }
+
+  beforeEach(async () => {
+    db.prepare('DELETE FROM birthdays').run();
+    db.prepare('DELETE FROM access_permissions').run();
+    resetTables();
+    fallback = null;
+    for (const who of [ANNA, BEN]) {
+      db.prepare(`INSERT INTO access_permissions (subject_type, subject_id, resource_type, resource_key, access) VALUES ('user', ?, 'capability', 'calendar_edit_others', 'none')`).run(String(who));
+    }
+    const created = await as(CHRIS, 'POST', '/birthdays', { name: 'Bea', birth_date: '2000-06-15', person_ids: [ANNA] });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    birthday = created.body.data;
+  });
+
+  const DAV = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0',
+    'BEGIN:VEVENT', 'UID:@', 'SUMMARY:Bea', 'DTSTART;VALUE=DATE:20000615', 'RRULE:FREQ=YEARLY', 'END:VEVENT',
+    'BEGIN:VEVENT', 'UID:@', 'SUMMARY:Bea, Feier', 'RECURRENCE-ID;VALUE=DATE:20270615', 'DTSTART;VALUE=DATE:20270616', 'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+  const davClient = async () => ({
+    fetchCalendars: async () => [{ url: CAL_A, displayName: 'Kalender A', components: ['VEVENT'] }],
+    fetchCalendarObjects: async () => [{ data: DAV.replaceAll('@', uid), url: `${CAL_A}bea.ics` }],
+    createCalendarObject: async () => ({}),
+    updateCalendarObject: async () => ({}),
+  });
+  const googleException = () => google.upsertGoogleEvents(db, [{
+    id: `${uid}_20270615`, status: 'confirmed', summary: 'Bea, Feier', recurringEventId: uid,
+    originalStartTime: { date: '2027-06-15' }, start: { date: '2027-06-16' }, end: { date: '2027-06-17' },
+  }], externalCalendar('google', GCAL_A, 'Kalender A', fallback), '#4A90E2', {});
+
+  /** The event of the birthday as after its upload, then the exception from the provider. */
+  const WAYS = [
+    ['CalDAV', 'caldav', '::2027-06-15', async () => { seedCaldavAccount(); db.prepare('UPDATE calendar_events SET caldav_account_id = (SELECT id FROM caldav_accounts)').run(); await caldavSync({ createClient: davClient }); }],
+    ['Apple', 'apple', '::2027-06-15', () => appleSync({ makeClient: davClient })],
+    ['Google', 'google', '_20270615', async () => googleException()],
+  ];
+
+  for (const [label, source, suffix, run] of /** @type {[string, string, string, () => Promise<any>][]} */ (WAYS)) {
+    const imported = async () => {
+      uid = source === 'google' ? 'gbirthday' : eventUidFor(db, birthday.calendar_event_id);
+      db.prepare('UPDATE calendar_events SET external_source = ?, external_calendar_id = ?, external_object_url = ?, seen_on_server = 1 WHERE id = ?')
+        .run(source, uid, source === 'google' ? null : `${CAL_A}bea.ics`, birthday.calendar_event_id);
+      if (source !== 'google') externalCalendar(source, CAL_A, 'Kalender A', fallback);
+      await run();
+      const row = rowOf(uid + suffix);
+      assert.ok(row, 'the exception is a row of its own');
+      return Number(row.id);
+    };
+    /** @param {number} who @param {number} id */
+    const change = async (who, id) => (await as(who, 'PUT', `/calendar/${id}`, { title: 'Mine' })).status;
+
+    const people = (/** @type {number[]} */ ids) => as(CHRIS, 'PUT', `/birthdays/${birthday.id}`, { person_ids: ids });
+
+    it(`${label}: named, the exception cannot be changed or deleted, nor once the name or the birthday is gone`, async () => {
+      const id = await imported();
+      assert.deepEqual(assignmentsOf(birthday.calendar_event_id), [ANNA]);
+      assert.deepEqual(assignmentsOf(id), [], 'a name is no assignment');
+      assert.equal(await change(ANNA, id), 403);
+      assert.equal((await as(ANNA, 'DELETE', `/calendar/${id}`)).status, 403);
+      assert.equal((await people([])).status, 200);
+      assert.equal(await change(ANNA, id), 403, 'taken off the birthday');
+      assert.equal((await as(CHRIS, 'DELETE', `/birthdays/${birthday.id}`)).status, 204);
+      assert.ok(rowOf(uid + suffix), 'the row stays until the next sync');
+      assert.equal(await change(ANNA, id), 403, 'the birthday is gone');
+    });
+
+    it(`${label}: the exception tells the person filter whom the birthday names (#4030)`, async () => {
+      const id = await imported();
+      const listed = async () => (await as(BEN, 'GET', '/calendar?from=2027-06-01&to=2027-06-30')).body.data;
+      const row = (await listed()).find((/** @type {any} */ e) => e.id === id);
+      assert.deepEqual([row.assigned_users, row.birthday_person_ids], [[], [ANNA]]);
+      assert.ok((await listed()).every((/** @type {any} */ e) => e.id === id || !('birthday_person_ids' in e)), 'only an exception carries it');
+      const byPerson = async (/** @type {number} */ who) => (await as(BEN, 'GET', `/calendar?from=2027-06-01&to=2027-06-30&assigned_to=${who}`)).body.data.map((/** @type {any} */ e) => e.id);
+      assert.deepEqual([await byPerson(ANNA), await byPerson(BEN)], [[id], []]);
+      const next = (/** @type {number} */ who) => getUpcomingEvents(db, /** @type {any} */ ({ userId: who, now: new Date('2027-06-10T10:00:00Z'), assignedTo: who })).map((/** @type {any} */ e) => e.id);
+      assert.deepEqual([next(ANNA), next(BEN)], [[id], []], 'the event tile and the family card');
+      assert.deepEqual((await as(BEN, 'GET', `/calendar/${id}`)).body.data.birthday_person_ids, [ANNA], 'also alone');
+      const days = (/** @type {number} */ who) => getEventsOverlappingDays(db, /** @type {any} */ ({ userId: who, fromKey: '2027-06-14', days: 7, assignedTo: who })).map((/** @type {any} */ e) => e.id);
+      assert.deepEqual([days(ANNA), days(BEN)], [[id], []], '"only mine" of the overview');
+      assert.equal((await people([])).status, 200);
+      assert.deepEqual((await listed()).find((/** @type {any} */ e) => e.id === id).birthday_person_ids, []);
+    });
+
+    it(`${label}: with birthdays switched off the exception is gone like its series (#4030)`, async () => {
+      const id = await imported();
+      const ids = async () => (await as(BEN, 'GET', '/calendar?from=2027-06-01&to=2027-06-30')).body.data.map((/** @type {any} */ e) => e.id);
+      assert.deepEqual(await ids(), [id]);
+      db.prepare("INSERT OR REPLACE INTO sync_config (key, value) VALUES ('disabled_modules', '[\"birthdays\"]')").run();
+      const reminder = [{ entity_type: 'event', entity_id: id }];
+      try {
+        assert.deepEqual(await ids(), []);
+        assert.deepEqual(withoutSwitchedOffModules(db, reminder), [], 'and so are its reminders');
+      } finally { db.prepare("DELETE FROM sync_config WHERE key = 'disabled_modules'").run(); }
+    });
+
+    it(`${label}: a creator who names themself keeps the right to the exception (#4030)`, async () => {
+      const made = await as(BEN, 'POST', '/birthdays', { name: 'Eva', birth_date: '2000-06-15', person_ids: [BEN, ANNA] });
+      birthday = made.body.data;
+      const id = await imported();
+      assert.deepEqual(assignmentsOf(id), [BEN]);
+      assert.equal(await change(BEN, id), 200);
+      assert.equal(await change(ANNA, id), 403);
+    });
+
+    it(`${label}: an assignment to the exception itself gives the right and outlives the names`, async () => {
+      const id = await imported();
+      db.prepare('INSERT INTO event_assignments (event_id, user_id) VALUES (?, ?)').run(id, BEN);
+      assert.equal(await change(BEN, id), 200);
+      assert.equal((await people([OWNER])).status, 200);
+      assert.deepEqual(assignmentsOf(id), [BEN]);
+    });
+
+    it(`${label}: the person whose birthday it is stays on the exception, the named one does not`, async () => {
+      assert.equal((await people([ANNA, BEN])).status, 200);
+      db.prepare('UPDATE birthdays SET family_user_id = ? WHERE id = ?').run(BEN, birthday.id);
+      const id = await imported();
+      assert.deepEqual(assignmentsOf(id), [BEN]);
+      assert.equal(await change(BEN, id), 200);
+      assert.equal(await change(ANNA, id), 403);
+    });
+
+    it(`${label}: an edit that made the named person the primary one changes nothing, a real assignee is copied`, async () => {
+      assert.equal((await as(CHRIS, 'PUT', `/calendar/${birthday.calendar_event_id}`, { icon: 'cake' })).status, 200);
+      const primary = () => db.prepare('SELECT assigned_to FROM calendar_events WHERE id = ?').get(birthday.calendar_event_id).assigned_to;
+      assert.equal(Number(primary()), ANNA);
+      db.prepare('INSERT INTO event_assignments (event_id, user_id) VALUES (?, ?)').run(birthday.calendar_event_id, OWNER);
+      const id = await imported();
+      assert.deepEqual(assignmentsOf(id), [OWNER]);
+      assert.equal(Number(rowOf(uid + suffix).assigned_to), OWNER);
+      assert.equal(await change(ANNA, id), 403);
+    });
+
+    if (source === 'apple') {
+      it('Apple: taking the series out of iCloud hands its exceptions no names either', async () => {
+        const id = await imported();
+        const narrowed = await as(CHRIS, 'PUT', `/calendar/${birthday.calendar_event_id}`, { visibility: 'assignees', remove_from_icloud: true });
+        assert.equal(narrowed.status, 200, JSON.stringify(narrowed.body));
+        assert.equal(db.prepare('SELECT visibility FROM calendar_events WHERE id = ?').get(id).visibility, 'assignees', 'it follows the series');
+        assert.deepEqual(assignmentsOf(id), []);
+        assert.equal(db.prepare('SELECT assigned_to FROM calendar_events WHERE id = ?').get(id).assigned_to, null);
+        assert.equal(await change(ANNA, id), 404);
+        assert.equal(await change(CHRIS, id), 200);
+      });
+    }
+
+    it(`${label}: the default person of the calendar does not step in for the names`, async () => {
+      fallback = ANNA;
+      const id = await imported();
+      assert.deepEqual(assignmentsOf(id), []);
+      assert.equal(await change(ANNA, id), 403);
+    });
+  }
 });

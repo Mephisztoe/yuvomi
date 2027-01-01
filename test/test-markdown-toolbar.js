@@ -12,8 +12,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, readdir } from 'node:fs/promises';
-import { renderMarkdownLight } from '../public/utils/html.js';
+import { readdir } from 'node:fs/promises';
+import { renderMarkdownLight } from '../public/utils/html.ts';
+import { pageSource } from './page-files.js';
+import { readFile } from './read-source.js';
 
 const read = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8');
 
@@ -39,7 +41,7 @@ function fakeTextarea(value, selectionStart = value.length, selectionEnd = selec
 // stubt `t(key)` auf den Schluessel selbst. Fuer die Platzhalter ist das genau
 // die richtige Probe - sichtbar wird, DASS einer benutzt wird.
 const de = JSON.parse(await read('public/locales/de.json'));
-const { applyFormat } = await import('/utils/markdown-toolbar.js');
+const { applyFormat } = await import('/utils/markdown-toolbar.ts');
 
 const apply = (text, format, start, end) => {
   const ta = fakeTextarea(text, start ?? text.length, end ?? start ?? text.length);
@@ -130,7 +132,7 @@ test('der Link ist ein Link, den der Renderer als sicher durchlaesst', () => {
 // --------------------------------------------------------------------------
 
 test('die Platzhalter kommen aus der Uebersetzung, nicht aus dem Quelltext', async () => {
-  const src = await read('public/utils/markdown-toolbar.js');
+  const src = await read('public/utils/markdown-toolbar.ts');
   // Sie landen IM Text des Nutzers, sind also Oberflaeche wie jede andere.
   for (const literal of ["'Text'", "'Code'", "'Linktext'", "'url'"]) {
     assert.ok(!src.includes(`|| ${literal}`), `Platzhalter ${literal} steht noch fest im Quelltext`);
@@ -144,10 +146,10 @@ test('die Platzhalter kommen aus der Uebersetzung, nicht aus dem Quelltext', asy
 // Eine Leiste, zwei Aufrufer
 // --------------------------------------------------------------------------
 
-test('Notizen und Aufgaben ziehen dieselbe Leiste aus derselben Datei', async () => {
-  for (const page of ['public/pages/notes.js', 'public/pages/tasks.js']) {
-    const src = await read(page);
-    assert.match(src, /from '\/utils\/markdown-toolbar\.js'/, `${page} muss die geteilte Leiste importieren`);
+test('Notizen und Aufgaben ziehen dieselbe Leiste aus derselben Datei', () => {
+  for (const page of ['notes', 'tasks']) {
+    const src = pageSource(page);
+    assert.match(src, /from '\/utils\/markdown-toolbar\.(?:js|ts)'/, `${page} muss die geteilte Leiste importieren`);
     assert.match(src, /renderMarkdownToolbar\(\)/, `${page} muss sie rendern`);
     assert.match(src, /wireMarkdownToolbar\(/, `${page} muss sie verdrahten`);
     assert.ok(!/function applyFormat\s*\(/.test(src), `${page} darf keine eigene Fassung halten`);
@@ -155,8 +157,9 @@ test('Notizen und Aufgaben ziehen dieselbe Leiste aus derselben Datei', async ()
 });
 
 test('die Aufgaben-Notiz traegt die Leiste ueber ihrem Textfeld', async () => {
-  const src = await read('public/pages/tasks.js');
-  const i = src.indexOf('${renderMarkdownToolbar()}');
+  const src = pageSource('tasks');
+  // 2c: the task form is a lit template, the shared string helper sits in foreign().
+  const i = src.indexOf('${foreign(renderMarkdownToolbar())}');
   assert.ok(i > 0, 'die Leiste muss im Markup stehen');
   const after = src.slice(i, i + 400);
   assert.match(after, /id="task-description"/, 'sie gehoert direkt ueber das Notizfeld');
@@ -180,7 +183,7 @@ test('die Leiste ist eine geteilte Komponente mit eigenem, global geladenem CSS'
 });
 
 test('die Leiste ist eine Toolbar mit benannten Knoepfen und echten Trennern', async () => {
-  const src = await read('public/utils/markdown-toolbar.js');
+  const src = await read('public/utils/markdown-toolbar.ts');
   assert.match(src, /role="toolbar"/);
   assert.match(src, /role="separator"/);
   assert.match(src, /aria-label="\$\{esc\(a\.label\)\}"/, 'ein title allein ist kein Name');
@@ -223,7 +226,7 @@ test('die markdown-Sektion steht in allen Locales und traegt jeden Schluessel', 
 // Finger gerade zielt), laeuft einzeilig und ist EIN Tab-Stopp.
 // --------------------------------------------------------------------------
 
-const { renderMarkdownToolbar, wireMarkdownToolbar } = await import('/utils/markdown-toolbar.js');
+const { renderMarkdownToolbar, wireMarkdownToolbar } = await import('/utils/markdown-toolbar.ts');
 
 function fakeToolbarDom() {
   const listeners = (target) => {

@@ -21,8 +21,8 @@ import { daysBetweenDateKeys, shiftDateKey } from '../utils/timezone.js';
 
 /**
  * Wie weit die Kachel schaut. DIESELBE ZAHL wie `EXPIRY_SOON_DAYS` der
- * Vorratsseite (public/utils/pantry-status.js), über die Erinnerung, die genau
- * diesen Zustandswechsel ankündigt - ein Guard in test/test-frontend-audit.js
+ * Vorratsseite (public/utils/pantry-status.ts), über die Erinnerung, die genau
+ * diesen Zustandswechsel ankündigt - test/test-pantry-expiry-reminders.js
  * hält beide zusammen. Die Kachel zeigt damit genau das, was die Vorratsseite
  * „läuft bald ab" nennt, und nicht eine dritte Vorstellung von „bald".
  */

@@ -8,6 +8,7 @@
 
 import express from 'express';
 import * as db from '../db.js';
+import { withTx } from '../db/tx.ts';
 import { getBalance, isEnrolled, ledgerBalanceSql, postLedger, CATALOG_SELECT, activeCatalog } from '../services/rewards.js';
 import {
   closeFormerMoney, closeMoneyAccount, creditFits, ensureMoneyAccount, hasMoneyAccount, isFormerMoneyAccount,
@@ -16,6 +17,7 @@ import {
   parseMoneyAmount, postMoney, readOptionalText, readPlanInput, resolveMoneyCurrency, savePlan,
 } from '../services/reward-money.js';
 import { minorUnit } from '../services/split-expenses.js';
+import { notifyRewardDecision, notifyRewardRequest } from '../services/reward-notices.js';
 import { isHouseholdMember } from '../services/household-members.js';
 import { householdMemberSql, memberOrderSql, memberPositionSql, newNonMembers, nonMemberMessage } from '../services/household-members.js';
 import { isAdminRequest, refuseAdmin, requireAdmin } from '../middleware/require-admin.js';
@@ -66,7 +68,8 @@ function balancesOfEnrolled(d) {
   const rows = d.prepare(`
     SELECT u.id, u.display_name, u.avatar_color, u.avatar_data, u.family_role,
            ${memberPositionSql('u')} AS sort_order,
-           ${ledgerBalanceSql('points', 'u.id')} AS balance
+           ${ledgerBalanceSql('points', 'u.id')} AS balance,
+           p.goal_catalog_id AS goal_id
     FROM users u
     JOIN reward_participants p ON p.user_id = u.id AND p.enabled = 1
     WHERE ${MEMBER_FILTER}
@@ -117,7 +120,8 @@ router.get('/overview', validateRequest(), (req, res) => {
   // angelegte Prämien, Aufgaben mit Punktewert).
   const participantCount = d.prepare(`SELECT COUNT(*) AS n FROM reward_participants p JOIN users u ON u.id = p.user_id WHERE p.enabled = 1 AND ${MEMBER_FILTER}`).get().n;
   const catalogCount = d.prepare('SELECT COUNT(*) AS n FROM reward_catalog WHERE is_active = 1').get().n;
-  const pointedTaskCount = d.prepare('SELECT COUNT(*) AS n FROM tasks WHERE points > 0').get().n;
+  const pointedTaskCount = d.prepare(`SELECT COUNT(*) AS n FROM tasks t WHERE t.points > 0 AND ${taskVisibleWhere(taskReader(req), 't')}`)
+    .get({ me: actingUser(req) }).n;
   res.json({ data: {
     balances, catalog, pendingCount: pending, moneyPendingCount: moneyPending,
     isAdmin: isAdminRequest(req), me: actingUser(req),
@@ -156,7 +160,7 @@ router.put('/participants/:userId', requireAdmin, validateRequest(), (req, res) 
   // abgeschaltet ist sie keine mehr, und neu anlegen geht nicht.
   if (enabled === 1) {
     const current = db.get().prepare('SELECT enabled FROM reward_participants WHERE user_id = ?').get(userId);
-    const strangers = newNonMembers([userId], { stored: current?.enabled === 1 ? [userId] : [] });
+    const strangers = newNonMembers(db.get(), [userId], { stored: current?.enabled === 1 ? [userId] : [] });
     if (strangers.length) return res.status(400).json({ error: nonMemberMessage(strangers), code: 400 });
   }
 
@@ -167,6 +171,32 @@ router.put('/participants/:userId', requireAdmin, validateRequest(), (req, res) 
   `).run(userId, enabled);
 
   res.json({ data: { user_id: userId, enabled: enabled === 1 } });
+});
+
+// --------------------------------------------------------
+// PUT /participants/:userId/goal - the reward a participant saves for (#1359).
+// The own goal, or anybody's for an administrator; `null` clears it. Displays and
+// members without write access never get here (display-scopes.js, module gate).
+// --------------------------------------------------------
+router.put('/participants/:userId/goal', validateRequest(), (/** @type {any} */ req, /** @type {any} */ res) => {
+  const d = db.get();
+  const userId = toInt(req.params.userId);
+  if (userId !== actingUser(req) && !isAdminRequest(req)) return refuseAdmin(req, res);
+  if (!isEnrolled(d, userId))
+    return res.status(400).json({ error: 'User does not participate in the reward system.', code: 400, reason: 'rewards_not_participating' });
+
+  const goalId = req.body.catalog_id;
+  if (goalId !== null) {
+    const item = d.prepare('SELECT * FROM reward_catalog WHERE id = ? AND is_active = 1').get(goalId);
+    if (!item) return res.status(404).json({ error: 'Reward not found.', code: 404, reason: 'rewards_reward_not_found' });
+    if (soldOut(d, item)) return res.status(409).json({ error: 'No units of this reward are left.', code: 409, reason: 'out_of_stock' });
+  }
+
+  d.prepare(`
+    UPDATE reward_participants SET goal_catalog_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE user_id = ?
+  `).run(goalId, userId);
+  res.json({ data: { user_id: userId, goal_id: goalId } });
 });
 
 // --------------------------------------------------------
@@ -310,10 +340,18 @@ const ledgerTaskVisibleSql = (reader) => `(
   OR (l.task_id IS NULL AND (l.type IN ('bonus', 'adjust', 'redeem') OR l.redemption_id IS NOT NULL))
 )`;
 
+/**
+ * DER WUNSCHTEXT DER ANFRAGE folgt der Subjektregel von GET /redemptions, nicht
+ * der Aufgabenregel oben: Entscheider sehen ihn an jeder Zeile, alle anderen nur
+ * an ihrer eigenen.
+ * @param {boolean} admin */
+const ledgerNoteVisibleSql = (admin) => (admin ? '1 = 1' : 'l.user_id = @me');
+
 router.get('/ledger', validateRequest(), (req, res) => {
   const limit = Math.min(Math.max(toInt(req.query.limit) || 100, 1), 500);
   const userId = req.query.user_id != null && req.query.user_id !== '' ? toInt(req.query.user_id) : null;
   const taskVisible = ledgerTaskVisibleSql(taskReader(req));
+  const noteVisible = ledgerNoteVisibleSql(isAdminRequest(req));
   const rows = db.get().prepare(`
     SELECT l.id, l.user_id, l.delta, l.type,
            CASE WHEN ${taskVisible} THEN l.reason  END AS reason,
@@ -323,12 +361,14 @@ router.get('/ledger', validateRequest(), (req, res) => {
            -- darf auch nicht erfahren, wie spaet sie erledigt wurde.
            CASE WHEN ${taskVisible} THEN l.decay_days END AS decay_days,
            CASE WHEN ${taskVisible} THEN l.base_points END AS base_points,
+           CASE WHEN ${noteVisible} THEN r.note END AS note,
            l.redemption_id, l.created_at,
            u.display_name AS user_name, u.avatar_color AS user_color, u.avatar_data AS user_avatar,
            a.display_name AS actor_name
     FROM reward_ledger l
     JOIN users u ON u.id = l.user_id
     LEFT JOIN users a ON a.id = l.created_by
+    LEFT JOIN reward_redemptions r ON r.id = l.redemption_id
     WHERE l.unit = 'points'
     ${userId ? 'AND l.user_id = @userId' : ''}
     ORDER BY l.created_at DESC, l.id DESC
@@ -446,7 +486,7 @@ router.post('/redemptions', validateRequest(), (req, res) => {
   // verschiebt diese Grenze nicht, in keine Richtung.
   let targetId;
   if (isDisplayRequest(req)) {
-    const actor = displayActingPerson(req, req.body?.user_id, 'rewards', { db: d });
+    const actor = displayActingPerson(d, req, req.body?.user_id, 'rewards');
     if (!actor.ok) return res.status(actor.status).json({ error: actor.error, code: actor.status, ...(actor.reason ? { reason: actor.reason } : {}) });
     targetId = actor.userId;
   } else {
@@ -475,7 +515,7 @@ router.post('/redemptions', validateRequest(), (req, res) => {
   // ist synchron; jedes `await` vor einem DB-Aufruf waere genau dieser
   // Aussetzer - deshalb steht in diesem Handler keines, und die Stueckzahl
   // wird IN der Transaktion gezaehlt statt davor.
-  const ausgang = d.transaction(() => {
+  const ausgang = withTx(d, () => {
     if (soldOut(d, item)) return { soldOut: true };
     const r = autoFulfill
       ? d.prepare(`
@@ -492,7 +532,7 @@ router.post('/redemptions', validateRequest(), (req, res) => {
       reason: item.name, redemptionId: r.lastInsertRowid, createdBy: me,
     });
     return { id: r.lastInsertRowid };
-  })();
+  });
 
   if (ausgang.soldOut) {
     return res.status(409).json({
@@ -501,6 +541,7 @@ router.post('/redemptions', validateRequest(), (req, res) => {
   }
 
   const row = d.prepare('SELECT * FROM reward_redemptions WHERE id = ?').get(ausgang.id);
+  notifyRewardRequest(d, row, me);
   res.status(201).json({ data: row });
 });
 
@@ -538,7 +579,7 @@ function fileMoneyRequest(req, res, d, me) {
   }
   const targetId = req.body?.user_id != null && isAdminRequest(req) ? toInt(req.body.user_id) : me;
   if (!targetId) return res.status(400).json({ error: 'user_id is required.', code: 400 });
-  if (!isHouseholdMember(targetId, { db: d }) || !hasMoneyAccount(d, targetId)) {
+  if (!isHouseholdMember(d, targetId) || !hasMoneyAccount(d, targetId)) {
     return res.status(400).json({ error: 'This person has no pocket money account.', code: 400, reason: 'no_money_account' });
   }
   let amount;
@@ -555,7 +596,7 @@ function fileMoneyRequest(req, res, d, me) {
     throw err;
   }
 
-  const out = d.transaction(() => {
+  const out = withTx(d, () => {
     if (kind === 'withdrawal' && moneyBalance(d, targetId) < amount) return { insufficient: true };
     // `reward_name` ist NOT NULL und hat bei Geld nichts zu halten: dort steht
     // die Art der Anfrage als fester Marker, den die Oberflaeche uebersetzt.
@@ -564,11 +605,12 @@ function fileMoneyRequest(req, res, d, me) {
       VALUES (?, NULL, ?, ?, ?, NULL, ?, ?, ?)
     `).run(targetId, kind, currency, kind, amount, note, me);
     return { id: r.lastInsertRowid };
-  })();
+  });
   if (out.insufficient) {
     return res.status(400).json({ error: 'Insufficient funds.', code: 400, reason: 'insufficient_funds' });
   }
   const row = d.prepare('SELECT * FROM reward_redemptions WHERE id = ?').get(out.id);
+  notifyRewardRequest(d, row, me);
   return res.status(201).json({ data: row });
 }
 
@@ -590,13 +632,13 @@ function fileMoneyRequest(req, res, d, me) {
  */
 function decideMoneyRequest(res, d, row, action, me) {
   const nextStatus = action === 'fulfill' ? 'fulfilled' : action === 'reject' ? 'rejected' : 'cancelled';
-  const refused = d.transaction(() => {
+  const refused = withTx(d, () => {
     if (action === 'fulfill') {
       // EIN EHEMALIGES KONTO WIRD NUR NOCH AUSGEZAHLT, und zwar von den Eltern
       // direkt. Eine Anfrage, die das Deaktivieren ueberlebt hat (aelter als
       // die Regel), wird hier nicht mehr freigegeben, sondern storniert - die
       // Einzahlung landete sonst auf einem Konto, das keine Liste mehr zeigt.
-      if (!isHouseholdMember(row.user_id, { db: d })) {
+      if (!isHouseholdMember(d, row.user_id)) {
         closeFormerMoney(d, row.user_id);
         return 'account_deactivated';
       }
@@ -615,8 +657,9 @@ function decideMoneyRequest(res, d, row, action, me) {
       WHERE id = ?
     `).run(nextStatus, me, row.id);
     return null;
-  })();
+  });
   const updated = d.prepare('SELECT * FROM reward_redemptions WHERE id = ?').get(row.id);
+  notifyRewardDecision(d, updated, me);
   if (refused === 'insufficient_funds') {
     return res.status(409).json({
       error: 'The balance no longer covers this withdrawal; the request stays open.',
@@ -685,7 +728,7 @@ function reopenRedemption(req, res, d, row, me) {
   if (!Number.isFinite(decidedMs) || Date.now() - decidedMs > REOPEN_WINDOW_MINUTES * 60_000) {
     return res.status(409).json({ error: 'This decision can no longer be taken back.', code: 409, reason: 'rewards_reopen_expired' });
   }
-  const refused = d.transaction(() => {
+  const refused = withTx(d, () => {
     const money = row.kind !== 'reward';
     const settle = money
       ? (row.status === 'fulfilled' ? d.prepare(`SELECT id, delta FROM reward_ledger WHERE redemption_id = ? AND unit = 'money'`).all(row.id) : [])
@@ -704,7 +747,7 @@ function reopenRedemption(req, res, d, row, me) {
       WHERE id = ?
     `).run(row.id);
     return null;
-  })();
+  });
   if (refused === 'insufficient_funds') {
     return res.status(409).json({ error: 'The balance no longer allows taking this back.', code: 409, reason: 'insufficient_funds' });
   }
@@ -763,7 +806,7 @@ router.patch('/redemptions/:id', validateRequest(), (req, res) => {
   // findet. Gezaehlt wird wieder IN der Transaktion - zwei Eltern, die
   // gleichzeitig zwei Anfragen auf dieselbe letzte Einheit freigeben, duerfen
   // nicht beide durchkommen.
-  const vergriffen = d.transaction(() => {
+  const vergriffen = withTx(d, () => {
     const item = row.catalog_id != null
       ? d.prepare('SELECT id, quantity FROM reward_catalog WHERE id = ?').get(row.catalog_id)
       : null;
@@ -783,9 +826,10 @@ router.patch('/redemptions/:id', validateRequest(), (req, res) => {
       WHERE id = ?
     `).run(status, leer ? 'out_of_stock' : null, me, row.id);
     return leer;
-  })();
+  });
 
   const updated = d.prepare('SELECT * FROM reward_redemptions WHERE id = ?').get(row.id);
+  notifyRewardDecision(d, updated, me);
   if (vergriffen) {
     return res.status(409).json({
       error: 'No units of this reward are left; the request was rejected and the points returned.',
@@ -857,7 +901,7 @@ router.post('/money/entries', requireAdmin, validateRequest(), (req, res) => {
   // EIN EHEMALIGES KONTO WIRD NUR NOCH AUSGEZAHLT: abziehen ja (nie unter
   // null), gutschreiben nein. Wer sonst kein Haushaltsmitglied ist (Gast,
   // Hauspersonal), hat kein Taschengeld.
-  if (!isHouseholdMember(userId, { db: d })) {
+  if (!isHouseholdMember(d, userId)) {
     if (!isFormerMoneyAccount(d, userId) || !hasMoneyAccount(d, userId))
       return res.status(400).json({ error: 'Only household members can have pocket money.', code: 400 });
     if (direction !== 'debit') {
@@ -880,7 +924,7 @@ router.post('/money/entries', requireAdmin, validateRequest(), (req, res) => {
   }
   if (direction === 'credit' && !creditFits(d, userId, amount))
     return res.status(400).json({ error: 'amount is too large.', code: 400 });
-  const insufficient = d.transaction(() => {
+  const insufficient = withTx(d, () => {
     if (direction === 'debit' && moneyBalance(d, userId) < amount) return true;
     // Die erste Gutschrift der Eltern eroeffnet das Konto mit.
     if (direction === 'credit') ensureMoneyAccount(d, userId, actingUser(req));
@@ -889,7 +933,7 @@ router.post('/money/entries', requireAdmin, validateRequest(), (req, res) => {
       reason, createdBy: actingUser(req), currency,
     });
     return false;
-  })();
+  });
   if (insufficient) return res.status(400).json({ error: 'Insufficient funds.', code: 400, reason: 'insufficient_funds' });
   res.status(201).json({ data: { user_id: userId, balance_minor: moneyBalance(d, userId), currency, minor_unit: minorUnit(currency) } });
 });
@@ -903,7 +947,7 @@ router.post('/money/accounts', requireAdmin, validateRequest(), (req, res) => {
   const userId = toInt(req.body?.user_id);
   if (!Number.isFinite(userId) || !d.prepare('SELECT id FROM users WHERE id = ?').get(userId))
     return res.status(404).json({ error: 'User not found.', code: 404 });
-  if (!isHouseholdMember(userId, { db: d })) {
+  if (!isHouseholdMember(d, userId)) {
     if (isFormerMoneyAccount(d, userId)) {
       return res.status(409).json({
         error: 'This account is deactivated; no pocket money account can be opened for it.', code: 409, reason: 'account_deactivated',
@@ -913,13 +957,13 @@ router.post('/money/accounts', requireAdmin, validateRequest(), (req, res) => {
   }
   let opened;
   try {
-    opened = d.transaction(() => {
+    opened = withTx(d, () => {
       const account = ensureMoneyAccount(d, userId, actingUser(req));
       // Ein mitgeschickter Code muss der des Kontos sein - bei einem neuen
       // also die Haushaltswaehrung. Sonst rollt die Transaktion zurueck.
       if (account.created) resolveMoneyCurrency(d, userId, req.body?.currency);
       return account;
-    })();
+    });
   } catch (err) {
     if (err?.name === 'SplitInputError') return moneyInputRefusal(res, err);
     throw err;
@@ -950,7 +994,7 @@ router.put('/money/plans/:userId', requireAdmin, validateRequest(), (req, res) =
   const userId = toInt(req.params.userId);
   if (!Number.isFinite(userId) || !d.prepare('SELECT id FROM users WHERE id = ?').get(userId))
     return res.status(404).json({ error: 'User not found.', code: 404 });
-  if (!isHouseholdMember(userId, { db: d })) {
+  if (!isHouseholdMember(d, userId)) {
     // Der Plan eines ehemaligen Kontos bleibt pausiert: weder aendern noch
     // fortsetzen. Beenden (DELETE) geht weiter.
     if (isFormerMoneyAccount(d, userId)) {

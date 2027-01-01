@@ -26,7 +26,9 @@ import {
   KOREAN_PARTICLE_FORMS,
   buildFormPattern,
   resolveKoreanParticles,
-} from '../public/utils/korean-particles.js';
+} from '../public/shared/korean-particles.ts';
+import { REMINDER_ORIGINS } from '../server/services/notifications.js';
+import { DEFAULT_CATEGORY_I18N } from '../public/shared/shopping-category-keys.ts';
 
 const LOCALE_DIR = new URL('../public/locales/', import.meta.url);
 const localeFile = (locale) => JSON.parse(readFileSync(new URL(`${locale}.json`, LOCALE_DIR), 'utf8'));
@@ -368,7 +370,7 @@ test('Guard: ko.json enthaelt keine Doppelform, die der Aufloeser nicht kennt', 
       if (!KNOWN.has(form)) unknown.push(`${key}: ${form}`);
     }
   }
-  assert.deepEqual(unknown, [], 'neue Doppelform: in public/utils/korean-particles.js aufnehmen oder ausschreiben');
+  assert.deepEqual(unknown, [], 'neue Doppelform: in public/shared/korean-particles.ts aufnehmen oder ausschreiben');
 });
 
 test('Guard: zaehlt im Bestand genau die bekannten Formen (kein blinder Scanner)', () => {
@@ -546,10 +548,36 @@ const de = flattenLocale(localeFile('de'));
  * Eintrag macht den Test rot, statt still an der Pruefung vorbeizulaufen.
  */
 const DYNAMIC_KEY_SITES = {
+  'services/sign-in-changes.js|`signInChanges.${kind}`': () => [
+    'passkey_added', 'passkey_removed', 'passkeys_removed', 'password_changed', 'password_set', 'password_removed',
+    'two_factor_enabled', 'two_factor_disabled', 'recovery_codes_regenerated', 'oidc_linked', 'oidc_unlinked',
+  ].map((kind) => `signInChanges.${kind}`),
   // reminderPayload(): `translate(locale, origin.titleKey)` - die Titel der
-  // Herkunftstabelle REMINDER_ORIGINS in derselben Datei.
-  'services/notifications.js|origin.titleKey': (code) => [...code.matchAll(/\btitleKey:\s*'([^']+)'/g)].map((m) => m[1]),
+  // Herkunftstabelle REMINDER_ORIGINS, importiert statt aus dem Text geschnitten.
+  'services/notifications.js|origin.titleKey': () => Object.values(REMINDER_ORIGINS).map((o) => o.titleKey),
+  // #1749: reward-notices.js, payloadFor() - je Art der Anfrage die Anfrage und
+  // die zwei Ausgaenge.
+  'services/reward-notices.js|key': () => ['Reward', 'Withdrawal', 'Deposit']
+    .flatMap((kind) => ['Request', 'Approved', 'Rejected'].map((what) => `rewards.notify${kind}${what}`)),
+  // buildMealsFeed() (#1759): der Name der Mahlzeit, solange der Haushalt keinen eigenen gesetzt hat.
+  'services/meals-ics.js|(TYPE_LABEL_KEYS)[meal.meal_type]': () => ['meals.typeBreakfast', 'meals.typeLunch', 'meals.typeDinner', 'meals.typeSnack'],
+  // householdCategories(): `translate(locale, DEFAULT_CATEGORY_I18N[name])` -
+  // die Namen der eingebauten Einkaufskategorien, importiert statt aus dem Text geschnitten.
+  'services/recipe-providers/household-categories.js|DEFAULT_CATEGORY_I18N[name]': () => Object.values(DEFAULT_CATEGORY_I18N),
+  // notifyAdmins(): title and page names, the provider's name, and the body - read from its callers.
+  'services/admin-notices.js|key': () => [
+    ...adminNoticeKeys(/\btitleKey: ('[^']+')/g), ...adminNoticeKeys(/\bpathKeys: \[([^\]]+)\]/g),
+    'settings.googleCalendar', 'settings.outlookCalendar',
+  ],
+  'services/admin-notices.js|bodyKey': () => adminNoticeKeys(/\bbodyKey: ('[^']+')/g),
 };
+
+/** The keys the callers of notifyAdmins() write behind one property. @param {RegExp} property */
+function adminNoticeKeys(property) {
+  return serverSourceFiles().map((url) => readFileSync(url, 'utf8')).filter((code) => code.includes('notifyAdmins('))
+    .flatMap((code) => [...code.matchAll(property)])
+    .flatMap(([, list]) => [...list.matchAll(/'([^']+)'/g)].map(([, key]) => key));
+}
 
 function serverSourceFiles(dir = SERVER_DIR, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -632,12 +660,15 @@ test('Server-Schluessel: jeder Aufruf von translate() ist aufgeloest, auch die d
   }
 });
 
-test('Server-Schluessel: kein ko-Text, den der Server ruft, behaelt eine Doppelform hinter Hangul', () => {
-  const { keys } = serverTranslateKeys();
+// Ueber JEDEN ko-Text statt nur ueber die, die der Scanner oben im Server
+// findet: eine Obermenge, und der Block haengt nicht an der Schreibweise der
+// Aufrufe (dass jeder Server-Schluessel in ko.json steht, haelt der Block davor
+// ueber de.json und die Vollstaendigkeits-Guards der Locales).
+test('Server-Schluessel: kein ko-Text behaelt in der translate() des Servers eine Doppelform hinter Hangul', () => {
   const wrong = [];
-  for (const key of keys.keys()) {
-    const template = ko.get(key);
-    if (typeof template !== 'string') { wrong.push(`${key}: fehlt in ko.json`); continue; }
+  let checked = 0;
+  for (const [key, template] of ko) {
+    if (typeof template !== 'string') continue;
     for (const value of ['지우', '민준']) {
       const params = Object.fromEntries([...template.matchAll(/\{\{(\w+)\}\}/g)].map((m) => [m[1], value]));
       const got = translate('ko', key, params);
@@ -645,11 +676,13 @@ test('Server-Schluessel: kein ko-Text, den der Server ruft, behaelt eine Doppelf
         // Eine Doppelform direkt hinter einem Platzhalter (samt Anfuehrungszeichen).
         // Maskiert wird ueber den Helfer selbst - keine zweite Escape-Regel.
         const behindPlaceholder = new RegExp(`\\}\\}${CLOSING_QUOTES}*(?:${buildFormPattern([form]).source})`);
-        if (behindPlaceholder.test(template) && got.includes(form)) {
-          wrong.push(`${key} (${value}) -> ${got}`);
+        if (behindPlaceholder.test(template)) {
+          checked += 1;
+          if (got.includes(form)) wrong.push(`${key} (${value}) -> ${got}`);
         }
       }
     }
   }
   assert.deepEqual(wrong, []);
+  assert.ok(checked > 0, 'kein blinder Lauf: ko.json hat Doppelformen hinter Platzhaltern');
 });

@@ -14,10 +14,13 @@ process.env.DB_PATH = ':memory:';
 
 import test, { beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 
 const db = await import('../server/db.js');
 const sync = await import('../server/services/recipe-provider-sync.js');
 const { _setAdapterFactory } = await import('../server/services/recipe-providers/index.js');
+const { assignPantryProduct } = await import('../server/services/pantry-products.js');
+const { handOverToShoppingList } = await import('../server/services/kitchen-handover.js');
 const conn = db.get();
 
 const OWNER = conn.prepare(`INSERT INTO users (username, display_name, password_hash, role) VALUES ('owner','Owner','x','member')`).run().lastInsertRowid;
@@ -146,6 +149,18 @@ test('sync(): neues mirrorFormat des Adapters → Bestandsrezept wird einmal neu
   assert.equal(second.updated, 0);
 });
 
+test('sync(): preparation des Adapters landet in recipes.preparation, bei Insert und Update (#1751)', async () => {
+  const accountId = newAccount('Zubereitung');
+  const stored = () => conn.prepare('SELECT preparation FROM recipes WHERE provider_account_id = ?').get(accountId).preparation;
+  for (const [updatedAt, preparation] of [['2026-01-01T00:00:00Z', '1. Kochen.'], ['2026-02-01T00:00:00Z', '1. Backen.'], ['2026-03-01T00:00:00Z', null]]) {
+    _setAdapterFactory(fakeAdapter([{ id: 'uuid-pie', ref: 'pie', updatedAt }], { pie: {
+      id: 'uuid-pie', updatedAt, slug: 'pie', title: 'Pie', notes: null, preparation, hasImage: false, ingredients: [],
+    } }));
+    await sync.sync();
+    assert.equal(stored(), preparation);
+  }
+});
+
 // #2558 / #2355: die Portionen des Quellrezepts landen in recipes.servings,
 // beim Anlegen wie beim Aktualisieren; faellt die Angabe beim Provider weg,
 // wird sie auch hier wieder leer.
@@ -165,6 +180,67 @@ test('sync(): servings des Adapters landet in recipes.servings, bei Insert und U
   assert.equal(servingsNow(), 3);
   await run('2026-01-03T00:00:00Z', null);
   assert.equal(servingsNow(), null);
+});
+
+// #1329: die Naehrwerte der Quelle. `null` je Wert heisst "nicht angegeben" und leert
+// ihn; fehlt die ganze Angabe, bleibt der letzte bekannte Stand stehen.
+test('sync(): nutrition des Adapters landet in den acht Spalten, ohne Angabe bleibt der letzte Stand (#1329)', async () => {
+  const accountId = newAccount('Naehrwerte');
+  const columns = ['energy_kcal', 'fat_g', 'saturated_fat_g', 'carbs_g', 'sugar_g', 'protein_g', 'salt_g', 'fiber_g'];
+  const stored = () => conn.prepare(`SELECT ${columns.map((c) => `nutrition_${c} AS ${c}`).join(', ')} FROM recipes WHERE provider_account_id = ?`).get(accountId);
+  let day = 0;
+  const run = async (/** @type {object} */ extra) => {
+    const updatedAt = `2026-01-0${++day}T00:00:00Z`;
+    _setAdapterFactory(fakeAdapter([{ id: 'uuid-lasagna', ref: 'lasagna', updatedAt }], { lasagna: {
+      id: 'uuid-lasagna', updatedAt, slug: 'lasagna', title: 'Lasagna', notes: null, hasImage: false, servings: 6, ingredients: [], ...extra,
+    } }));
+    await sync.sync();
+  };
+  const full = { energy_kcal: 307, fat_g: 18, saturated_fat_g: 9, carbs_g: 18, sugar_g: 10, protein_g: 20, salt_g: 1.44, fiber_g: 0 };
+  await run({ nutrition: full });
+  assert.deepEqual(stored(), full, 'beim Anlegen');
+  await run({ nutrition: { ...full, energy_kcal: 310, sugar_g: null } });
+  assert.deepEqual(stored(), { ...full, energy_kcal: 310, sugar_g: null }, 'beim Aktualisieren, ein geleerter Wert ist leer');
+  await run({ nutrition: Object.fromEntries(columns.map((c) => [c, null])) });
+  assert.deepEqual(stored(), Object.fromEntries(columns.map((c) => [c, null])), 'bei der Quelle ganz geleert');
+  await run({ nutrition: { ...full, energy_kcal: 310, sugar_g: null } });
+  await run({ nutrition: null });
+  assert.deepEqual(stored(), { ...full, energy_kcal: 310, sugar_g: null }, 'keine Angabe');
+  await run({});
+  assert.deepEqual(stored(), { ...full, energy_kcal: 310, sugar_g: null }, 'ein Adapter ohne das Feld (Tandoor)');
+});
+
+test('sync(): ein vor #1329 gespiegeltes, bei Mealie unveraendertes Rezept bekommt die Naehrwerte im naechsten Lauf, danach kein Abruf mehr', async (t) => {
+  const recipe = await labelledMealie(t, [null]);
+  await sync.sync();
+  const { stamp } = /** @type {{ stamp: string }} */ (conn.prepare("SELECT provider_updated_at AS stamp FROM recipes WHERE provider_recipe_id = 'uuid-l'").get());
+  assert.match(stamp, /#f\d+#c/);
+  conn.prepare("UPDATE recipes SET provider_updated_at = ? WHERE provider_recipe_id = 'uuid-l'").run(stamp.replace(/#f\d+/, '#f6'));
+  recipe.nutrition = { calories: '307', sodiumContent: '577' };
+  const row = () => conn.prepare("SELECT nutrition_energy_kcal AS energy, nutrition_salt_g AS salt, nutrition_fat_g AS fat FROM recipes WHERE provider_recipe_id = 'uuid-l'").get();
+  assert.deepEqual(row(), { energy: null, salt: null, fat: null });
+  await sync.sync();
+  assert.deepEqual(row(), { energy: 307, salt: 1.44, fat: null });
+  assert.equal(recipe.fetched, 2);
+  await sync.sync();
+  assert.equal(recipe.fetched, 2, 'unveraendert, also kein Abruf');
+});
+
+test('sync(): Gruppen der Zutaten landen an ihrer ersten Zutat; ein aelterer Spiegel holt sie im naechsten Lauf nach (#2822)', async (t) => {
+  const recipe = await labelledMealie(t, [null, null, null]);
+  await sync.sync();
+  const { id, stamp } = /** @type {{ id: number, stamp: string }} */ (conn.prepare("SELECT id, provider_updated_at AS stamp FROM recipes WHERE provider_recipe_id = 'uuid-l' ORDER BY id DESC").get());
+  const groups = () => conn.prepare('SELECT name, group_title AS title FROM recipe_ingredients WHERE recipe_id = ? ORDER BY id').all(id).map((/** @type {any} */ r) => [r.name, r.title]);
+  assert.deepEqual(groups(), [['item-0', null], ['item-1', null], ['item-2', null]]);
+  conn.prepare('UPDATE recipes SET provider_updated_at = ? WHERE id = ?').run(stamp.replace(/#f\d+/, '#f7'), id);
+  recipe.titles = ['Dough', null, 'Filling'];
+  await sync.sync();
+  assert.deepEqual(groups(), [['item-0', 'Dough'], ['item-1', null], ['item-2', 'Filling']]);
+  recipe.titles = [];
+  recipe.updatedAt = '2026-01-02T00:00:00Z';
+  await sync.sync();
+  assert.deepEqual(groups(), [['item-0', null], ['item-1', null], ['item-2', null]], 'bei der Quelle entfernt');
+  assert.equal(recipe.fetched, 3);
 });
 
 test('sync(): unveränderte updatedAt, aber geänderte external_url → recipe_url wird trotzdem neu gebaut, ohne getRecipe erneut aufzurufen', async () => {
@@ -482,7 +558,7 @@ const withCode = (code) => Object.assign(new Error(`getaddrinfo ${code} mealie`)
 const failureRow = (id) => conn.prepare(
   'SELECT last_error, last_error_reason, last_error_params, last_sync FROM recipe_provider_accounts WHERE id = ?',
 ).get(id);
-const statusOf = (id) => sync.getStatus().find((a) => a.id === id);
+const statusOf = (id) => sync.getStatus(conn).find((a) => a.id === id);
 
 test('syncOne(): ein Fehlschlag speichert seinen Fall neben dem Text, getStatus liefert ihn (#1909)', async () => {
   const accountId = newAccount('FallJeKlasse');
@@ -559,69 +635,65 @@ test('getStatus(): unlesbare Zahlen werden null, ein Fall ohne Text zaehlt nicht
 });
 
 // =========================================================================
-// Die bestaetigte Zuordnung Zutat -> Vorratszeile (#1314) am Spiegel-Weg
+// Die bestaetigte Zuordnung Zutat -> Produkt (#1314, #1448 Teil 4) am Spiegel-Weg
 // =========================================================================
 
 /*
  * DERSELBE VORGANG WIE `PUT /recipes/:id`, NUR OHNE MENSCHEN DAVOR: ein
  * Spiegel-Lauf loescht die Zutaten eines Rezepts und legt sie neu an. Die
- * Zuordnung aus #1314 haengt am normalisierten Zutatennamen, also ueberlebt sie
- * das - und bleibt liegen, wenn der Provider die Zutat umbenennt. Sie ist dann
- * unsichtbar, aber wiederbelebbar: heisst spaeter wieder eine Zutat so, haengt
- * die Leseseite die alte Vorratszeile erneut an, ohne dass irgendwer DIESE
- * Zuordnung bestaetigt haette.
- *
- * Und hier entscheidet der Provider ueber den Namen, nicht der Haushalt: die
- * Umbenennung passiert, ohne dass jemand hier etwas tut.
+ * Zuordnung sagt seit Teil 4 von #1448 "diese Schreibweise meint dieses
+ * Produkt" fuer den ganzen Haushalt (pantry_product_matches) und gehoert keinem
+ * Rezept: ein Lauf setzt keine, auch nicht bei gleichem Namen, und er loescht
+ * keine, auch nicht, wenn der Provider eine Zutat umbenennt. Kommt die alte
+ * Schreibweise zurueck, meint sie, was der Haushalt bestaetigt hat.
  *
  * Gemessen wird der LAUF, nicht der Quelltext. Ein Textguard laesst offen, ob
  * ihn ueberhaupt jemand als Programm ausfuehrt.
  */
 
-function pantryRow(name) {
-  return Number(conn.prepare(
+/**
+ * Eine Charge mit ihrem Produkt, wie jeder Schreibweg sie anlegt; gibt das Produkt zurueck.
+ * @param {string} name
+ */
+function pantryProduct(name) {
+  const item = Number(conn.prepare(
     "INSERT INTO pantry_items (name, quantity, unit, created_by) VALUES (?, 2, 'pcs', ?)",
   ).run(name, OWNER).lastInsertRowid);
+  return assignPantryProduct(conn, item, { userId: OWNER });
 }
-// Immer auf EIN Rezept eingegrenzt: die Suite teilt sich eine Datenbank, und
-// eine Zeile aus einem Nachbartest waere ein Fehlschlag aus dem falschen Grund.
-const matchRowsFor = (recipeId) => conn.prepare(
-  'SELECT ingredient_key, pantry_item_id FROM recipe_ingredient_pantry_matches WHERE recipe_id = ? ORDER BY ingredient_key',
-).all(recipeId);
+const matchOf = (/** @type {string} */ key) => conn.prepare('SELECT product_id FROM pantry_product_matches WHERE ingredient_key = ?').get(key)?.product_id ?? null;
+const confirmMatch = (/** @type {string} */ key, /** @type {number|null} */ productId) => conn.prepare(`
+  INSERT INTO pantry_product_matches (ingredient_key, product_id, confirmed_by) VALUES (?, ?, ?)
+  ON CONFLICT(ingredient_key) DO UPDATE SET product_id = excluded.product_id
+`).run(key, productId, OWNER);
 
 test('sync(): ein Spiegel-Lauf setzt nie eine Zuordnung, auch bei identischem Namen', async () => {
-  pantryRow('Mehl');
+  pantryProduct('Hartweizengriess');
   const accountId = newAccount('Nie-geraten');
   _setAdapterFactory(fakeAdapter(
-    [{ id: 'uuid-brot', ref: 'brot', updatedAt: '2026-01-01T00:00:00Z' }],
-    { brot: { id: 'uuid-brot', updatedAt: '2026-01-01T00:00:00Z', slug: 'brot', title: 'Brot', notes: null, hasImage: false, ingredients: [{ name: 'Mehl', quantity: null, category: 'Sonstiges' }] } },
+    [{ id: 'uuid-nudeln', ref: 'nudeln', updatedAt: '2026-01-01T00:00:00Z' }],
+    { nudeln: { id: 'uuid-nudeln', updatedAt: '2026-01-01T00:00:00Z', slug: 'nudeln', title: 'Nudeln', notes: null, hasImage: false, ingredients: [{ name: 'Hartweizengriess', quantity: null, category: 'Sonstiges' }] } },
   ));
   await sync.sync();
 
-  assert.deepEqual(ingredientsFor(accountId, 'uuid-brot').map((i) => i.name), ['Mehl'], 'Vorbedingung: die Zutat ist da');
-  const brotId = conn.prepare('SELECT id FROM recipes WHERE provider_account_id = ?').get(accountId).id;
-  assert.deepEqual(matchRowsFor(brotId), [],
+  assert.deepEqual(ingredientsFor(accountId, 'uuid-nudeln').map((/** @type {any} */ i) => i.name), ['Hartweizengriess'], 'Vorbedingung: die Zutat ist da');
+  assert.equal(matchOf('hartweizengriess'), null,
     'ein gleicher Name ist eine Namensaehnlichkeit, keine Aussage des Haushalts (docs/DECISIONS.md Abschnitt 7)');
 });
 
-test('sync(): benennt der Provider eine zugeordnete Zutat um, faellt die Zuordnung weg statt liegen zu bleiben', async () => {
-  const glas = pantryRow('Weizenmehl 405');
+test('sync(): benennt der Provider eine zugeordnete Zutat um, bleibt die Zuordnung des Haushalts stehen', async () => {
+  const glas = pantryProduct('Weizenmehl 405');
   const accountId = newAccount('Umbenannte-Zutat');
   _setAdapterFactory(fakeAdapter(
     [{ id: 'uuid-waffel', ref: 'waffel', updatedAt: '2026-01-01T00:00:00Z' }],
     { waffel: { id: 'uuid-waffel', updatedAt: '2026-01-01T00:00:00Z', slug: 'waffel', title: 'Waffeln', notes: null, hasImage: false, ingredients: [{ name: 'Mehl', quantity: null, category: 'Sonstiges' }] } },
   ));
   await sync.sync();
-  const recipeId = conn.prepare('SELECT id FROM recipes WHERE provider_account_id = ?').get(accountId).id;
 
-  // Der Haushalt bestaetigt die Zuordnung von Hand - der einzige Weg, auf dem
-  // eine entsteht (PUT /recipes/:id/ingredient-match verbietet Mirror-Rezepte
-  // nicht, es haengt nur eine Vorratszeile an eine Zutat).
-  conn.prepare(`
-    INSERT INTO recipe_ingredient_pantry_matches (recipe_id, ingredient_key, pantry_item_id, confirmed_by)
-    VALUES (?, 'mehl', ?, ?)
-  `).run(recipeId, glas, OWNER);
-  assert.equal(matchRowsFor(recipeId).length, 1, 'Vorbedingung: die Zuordnung steht');
+  // Der Haushalt bestaetigt die Zuordnung - der einzige Weg, auf dem eine
+  // entsteht (PUT /recipes/:id/ingredient-match verbietet Mirror-Rezepte
+  // nicht, es haengt nur ein Produkt an eine Schreibweise).
+  confirmMatch('mehl', glas);
 
   // Der Provider benennt die Zutat um. Hier tut niemand etwas.
   _setAdapterFactory(fakeAdapter(
@@ -629,32 +701,21 @@ test('sync(): benennt der Provider eine zugeordnete Zutat um, faellt die Zuordnu
     { waffel: { id: 'uuid-waffel', updatedAt: '2026-02-01T00:00:00Z', slug: 'waffel', title: 'Waffeln', notes: null, hasImage: false, ingredients: [{ name: 'Dinkelmehl', quantity: null, category: 'Sonstiges' }] } },
   ));
   await sync.sync();
-
-  assert.deepEqual(matchRowsFor(recipeId), [],
-    'die Aussage galt einer Zutat, die dieses Rezept nicht mehr hat - sie bleibt nicht als Blindgaenger liegen');
-
-  // Und sie kommt auch nicht zurueck, wenn der alte Name wieder auftaucht.
-  _setAdapterFactory(fakeAdapter(
-    [{ id: 'uuid-waffel', ref: 'waffel', updatedAt: '2026-03-01T00:00:00Z' }],
-    { waffel: { id: 'uuid-waffel', updatedAt: '2026-03-01T00:00:00Z', slug: 'waffel', title: 'Waffeln', notes: null, hasImage: false, ingredients: [{ name: 'Mehl', quantity: null, category: 'Sonstiges' }] } },
-  ));
-  await sync.sync();
-  assert.deepEqual(matchRowsFor(recipeId), [], 'eine auferstandene Zuordnung ist eine geratene');
+  assert.deepEqual(ingredientsFor(accountId, 'uuid-waffel').map((/** @type {any} */ i) => i.name), ['Dinkelmehl'], 'Vorbedingung: die Zutat ist umbenannt');
+  assert.equal(matchOf('mehl'), glas, 'die Aussage gehoert dem Haushalt, nicht diesem Rezept');
+  assert.equal(matchOf('dinkelmehl'), null, 'und die neue Schreibweise erbt sie nicht');
 });
 
 test('sync(): ein unveraenderter Lauf laesst eine bestaetigte Zuordnung in Ruhe', async () => {
-  // Die Gegenrichtung, und ohne sie sagt jedes leere Ergebnis oben nichts: ein
-  // Aufraeumen, das immer alles wegnimmt, saehe genauso aus.
-  const glas = pantryRow('Rohrzucker');
+  // Die Gegenrichtung, und ohne sie sagt ein stehen gebliebenes Ergebnis oben
+  // wenig: ein Lauf, der gar nichts neu schreibt, saehe genauso aus.
+  const glas = pantryProduct('Rohrzucker');
   const accountId = newAccount('Bleibt-stehen');
   const details = { kuchen: { id: 'uuid-kuchen', updatedAt: '2026-01-01T00:00:00Z', slug: 'kuchen', title: 'Kuchen', notes: null, hasImage: false, ingredients: [{ name: 'Zucker', quantity: null, category: 'Sonstiges' }] } };
   _setAdapterFactory(fakeAdapter([{ id: 'uuid-kuchen', ref: 'kuchen', updatedAt: '2026-01-01T00:00:00Z' }], details));
   await sync.sync();
-  const recipeId = conn.prepare('SELECT id FROM recipes WHERE provider_account_id = ?').get(accountId).id;
-  conn.prepare(`
-    INSERT INTO recipe_ingredient_pantry_matches (recipe_id, ingredient_key, pantry_item_id, confirmed_by)
-    VALUES (?, 'zucker', ?, ?)
-  `).run(recipeId, glas, OWNER);
+  const before = ingredientsFor(accountId, 'uuid-kuchen');
+  confirmMatch('zucker', glas);
 
   // Neues updatedAt, gleiche Zutat: die Zutaten werden wirklich neu geschrieben.
   _setAdapterFactory(fakeAdapter(
@@ -662,11 +723,31 @@ test('sync(): ein unveraenderter Lauf laesst eine bestaetigte Zuordnung in Ruhe'
     { kuchen: { ...details.kuchen, updatedAt: '2026-02-01T00:00:00Z' } },
   ));
   await sync.sync();
+  assert.deepEqual(ingredientsFor(accountId, 'uuid-kuchen'), before);
+  assert.equal(matchOf('zucker'), glas, 'die Schreibweise ist dieselbe, also gilt die Bestaetigung weiter');
+});
 
-  assert.deepEqual(
-    matchRowsFor(recipeId), [{ ingredient_key: 'zucker', pantry_item_id: glas }],
-    'die Zutat heisst noch so, also gilt die Bestaetigung weiter',
-  );
+test('sync(): ein Rezept, das die Quelle loescht, nimmt die Zuordnung des Haushalts nicht mit', async () => {
+  const dose = pantryProduct('Kokosmilch Dose');
+  const accountId = newAccount('Geloescht');
+  _setAdapterFactory(fakeAdapter(
+    [{ id: 'uuid-curry', ref: 'curry', updatedAt: '2026-01-01T00:00:00Z' }, { id: 'uuid-dal', ref: 'dal', updatedAt: '2026-01-01T00:00:00Z' }],
+    {
+      curry: { id: 'uuid-curry', updatedAt: '2026-01-01T00:00:00Z', slug: 'curry', title: 'Curry', notes: null, hasImage: false, ingredients: [{ name: 'Kokosmilch', quantity: null, category: 'Sonstiges' }] },
+      dal: { id: 'uuid-dal', updatedAt: '2026-01-01T00:00:00Z', slug: 'dal', title: 'Dal', notes: null, hasImage: false, ingredients: [{ name: 'Linsen', quantity: null, category: 'Sonstiges' }] },
+    },
+  ));
+  await sync.sync();
+  confirmMatch('kokosmilch', dose);
+
+  // Die Quelle fuehrt das Curry nicht mehr: der Spiegel loescht das Rezept.
+  _setAdapterFactory(fakeAdapter(
+    [{ id: 'uuid-dal', ref: 'dal', updatedAt: '2026-01-01T00:00:00Z' }],
+    { dal: { id: 'uuid-dal', updatedAt: '2026-01-01T00:00:00Z', slug: 'dal', title: 'Dal', notes: null, hasImage: false, ingredients: [{ name: 'Linsen', quantity: null, category: 'Sonstiges' }] } },
+  ));
+  await sync.sync();
+  assert.deepEqual(mirroredRecipes(accountId).map((/** @type {any} */ r) => r.title), ['Dal'], 'Vorbedingung: das Curry ist weg');
+  assert.equal(matchOf('kokosmilch'), dose, 'die Schreibweise meint fuer den Haushalt weiter dieses Produkt');
 });
 
 // --------------------------------------------------------
@@ -717,14 +798,35 @@ test('Stundenlauf: Rezepte abgeschaltet → fragt den Anbieter nicht und schreib
 });
 
 // Der Zeitgeber ruft den Stundenlauf und nicht `sync()` direkt: sonst stuende
-// die Pruefung in einer Funktion, die niemand faehrt (Verdrahtung, am Text
-// gemessen, weil startScheduler() nur Timer stellt).
-test('startScheduler() faehrt scheduledSync(), nicht sync()', async () => {
-  const { readFileSync } = await import('node:fs');
-  const source = readFileSync(new URL('../server/services/recipe-provider-sync.js', import.meta.url), 'utf8');
-  const body = source.slice(source.indexOf('export function startScheduler()'));
-  assert.match(body, /scheduledSync\(\)\.catch/);
-  assert.doesNotMatch(body, /[^d]sync\(\)\.catch/);
+// die Pruefung in einer Funktion, die niemand faehrt. Gemessen am Zeitgeber
+// selbst, mit gestellter Uhr: bei abgeschalteten Rezepten fragt weder der
+// erste Lauf nach 10 s noch der Stundenlauf den Anbieter, eingeschaltet schon.
+test('startScheduler() faehrt scheduledSync(), nicht sync()', async (t) => {
+  const accountId = newAccount('Zeitgeber');
+  /** @type {string[]} */
+  const calls = [];
+  _setAdapterFactory(countingAdapter(calls));
+  const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  try {
+    setDisabledModules(['recipes']);
+    sync.startScheduler();
+    t.mock.timers.tick(10_000);
+    await settle();
+    t.mock.timers.tick(60 * 60 * 1000);
+    await settle();
+    assert.equal(calls.length, 0, `der Zeitgeber fragt den Anbieter bei abgeschalteten Rezepten nicht: ${calls.join(', ')}`);
+    assert.equal(mirroredRecipes(accountId).length, 0);
+
+    setDisabledModules([]);
+    t.mock.timers.tick(60 * 60 * 1000);
+    await settle();
+    assert.ok(calls.includes('listRecipeSummaries'), 'eingeschaltet laeuft der Stundenlauf');
+    assert.equal(mirroredRecipes(accountId).length, 1);
+  } finally {
+    setDisabledModules([]);
+    t.mock.timers.reset();
+  }
 });
 
 test('sync() und syncOne(): der Sync von Hand bleibt bei abgeschaltetem Modul offen - die Handlung einer Person', async () => {
@@ -746,4 +848,406 @@ test('sync() und syncOne(): der Sync von Hand bleibt bei abgeschaltetem Modul of
   } finally {
     setDisabledModules([]);
   }
+});
+
+// --------------------------------------------------------------------------
+// Zwei Laeufe fuer dasselbe Konto (#2945)
+// --------------------------------------------------------------------------
+// syncAccount liest die Rezeptliste, liest die lokalen Zeilen, holt die Details
+// ueber das Netz und schreibt dann alles auf einmal. Laeuft ein zweiter Lauf
+// fuer dasselbe Konto dazwischen (Stundenlauf und "Jetzt synchronisieren"),
+// entscheidet der erste auf einer Liste, die aelter ist als das, was der zweite
+// geschrieben hat. Die Abfolge entsteht ohne Wartezeit: der erste Lauf haengt an
+// einem Promise, das der Test selbst aufloest.
+
+const { setRestoreRunning, SKIPPED_FOR_RESTORE } = await import('../server/utils/restore-state.js');
+
+/** @returns {{ promise: Promise<any>, resolve: (value?: any) => void, reject: (err: Error) => void }} */
+function deferred() {
+  /** @type {(value?: any) => void} */
+  let resolve = () => {};
+  /** @type {(err: Error) => void} */
+  let reject = () => {};
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+/** @param {string} ref */
+function recipeDetail(ref) {
+  return { id: `uuid-${ref}`, updatedAt: 't1', slug: ref, title: ref, notes: null, hasImage: false, ingredients: [] };
+}
+
+// Je Aufruf der Fabrik ein eigener Adapter aus `plans` (der erste fuer den
+// ersten Lauf, der zweite fuer den zweiten ...). `calls.n` zaehlt mit: die
+// Fabrik laeuft synchron am Anfang von syncAccount, ein zweiter Lauf, der ohne
+// Riegel sofort beginnt, ist also gleich nach seinem Aufruf daran zu erkennen.
+/**
+ * @param {Array<{ list: () => Promise<any>, detail: (ref: string) => Promise<any> }>} plans
+ * @param {{ n: number, accounts?: any[] }} calls
+ */
+function plannedAdapters(plans, calls) {
+  return (/** @type {any} */ account) => {
+    (calls.accounts ??= []).push(account);
+    const plan = plans[calls.n++];
+    return {
+      testConnection: async () => ({ ok: true, status: 200, linkContext: { groupSlug: 'home' } }),
+      listRecipeSummaries: () => plan.list(),
+      getRecipe: (/** @type {string} */ ref) => plan.detail(ref),
+      recipeUrl: (/** @type {any} */ linkContext, /** @type {{ slug: string }} */ { slug }) => `https://mealie.example.com/g/${linkContext?.groupSlug}/r/${slug}`,
+    };
+  };
+}
+
+test('zwei Laeufe: ein Rezept, das ein paralleler Lauf importiert hat, bleibt stehen (#2945)', async () => {
+  const accountId = newAccount('Parallel');
+  const listA = deferred();
+  const calls = { n: 0 };
+  _setAdapterFactory(plannedAdapters([
+    // Lauf A (Stundenlauf): seine Liste kennt R noch nicht und kommt spaet an.
+    { list: () => listA.promise, detail: async (ref) => recipeDetail(ref) },
+    // Lauf B ("Jetzt synchronisieren"): listet spaeter, kennt R und importiert es.
+    { list: async () => [{ id: 'uuid-s', ref: 's', updatedAt: 't1' }, { id: 'uuid-r', ref: 'r', updatedAt: 't1' }], detail: async (ref) => recipeDetail(ref) },
+  ], calls));
+
+  const runA = sync.sync();
+  const runB = sync.syncOne(accountId);
+  // Beginnt B sofort (kein Riegel), laeuft er hier ganz durch, bevor A seine
+  // Liste bekommt - die Abfolge aus dem Issue.
+  if (calls.n === 2) await runB;
+  listA.resolve([{ id: 'uuid-s', ref: 's', updatedAt: 't1' }]);
+  await runA;
+  await runB;
+
+  assert.deepEqual(
+    mirroredRecipes(accountId).map((/** @type {any} */ r) => r.provider_recipe_id).sort(),
+    ['uuid-r', 'uuid-s'],
+    'R ist nicht als "verschwunden" geloescht',
+  );
+});
+
+test('zwei Laeufe: beide sehen ein Rezept als neu, es entsteht genau eine Zeile und kein Wurf (#2945)', async () => {
+  const accountId = newAccount('Doppelt');
+  const reachedA = deferred();
+  const detailA = deferred();
+  const calls = { n: 0 };
+  const listR = async () => [{ id: 'uuid-r', ref: 'r', updatedAt: 't1' }];
+  _setAdapterFactory(plannedAdapters([
+    // Lauf A ("Jetzt synchronisieren"): hat seine lokalen Zeilen gelesen (ohne R)
+    // und haengt am Detailabruf von R.
+    { list: listR, detail: () => { reachedA.resolve(); return detailA.promise; } },
+    // Lauf B (Stundenlauf): holt R sofort und legt es an.
+    { list: listR, detail: async (ref) => recipeDetail(ref) },
+  ], calls));
+
+  const runA = sync.syncOne(accountId);
+  await reachedA.promise;
+  const runB = sync.sync();
+  if (calls.n === 2) await runB;
+  detailA.resolve(recipeDetail('r'));
+
+  const resultA = await runA;
+  await runB;
+  assert.equal(resultA.failed, false, 'der Lauf meldet keinen Fehlschlag');
+  assert.deepEqual(mirroredRecipes(accountId).map((/** @type {any} */ r) => r.provider_recipe_id), ['uuid-r']);
+});
+
+// Ein wartender Lauf, vor dessen Beginn ein Restore anfaengt, laeuft nicht und
+// schreibt nichts auf das Konto - weder ueber "Jetzt synchronisieren" noch ueber
+// den Lauf aller Konten. Sonst raeumte sein Platzhalter-Ergebnis den
+// Fehlschlag des vorigen Laufs als Erfolg ab.
+test('zwei Laeufe: ein wartender Lauf, den ein Restore ueberholt, schreibt nichts auf das Konto (#2945)', async () => {
+  const accountId = newAccount('Restore');
+  const listA = deferred();
+  const calls = { n: 0 };
+  const ok = { list: async () => [{ id: 'uuid-r', ref: 'r', updatedAt: 't1' }], detail: async (/** @type {string} */ ref) => recipeDetail(ref) };
+  _setAdapterFactory(plannedAdapters([{ list: () => listA.promise, detail: ok.detail }, ok, ok], calls));
+
+  const runA = sync.syncOne(accountId);
+  const runB = sync.syncOne(accountId);
+  const runAll = sync.sync();
+  try {
+    setRestoreRunning(true);
+    listA.reject(new Error('network down'));
+    await runA;
+    const resultB = await runB;
+    const resultAll = await runAll;
+    assert.equal(resultB, SKIPPED_FOR_RESTORE);
+    assert.equal(resultAll.syncedAccounts, 0);
+    assert.equal(resultAll.imported, 0);
+  } finally {
+    setRestoreRunning(false);
+  }
+  const account = conn.prepare('SELECT last_sync, last_error FROM recipe_provider_accounts WHERE id = ?').get(accountId);
+  assert.equal(account.last_error, 'Fetching the recipes failed.', 'der Fehlschlag von A bleibt stehen');
+  assert.equal(account.last_sync, null);
+  assert.equal(mirroredRecipes(accountId).length, 0);
+});
+
+// --------------------------------------------------------------------------
+// Das Konto, wie es ist, wenn der Lauf beginnt (#2945, Runde 2)
+// --------------------------------------------------------------------------
+// Ein Lauf, der am Riegel wartet, liest sein Konto erst, wenn er dran ist: was
+// ein Admin in der Wartezeit aendert (URL, Token, abschalten, loeschen), gilt.
+
+const okPlan = {
+  list: async () => [{ id: 'uuid-r', ref: 'r', updatedAt: 't1' }],
+  detail: async (/** @type {string} */ ref) => recipeDetail(ref),
+};
+
+test('Konto in der Wartezeit abgeschaltet: der Lauf aller Konten faehrt es nicht, "Jetzt synchronisieren" schon (#2945)', async () => {
+  const accountId = newAccount('Abgeschaltet-Wartend');
+  const listA = deferred();
+  const calls = { n: 0 };
+  _setAdapterFactory(plannedAdapters([{ list: () => listA.promise, detail: okPlan.detail }, okPlan, okPlan], calls));
+
+  const runA = sync.syncOne(accountId);
+  const runAll = sync.sync();
+  const runOne = sync.syncOne(accountId);
+  conn.prepare('UPDATE recipe_provider_accounts SET enabled = 0 WHERE id = ?').run(accountId);
+  listA.resolve([]);
+  await runA;
+  const resultAll = /** @type {any} */ (await runAll);
+  const resultOne = /** @type {any} */ (await runOne);
+
+  assert.equal(resultAll.syncedAccounts, 0, 'der Lauf aller Konten zaehlt das abgeschaltete nicht');
+  assert.equal(calls.n, 2, 'genau ein weiterer Abruf beim Anbieter: der von Hand');
+  assert.equal(resultOne.imported, 1, 'syncOne fragt wie bisher nicht nach enabled');
+});
+
+test('Konto in der Wartezeit geloescht: der wartende Lauf schreibt nichts und meldet "nicht gefunden" (#2945)', async () => {
+  const accountId = newAccount('Geloescht-Wartend');
+  const listA = deferred();
+  const calls = { n: 0 };
+  _setAdapterFactory(plannedAdapters([{ list: () => listA.promise, detail: okPlan.detail }, okPlan, okPlan], calls));
+
+  const runA = sync.syncOne(accountId);
+  const runB = sync.syncOne(accountId);
+  const runAll = sync.sync();
+  conn.prepare('DELETE FROM recipe_provider_accounts WHERE id = ?').run(accountId);
+  listA.reject(new Error('network down'));
+  await runA;
+  await assert.rejects(runB, (/** @type {any} */ err) => /not found/i.test(err.message) && !String(err.code).startsWith('SQLITE'));
+  const resultAll = /** @type {any} */ (await runAll);
+  assert.equal(resultAll.syncedAccounts, 0);
+  assert.equal(calls.n, 1, 'kein Abruf mehr fuer ein geloeschtes Konto');
+  assert.equal(mirroredRecipes(accountId).length, 0);
+});
+
+test('URL und Token in der Wartezeit geaendert: der Nachlauf benutzt die neuen Werte (#2945)', async () => {
+  const accountId = newAccount('Umgezogen');
+  const listA = deferred();
+  const calls = /** @type {{ n: number, accounts?: any[] }} */ ({ n: 0 });
+  _setAdapterFactory(plannedAdapters([{ list: () => listA.promise, detail: okPlan.detail }, okPlan], calls));
+
+  const runA = sync.syncOne(accountId);
+  const runB = sync.syncOne(accountId);
+  conn.prepare('UPDATE recipe_provider_accounts SET base_url = ?, api_token = ? WHERE id = ?')
+    .run('https://neu.example.com', 'tok-neu', accountId);
+  listA.resolve([]);
+  await runA;
+  await runB;
+
+  assert.equal(calls.n, 2);
+  const accounts = /** @type {any[]} */ (calls.accounts);
+  assert.equal(accounts[1].base_url, 'https://neu.example.com');
+  assert.equal(accounts[1].api_token, 'tok-neu');
+});
+
+test('Konto waehrend der Detailabrufe geloescht: der Lauf schreibt nichts, wirft nicht, das naechste Konto laeuft (#2945)', async () => {
+  const goneId = newAccount('Weg-Mitten');
+  const nextId = newAccount('Danach');
+  const reached = deferred();
+  const detailGone = deferred();
+  const calls = { n: 0 };
+  _setAdapterFactory(plannedAdapters([
+    { list: okPlan.list, detail: () => { reached.resolve(); return detailGone.promise; } },
+    okPlan,
+  ], calls));
+
+  const runAll = sync.sync();
+  await reached.promise;
+  conn.prepare('DELETE FROM recipe_provider_accounts WHERE id = ?').run(goneId);
+  detailGone.resolve(recipeDetail('r'));
+  const result = /** @type {any} */ (await runAll);
+
+  assert.equal(result.syncedAccounts, 1);
+  assert.equal(mirroredRecipes(goneId).length, 0);
+  assert.deepEqual(mirroredRecipes(nextId).map((/** @type {any} */ r) => r.provider_recipe_id), ['uuid-r']);
+});
+
+test('Konto waehrend der Detailabrufe geloescht: "Jetzt synchronisieren" meldet "nicht gefunden" statt eines Datenbankfehlers (#2945)', async () => {
+  const goneId = newAccount('Weg-Mitten-Eins');
+  const reached = deferred();
+  const detailGone = deferred();
+  const calls = { n: 0 };
+  _setAdapterFactory(plannedAdapters([{ list: okPlan.list, detail: () => { reached.resolve(); return detailGone.promise; } }], calls));
+
+  const runOne = sync.syncOne(goneId);
+  await reached.promise;
+  conn.prepare('DELETE FROM recipe_provider_accounts WHERE id = ?').run(goneId);
+  detailGone.resolve(recipeDetail('r'));
+  await assert.rejects(runOne, (/** @type {any} */ err) => /not found/i.test(err.message) && !String(err.code).startsWith('SQLITE'));
+  assert.equal(mirroredRecipes(goneId).length, 0);
+});
+
+// --------------------------------------------------------
+// #3790: ein Label mit dem Namen einer Einkaufskategorie
+// --------------------------------------------------------
+
+/**
+ * Mealie mit echtem Adapter gegen einen lokalen Server: ein Rezept, je Label eine
+ * Zutat `item-<n>`. `recipe.labels` und `recipe.updatedAt` sind zwischen den
+ * Laeufen aenderbar, `fetched` zaehlt die Detailabrufe.
+ */
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {(string|null)[]} labels
+ */
+async function labelledMealie(t, labels) {
+  const recipe = {
+    labels, updatedAt: '2026-01-01T00:00:00Z', fetched: 0, nutrition: /** @type {object|undefined} */ (undefined),
+    titles: /** @type {(string|null)[]} */ ([]),
+    ingredients: () => /** @type {{ name: string, quantity: string|null, category: string }[]} */ ([]),
+    categories: () => recipe.ingredients().map((i) => i.category),
+  };
+  const server = http.createServer((req, res) => {
+    const url = String(req.url);
+    /** @type {object} */
+    let body = { groupSlug: 'home' };
+    if (url.startsWith('/api/recipes?')) {
+      body = { items: [{ id: 'uuid-l', slug: 'l', updatedAt: recipe.updatedAt }], total_pages: 1 };
+    } else if (url === '/api/recipes/l') {
+      recipe.fetched++;
+      body = {
+        id: 'uuid-l', slug: 'l', name: 'Labels', updatedAt: recipe.updatedAt, nutrition: recipe.nutrition,
+        recipeIngredient: recipe.labels.map((name, i) => ({ title: recipe.titles[i], food: { name: `item-${i}`, label: name && { name } } })),
+      };
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+  const before = process.env.RECIPE_PROVIDER_ALLOW_PRIVATE_NETWORK;
+  process.env.RECIPE_PROVIDER_ALLOW_PRIVATE_NETWORK = 'true';
+  t.after(() => {
+    server.close();
+    if (before === undefined) delete process.env.RECIPE_PROVIDER_ALLOW_PRIVATE_NETWORK;
+    else process.env.RECIPE_PROVIDER_ALLOW_PRIVATE_NETWORK = before;
+  });
+  const accountId = newAccount('Labels');
+  conn.prepare('UPDATE recipe_provider_accounts SET base_url = ? WHERE id = ?')
+    .run(`http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}`, accountId);
+  recipe.ingredients = () => ingredientsFor(accountId, 'uuid-l');
+  return recipe;
+}
+
+/** Eigene Kategorien und Sprache nur fuer diesen Test; danach wieder der Ausgangsstand. */
+function household(/** @type {import('node:test').TestContext} */ t, { language = '', categories = /** @type {string[]} */ ([]) } = {}) {
+  const rows = /** @type {any[]} */ (conn.prepare('SELECT * FROM shopping_categories').all());
+  t.after(() => {
+    conn.prepare('DELETE FROM shopping_categories').run();
+    const restore = conn.prepare('INSERT INTO shopping_categories (id, name, icon, sort_order, created_at) VALUES (?, ?, ?, ?, ?)');
+    for (const r of rows) restore.run(r.id, r.name, r.icon, r.sort_order, r.created_at);
+    conn.prepare("DELETE FROM sync_config WHERE key = 'language'").run();
+  });
+  if (language) conn.prepare("INSERT INTO sync_config (key, value) VALUES ('language', ?)").run(language);
+  categories.forEach(addCategory);
+}
+
+function addCategory(/** @type {string} */ name) {
+  conn.prepare("INSERT INTO shopping_categories (name, icon, sort_order) SELECT ?, 'tag', MAX(sort_order) + 1 FROM shopping_categories").run(name);
+}
+
+const categoryNames = () => conn.prepare('SELECT name FROM shopping_categories ORDER BY sort_order').all().map((/** @type {any} */ r) => r.name);
+
+test('Label mit dem Namen einer Kategorie: Schreibung und Randleerzeichen egal, sonst wie bisher, nie eine neue Kategorie (#3790)', async (t) => {
+  household(t, { categories: ['Asia', ' Gewürze ', 'Öle', 'Straße', 'Brot'] });
+  const before = categoryNames();
+  const mealie = await labelledMealie(t, ['  asIA ', 'GEWÜRZE', 'öle', 'STRASSE', 'Brot', 'Exotisch', null]);
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['Asia', ' Gewürze ', 'Öle', 'Straße', 'Brot', 'Sonstiges', 'Sonstiges']);
+  assert.deepEqual(categoryNames(), before);
+});
+
+test('Eingebaute Kategorie: Label trifft den gespeicherten Namen und den, den der Haushalt liest (#3790)', async (t) => {
+  household(t, { language: 'en' });
+  const mealie = await labelledMealie(t, ['fruit & vegetables', 'Backwaren', 'Frutta e verdura']);
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['Obst & Gemüse', 'Backwaren', 'Sonstiges']);
+});
+
+test('Umbenannte eingebaute Kategorie: nur der neue Name trifft, eine gleichnamige eigene geht der Uebersetzung vor (#3790)', async (t) => {
+  household(t, { language: 'en', categories: ['Dairy'] });
+  conn.prepare("UPDATE shopping_categories SET name = 'Loaves' WHERE name = 'Backwaren'").run();
+  const mealie = await labelledMealie(t, ['loaves', 'Bakery', 'Dairy']);
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['Loaves', 'Sonstiges', 'Dairy']);
+});
+
+test('Zwei Kategorien, die sich nur in der Schreibung unterscheiden: die genaue gewinnt, sonst die erste der Liste (#3790)', async (t) => {
+  household(t, { categories: ['Öko', 'öko'] });
+  const mealie = await labelledMealie(t, ['öko', 'Öko', 'ÖKO']);
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['öko', 'Öko', 'Öko']);
+});
+
+test('Neue Kategorie: der naechste Lauf holt das unveraenderte Rezept, die Einkaufsliste bleibt, danach Ruhe (#3790)', async (t) => {
+  household(t);
+  const mealie = await labelledMealie(t, ['Asia']);
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['Sonstiges']);
+  const list = Number(conn.prepare("INSERT INTO shopping_lists (name, created_by) VALUES ('L', ?)").run(OWNER).lastInsertRowid);
+  const handOver = () => handOverToShoppingList(conn, list, mealie.ingredients());
+  const onList = () => conn.prepare('SELECT category FROM shopping_items WHERE list_id = ? ORDER BY id').all(list).map((/** @type {any} */ r) => r.category);
+  handOver();
+
+  addCategory('Asia');
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['Asia']);
+  assert.deepEqual(onList(), ['Sonstiges'], 'was schon auf der Liste steht, bleibt');
+  conn.prepare('DELETE FROM shopping_items WHERE list_id = ?').run(list);
+  handOver();
+  assert.deepEqual(onList(), ['Asia']);
+
+  await sync.sync();
+  assert.equal(mealie.fetched, 2, 'ohne Aenderung kein weiterer Abruf');
+});
+
+test('Kategorie umbenannt oder geloescht: ein Lauf nimmt das nicht zurueck (#3790)', async (t) => {
+  household(t, { categories: ['Asia', 'Weg'] });
+  const mealie = await labelledMealie(t, ['Asia', 'Weg']);
+  await sync.sync();
+  // Was routes/shopping/categories.ts beim Umbenennen und Loeschen tut.
+  const move = (/** @type {string} */ from, /** @type {string} */ to) => conn.prepare('UPDATE recipe_ingredients SET category = ? WHERE category = ?').run(to, from);
+  conn.prepare("UPDATE shopping_categories SET name = 'Fernost' WHERE name = 'Asia'").run();
+  move('Asia', 'Fernost');
+  conn.prepare("DELETE FROM shopping_categories WHERE name = 'Weg'").run();
+  move('Weg', 'Obst & Gemüse');
+  await sync.sync();
+  assert.equal(mealie.fetched, 2);
+  assert.deepEqual(mealie.categories(), ['Fernost', 'Obst & Gemüse']);
+
+  // Aendert sich das Rezept bei Mealie, wird wie bisher neu geraten.
+  mealie.updatedAt = '2026-02-01T00:00:00Z';
+  await sync.sync();
+  assert.deepEqual(mealie.categories(), ['Sonstiges', 'Sonstiges']);
+});
+
+test('Kategorie waehrend der Detailabrufe geloescht: ihr Name kommt nicht zurueck (#3790)', async (t) => {
+  household(t, { categories: ['Kurz'] });
+  const accountId = newAccount('LabelRennen');
+  _setAdapterFactory(() => ({
+    ...fakeAdapter([{ id: 'uuid-k', ref: 'k', updatedAt: '2026-01-01T00:00:00Z' }], {})(),
+    mirrorFormat: 6,
+    matchesLabels: true,
+    getRecipe: async () => {
+      conn.prepare("DELETE FROM shopping_categories WHERE name = 'Kurz'").run();
+      return {
+        id: 'uuid-k', updatedAt: '2026-01-01T00:00:00Z', slug: 'k', title: 'K', hasImage: false,
+        ingredients: [{ name: 'x', quantity: null, category: 'Sonstiges', label: 'Kurz' }],
+      };
+    },
+  }));
+  await sync.sync();
+  assert.deepEqual(ingredientsFor(accountId, 'uuid-k').map((/** @type {any} */ i) => i.category), ['Sonstiges']);
 });

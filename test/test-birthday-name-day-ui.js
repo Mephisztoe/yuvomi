@@ -1,16 +1,35 @@
 import test from 'node:test';
+import { markupOf, litDocument } from './lit-markup.js';
+
+/**
+ * Der Kopf zeichnet sein Bild mit lit-html (draw): dafuer gilt dessen Dokument, nicht test/mini-dom.js.
+ * @template T
+ * @param {() => T} fn
+ * @returns {T}
+ */
+function withLitDocument(fn) {
+  const own = globalThis.document;
+  globalThis.document = /** @type {Document} */ (/** @type {unknown} */ (litDocument));
+  try { return fn(); } finally { globalThis.document = own; }
+}
 import assert from 'node:assert/strict';
 import { getSupportedLocales } from '../public/i18n.js';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { globalHiddenRule } from './css-rules.js';
+import { birthdayEditor } from './birthdays-harness.js';
+import { select } from './fake-dom.js';
+import { settle, withStage } from './overview-harness/stage.js';
+import { BIRTHDAY_BADGE_DAYS } from '../public/utils/nav-badges.ts';
+import { readFileSync } from './read-source.js';
 
-const birthdays = await import('../public/pages/birthdays.js');
-const { __test: calendar } = await import('../public/pages/calendar.js');
-const { localizeBirthdayEvent } = await import('../public/utils/birthday-event.js');
+const { draw } = await import('../public/utils/lit-draw.ts');
+const birthdays = await import('../public/pages/birthdays/index.ts');
+const { __test: calendar } = await import('../public/pages/calendar/index.ts');
+const { localizeBirthdayEvent } = await import('../public/utils/birthday-event.ts');
 
 test('person detail preselects the stored name-day month and day', () => {
   assert.equal(typeof birthdays.renderNameDayField, 'function');
-  const html = birthdays.renderNameDayField({ name_day: '05-24' });
+  const html = markupOf(birthdays.renderNameDayField({ name_day: '05-24' }));
   assert.match(html, /id="bd-name-day-month"/);
   assert.match(html, /id="bd-name-day-day"/);
   assert.match(html, /value="05" selected/);
@@ -50,9 +69,50 @@ test('badge counts nearby birthdays and name days as separate occurrences', () =
   ]), 3);
 });
 
+test('loading the page sets the nav badge from the loaded birthdays', async () => {
+  // updateBirthdayBadge (data.ts) feeds the sidebar count; a minimal nav records what it paints.
+  /** @type {string[]} */
+  const painted = [];
+  const wrap = { appendChild: (/** @type {{ textContent: string }} */ badge) => painted.push(badge.textContent) };
+  const navItem = {
+    querySelector: (/** @type {string} */ sel) => (sel === '.nav-item__icon-wrap' ? wrap : null),
+    querySelectorAll: () => [],
+    setAttribute() {},
+  };
+  const scope = { querySelectorAll: (/** @type {string} */ sel) => (sel === '[data-route="/birthdays"]' ? [navItem] : []) };
+  const ownDocument = globalThis.document;
+  const g = /** @type {any} */ (globalThis);
+  const ownApi = g.__apiStub;
+  globalThis.document = /** @type {any} */ ({
+    querySelectorAll: () => [scope],
+    createElement: () => ({ setAttribute() {}, className: '', textContent: '' }),
+  });
+  g.__apiStub = { get: async () => ({ data: [
+    { id: 1, name: 'A', days_until: 0, name_day_days_until: 2 },
+    { id: 2, name: 'B', days_until: 30, name_day_days_until: null },
+  ] }) };
+  try {
+    const { loadData } = await import('../public/pages/birthdays/data.ts');
+    await loadData();
+  } finally {
+    globalThis.document = ownDocument;
+    g.__apiStub = ownApi;
+  }
+  assert.deepEqual(painted, ['2'], 'birthday today and name day in two days: two occurrences');
+});
+
+test('badge cutoff: a birthday exactly BIRTHDAY_BADGE_DAYS away still counts, one day later not', () => {
+  // The nav badge (data.ts, updateBirthdayBadge) and the /dashboard start count share this rule.
+  assert.equal(birthdays.countBirthdaysSoon([{ days_until: BIRTHDAY_BADGE_DAYS, name_day_days_until: null }]), 1);
+  assert.equal(birthdays.countBirthdaysSoon([{ days_until: null, name_day_days_until: BIRTHDAY_BADGE_DAYS }]), 1);
+  assert.equal(birthdays.countBirthdaysSoon([
+    { days_until: BIRTHDAY_BADGE_DAYS + 1, name_day_days_until: BIRTHDAY_BADGE_DAYS + 1 },
+  ]), 0);
+});
+
 test('person list renders the name-day countdown, date and label after the birthday', () => {
   assert.equal(typeof birthdays.birthdayItemHtml, 'function');
-  const html = birthdays.birthdayItemHtml({
+  const html = markupOf(birthdays.birthdayItemHtml({
     id: 7,
     name: 'Jiří Pech',
     birth_date: '1989-12-18',
@@ -62,10 +122,10 @@ test('person list renders the name-day countdown, date and label after the birth
     name_day: '04-24',
     next_name_day: '2027-04-24',
     name_day_days_until: 235,
-  });
+  }));
 
   assert.match(html, /birthday-item__meta--with-name-day/);
-  // Seit R23 (D11) der Abstand aus utils/date-format.js: Intl.RelativeTimeFormat
+  // Seit R23 (D11) der Abstand aus utils/date-format.ts: Intl.RelativeTimeFormat
   // kennt die Pluralformen jeder Sprache, und jenseits eines Monats zaehlt es
   // grob wie die Uebersicht (235 Tage = "in 8 Monaten").
   assert.match(html, /in 8 Monaten/);
@@ -108,10 +168,10 @@ test('calendar renders the generated name-day icon as a balloon', () => {
 
 // Critique 2026-09-26: der Namenstag las "in 0 Tagen" und "in 1 Tagen" - die
 // Heute/Morgen-Weiche stand nur im Geburtstags-Chip.
-const nameDayRow = (days) => birthdays.birthdayItemHtml({
+const nameDayRow = (days) => markupOf(birthdays.birthdayItemHtml({
   id: 8, name: 'Jana Nováková', birth_date: '1990-01-10', next_birthday: '2027-01-10', next_age: 37,
   days_until: 106, name_day: '09-26', next_name_day: '2026-09-26', name_day_days_until: days,
-});
+}));
 const nameDayText = (html) => html.match(/<span class="birthday-item__name-day">([^<]*)</)?.[1] ?? '';
 
 test('name-day countdown says today and tomorrow instead of "in 0/1 days"', () => {
@@ -121,9 +181,9 @@ test('name-day countdown says today and tomorrow instead of "in 0/1 days"', () =
 });
 
 test('R23/D11: der Abstand spricht wie die Uebersicht ("in 10 Tagen"), kein eigener Schluessel mehr', () => {
-  const html = birthdays.birthdayItemHtml({
+  const html = markupOf(birthdays.birthdayItemHtml({
     id: 9, name: 'Tom', birth_date: '1990-10-06', next_birthday: '2026-10-06', next_age: 36, days_until: 10,
-  });
+  }));
   assert.match(html, /in 10 Tagen/);
   assert.doesNotMatch(html + nameDayRow(5), /birthdays\.inDays/);
   const localeDir = new URL('../public/locales/', import.meta.url);
@@ -137,8 +197,10 @@ test('R23/D11: der Abstand spricht wie die Uebersicht ("in 10 Tagen"), kein eige
 // "Bild entfernen"-Knopf fuer ein Bild, das es nicht gibt, und ein "?" als
 // Platzhalter, das wie eine Hilfe aussah.
 test('photo preview without a name shows the camera glyph, not a question mark', () => {
-  const preview = birthdays.__test.birthdayPreviewHtml;
-  assert.equal(typeof preview, 'function');
+  const draws = birthdays.__test.birthdayPreviewHtml;
+  assert.equal(typeof draws, 'function');
+  /** @param {string} name @param {string | null} photo */
+  const preview = (name, photo) => markupOf(draws(name, photo));
   const empty = preview('', null);
   assert.match(empty, /data-lucide="camera"/);
   assert.doesNotMatch(empty, />\?</);
@@ -146,14 +208,23 @@ test('photo preview without a name shows the camera glyph, not a question mark',
   assert.match(preview('Anna Berg', 'data:image/png;base64,AAAA'), /<img /);
 });
 
-test('the remove-photo button exists only while there is a photo', () => {
-  const src = readFileSync(new URL('../public/pages/birthdays.js', import.meta.url), 'utf8');
-  const modal = src.slice(src.indexOf('function openBirthdayModal('), src.indexOf("const reminderOffset = panel.querySelector('#bd-reminder-offset')"));
-  assert.match(modal, /id="bd-remove-photo"[^>]*\$\{photoData \? '' : ' hidden'\}/, 'rendered hidden without photo');
-  const renderPreview = modal.slice(modal.indexOf('const renderPreview = () => {'), modal.indexOf('nameInput.addEventListener'));
-  assert.match(renderPreview, /removePhoto\.hidden = !photoData/, 'follows the photo state after crop and removal');
-  const onRemove = modal.slice(modal.indexOf("removePhoto.addEventListener('click'"));
-  assert.match(onRemove.slice(0, 400), /photoEdit\?*\.focus\(\)/, 'removing hides the focused button - focus moves to the edit button');
+test('the remove-photo button exists only while there is a photo', async () => {
+  /** @param {Record<string, unknown> | null} birthday */
+  const removeButton = async (birthday) => {
+    const editor = await birthdayEditor(birthday ? { mode: 'edit', birthday } : { mode: 'create' });
+    assert.ok(editor, 'the editor opens');
+    const [button] = select(editor.root, '#bd-remove-photo');
+    assert.ok(button, 'the remove button is drawn');
+    return button;
+  };
+  assert.ok((await removeButton(null)).hasAttribute('hidden'), 'rendered hidden without photo');
+  const bd = { id: 9, name: 'Oma Erna', birth_date: '1950-04-03', photo_data: null };
+  assert.ok((await removeButton(bd)).hasAttribute('hidden'), 'an entry without photo: hidden too');
+  assert.ok(!(await removeButton({ ...bd, photo_data: 'data:image/png;base64,AAAA' })).hasAttribute('hidden'), 'with a photo it stands');
+  // That it follows the photo state after removal and while typing, and where focus goes
+  // after removing, is behaviour of the wired editor: test-module-readonly-ui.js,
+  // 'Bild entfernen: der Fokus geht an "Bild waehlen", nicht an BODY' and
+  // 'Bild entfernen: der Knopf folgt dem Bild, auch beim Tippen des Namens'.
   // display: inline-flex would beat the UA [hidden] - since R21 S9a the one
   // global rule in reset.css (D13) holds it, not one rule per class.
   assert.ok(globalHiddenRule(), 'display: inline-flex would beat the UA [hidden]');
@@ -167,9 +238,15 @@ const BD = {
 };
 
 test('Liste + Detail: jede Zeile ist fuer den Baustein waehlbar, der Hauptknopf ist ihr Fokusziel', () => {
-  const html = birthdays.birthdayItemHtml(BD);
-  assert.match(html, /<article class="list-row birthday-item [^"]*" data-id="4" data-md-id="4">/);
-  assert.match(html, /<button type="button" class="list-row__main list-row__main--interactive" data-open="4" data-md-focus>/);
+  const html = markupOf(birthdays.birthdayItemHtml(BD));
+  const article = html.match(/<article [^>]*>/)?.[0] ?? '';
+  assert.match(article, /\bclass="list-row birthday-item [^"]*"/);
+  assert.match(article, /\bdata-id="4"/);
+  assert.match(article, /\bdata-md-id="4"/);
+  const main = html.match(/<button [^>]*class="list-row__main list-row__main--interactive"[^>]*>/)?.[0] ?? '';
+  assert.match(main, /\btype="button"/);
+  assert.match(main, /\bdata-open="4"/);
+  assert.match(main, /\bdata-md-focus\b/);
 });
 
 test('Liste + Detail: die Spalte nennt wann und wie alt, Datum, Notiz - und fuehrt Bild und Kennzahlen im Kopf (R18)', async () => {
@@ -187,28 +264,22 @@ test('Liste + Detail: die Spalte nennt wann und wie alt, Datum, Notiz - und fueh
     // Zeile "Wird in 36 Tagen 41 Jahre alt." mehr - Alter und Abstand stehen
     // im Kopf, das Datum als seine Unterzeile.
     assert.ok(!rows.some((r) => /birthdays\.ageNote/.test(String(r.value)) || r.icon === 'party-popper'), 'keine dritte Fassung von Alter und Abstand');
-    const head = birthdays.__test.birthdayDetailHead(BD);
+    const head = withLitDocument(() => birthdays.__test.birthdayDetailHead(BD));
     assert.ok(head.subtitle, 'das Datum des naechsten Geburtstags steht als Unterzeile im Kopf');
     assert.ok(head.media, 'der Kopf fuehrt immer ein Bild oder Monogramm');
     assert.deepEqual(head.facts, ['birthdays.turnsAge{"age":41}', 'in 5 Wochen'], 'dieselben Worte wie die Kachel der Uebersicht: wie alt, wann');
-    assert.deepEqual(birthdays.__test.birthdayDetailHead({ ...BD, next_age: null, days_until: 0 }).facts, ['', 'common.today'],
+    assert.deepEqual(withLitDocument(() => birthdays.__test.birthdayDetailHead({ ...BD, next_age: null, days_until: 0 })).facts, ['', 'common.today'],
       'ohne Geburtsjahr kein Alter; heute heisst heute');
     assert.ok(byLabel['birthdays.birthDateLabel'].value, 'Geburtsdatum');
     assert.equal(byLabel['birthdays.notesLabel'].value, 'Bruder in Hamburg');
-    const src = readFileSync(new URL('../public/pages/birthdays.js', import.meta.url), 'utf8');
-    assert.equal(src.match(/head: birthdayDetailHead\(birthday\),/g)?.length, 2, 'Spalte und Blatt fuehren denselben Kopf');
-    assert.doesNotMatch(src, /accentColor: 'var\(--module-birthdays\)'/, 'kein frei stehender Farbstreifen mehr');
+    // Dass Spalte und Blatt denselben Kopf fuehren und keinen Farbstreifen:
+    // test-birthdays-page.js ('Spalte und Blatt fuehren denselben Kopf').
   } finally { restore(); }
   assert.equal(birthdays.__test.renderBirthdayPane('999', null), false, 'unbekannte ID: Leerzustand (Rueckgabe-Vertrag)');
 });
 
-test('Liste + Detail: Seite, Markup, Klickweg und die klebende Spalte', () => {
-  const src = readFileSync(new URL('../public/pages/birthdays.js', import.meta.url), 'utf8');
-  assert.match(src, /className: 'birthdays-page app-page--list-detail(?: app-page--fold-head)?'/, 'die Seitenwurzel ist der Container der Schwelle');
-  assert.match(src, /<div class="split-view birthdays-split">/);
-  assert.match(src, /splitViewDetailHtml\(\{\s*id: 'birthdays'/);
-  assert.match(src, /if \(_md\) \{ _md\.open\(open\.dataset\.open, open\); return; \}/, 'der Tipp geht durch den Baustein');
-  assert.match(src, /mountBirthdaysDetail\(signal\);/);
+// Seite, Markup und Klickweg misst die gezeichnete Seite: test-birthdays-page.js.
+test('Liste + Detail: die klebende Spalte', () => {
   const css = readFileSync(new URL('../public/styles/birthdays.css', import.meta.url), 'utf8');
   const block = css.slice(css.indexOf('@container module-surface (min-width: 65rem)'));
   assert.ok(block.length > 0, 'die Spalte gilt ab der Schwelle aus tokens.css');
@@ -229,9 +300,9 @@ test('R19: die Liste gruppiert nach Monat und hebt den naechsten hervor', async 
   try {
     const row = (id, next) => ({ id, name: `P${id}`, next_birthday: next, days_until: id * 10, next_age: 30, birth_date: '1990-01-01' });
     const heads = (h) => [...h.matchAll(/<h2 class="list-group__title birthdays-month">([^<]*)<\/h2>/g)].map((m) => m[1]);
-    const duenn = birthdays.__test.birthdayListHtml([row(1, '2026-11-02'), row(2, '2026-11-20'), row(3, '2027-02-08')]);
+    const duenn = markupOf(birthdays.__test.birthdayListHtml([row(1, '2026-11-02'), row(2, '2026-11-20'), row(3, '2027-02-08')]));
     assert.deepEqual(heads(duenn), [], 'drei Geburtstage in zwei Monaten: kein Register - jeder Kopf wiederholte nur ein Datum');
-    const html = birthdays.__test.birthdayListHtml([row(1, '2026-11-02'), row(2, '2026-11-20'), row(3, '2027-02-08'), row(4, '2027-02-19')]);
+    const html = markupOf(birthdays.__test.birthdayListHtml([row(1, '2026-11-02'), row(2, '2026-11-20'), row(3, '2027-02-08'), row(4, '2027-02-19')]));
     assert.equal(heads(html).length, 2, `ein Kopf je Monat: ${heads(html).join(', ')}`);
     assert.ok(html.indexOf(heads(html)[1]) > html.indexOf('data-id="2"'), 'der zweite Kopf steht vor dem Februar, nach beiden Novembern');
     assert.equal((html.match(/birthday-item--next/g) ?? []).length, 1, 'genau einer ist der naechste');
@@ -244,10 +315,10 @@ test('R19: die Liste gruppiert nach Monat und hebt den naechsten hervor', async 
 // --------------------------------------------------------------------------
 // Geburtstag ohne Jahr (#2095): nie ein Jahr, nie ein Alter.
 // --------------------------------------------------------------------------
-const { birthDateText, birthDateShort, birthDateFieldHtml } = await import('../public/utils/birth-date.js');
+const { birthDateText, birthDateShort, birthDateFieldHtml } = await import('../public/utils/birth-date.ts');
 
 test('ohne Jahr nennt die Zeile nur den Tag, kein Alter', () => {
-  // Seit R23 (D11) mit kurzem Wochentag vorn (utils/date-format.js dateText) -
+  // Seit R23 (D11) mit kurzem Wochentag vorn (utils/date-format.ts dateText) -
   // seit S12 nur in den naechsten zwei Wochen: weiter weg kappte er bei 390 px
   // das Alter ("Mo, 08.02.2027 · wird" ohne Zahl).
   const wd = new Intl.DateTimeFormat('de', { weekday: 'short', timeZone: 'UTC' }).format(new Date('2027-03-15T12:00:00Z'));
@@ -255,10 +326,10 @@ test('ohne Jahr nennt die Zeile nur den Tag, kein Alter', () => {
   assert.equal(birthdays.ageMeta({ next_birthday: '2027-03-15', next_age: null, days_until: 146 }), '2027-03-15', 'weit weg: kein Wochentag');
   assert.equal(birthdays.ageMeta({ next_birthday: '2027-03-15', next_age: null }), '2027-03-15');
   assert.match(birthdays.ageMeta({ next_birthday: '2027-03-15', next_age: 41 }), /turnsAge/);
-  const html = birthdays.birthdayItemHtml({
+  const html = markupOf(birthdays.birthdayItemHtml({
     id: 77, name: 'Ohne Jahr', birth_date: '2000-03-15', year_unknown: 1,
     next_birthday: '2027-03-15', next_age: null, days_until: 146,
-  });
+  }));
   assert.doesNotMatch(html, /turnsAge|null/);
 });
 
@@ -306,31 +377,47 @@ test('der Kalendertermin eines Geburtstags ohne Jahr bekommt die Beschreibung oh
 // Mitgliederliste kein Platzhalterjahr, und Profil und Mitglieds-Editor bieten
 // dieselbe Wahl wie der Geburtstags-Editor.
 test('Mitglied ohne Geburtsjahr: Liste ohne 2000, Editoren mit "Jahr unbekannt"', async () => {
-  const { __test: family } = await import('../public/settings/pages/admin-family.js');
+  const { memberRow } = await import('../public/settings/pages/admin-family/members.ts');
   globalThis.__locale = 'de';
   try {
-    const row = family.memberHtml({ id: 5, username: 'gast', display_name: 'Gast', role: 'member', family_role: 'other',
-      birth_date: '2000-03-15', birth_year_unknown: true }, 1);
+    const row = markupOf(memberRow({ id: 5, username: 'gast', display_name: 'Gast', role: 'member', family_role: 'other',
+      birth_date: '2000-03-15', birth_year_unknown: true }, 1));
     // Seit R22 (D13) steht der Geburtstag gar nicht mehr in der Mitgliederzeile -
     // erst recht kein Platzhalterjahr; Tag und Monat zeigt der Editor.
     assert.doesNotMatch(row, /2000|15\. März/);
   } finally {
     delete globalThis.__locale;
   }
-  const { birthDateControlHtml } = await import('../public/utils/birth-date.js');
+  const { birthDateControlHtml } = await import('../public/utils/birth-date.ts');
   const control = birthDateControlHtml({ id: 'profile-birth-date', value: '2000-03-15', yearUnknown: true, describedBy: 'profile-error' });
   assert.match(control, /id="profile-birth-date-year-unknown" checked/);
   assert.match(control, /aria-describedby="profile-error"/);
-  const { readFileSync } = await import('node:fs');
-  const hk = readFileSync(new URL('../public/pages/housekeeping.js', import.meta.url), 'utf8');
-  assert.match(hk, /birthDateText\(worker\.birth_date, worker\.birth_year_unknown\)/, 'Hausprofil zeigt kein Platzhalterjahr');
-  assert.match(hk, /yearUnknown: item\.birth_year_unknown/);
-  assert.match(hk, /birth_year_unknown: workerBirth\.yearUnknown/);
-  for (const page of ['personal-account', 'admin-family']) {
-    const src = readFileSync(new URL(`../public/settings/pages/${page}.js`, import.meta.url), 'utf8');
-    assert.match(src, /birthDateControlHtml\(\{[\s\S]{0,200}yearUnknown: (user\?|member)\.birth_year_unknown/, `${page} reicht die Marke an den Editor`);
-    assert.match(src, /birth_year_unknown: birth\.yearUnknown/, `${page} schickt die Marke mit`);
-  }
+  // Das Hausprofil: test:housekeeping-page. Der Bearbeiten-Dialog eines Mitglieds: test:settings-admin-family-browser.
+});
+
+test('eigenes Konto ohne Geburtsjahr: das Formular waehlt "Jahr unbekannt" vor und schickt es mit', async () => {
+  const { profileCard, bindProfile } = await import('../public/settings/pages/personal-account/profile.ts');
+  // Die Attrappe des Loaders; der Wurzelpfad steht nur dort.
+  const { auth } = await import(/** @type {string} */ ('/api.js'));
+  const own = auth.updateProfile;
+  /** @type {any[]} */
+  const sent = [];
+  auth.updateProfile = async (/** @type {any} */ body) => { sent.push(body); return { user: null }; };
+  try {
+    for (const unknown of [true, false]) {
+      await withStage({}, async ({ doc }) => {
+        const container = doc.createElement('div');
+        doc.body.append(container);
+        const user = /** @type {any} */ ({ id: 1, username: 'kim', display_name: 'Kim', avatar_color: '#123456', birth_date: '2000-03-15', birth_year_unknown: unknown });
+        draw(/** @type {any} */ (container), profileCard(user, false));
+        bindProfile(/** @type {any} */ (container), user);
+        assert.equal(/** @type {any} */ (container.querySelector('#profile-birth-date-year-unknown')).checked, unknown);
+        /** @type {any} */ (container.querySelector('#profile-form')).requestSubmit();
+        await settle();
+      });
+    }
+  } finally { auth.updateProfile = own; }
+  assert.deepEqual(sent.map((b) => [b.birth_date, b.birth_year_unknown]), [['2000-03-15', true], ['2000-03-15', false]]);
 });
 
 /* D7 (Critique R21): DER GEBURTSTAG FUEHRT ZU SEINEM KONTAKT. Ein importierter

@@ -37,6 +37,17 @@ export const MAX_ORDER_ROWS = 500;
  */
 export const MAX_SHOPPING_ITEMS = 1000;
 
+/** One part of a joined amount: a field of 100 characters with a count in front ('2 x ...'). */
+export const MAX_QUANTITY_PART = 120;
+
+/**
+ * The longest amount a transfer can leave on an item: the ones of a name are
+ * joined with ' + ', at most one per source ingredient. Its undo sends it back
+ * (#3814). What does not look like that is stored, but never taken apart
+ * (`addedQuantity()`, services/kitchen-handover.js).
+ */
+export const MAX_JOINED_QUANTITY = MAX_SHOPPING_ITEMS * (MAX_QUANTITY_PART + 3);
+
 /**
  * The sentence every kitchen handover to a shopping list carries: its
  * `added_ids` (and `ingredient_ids`) go back unchanged in one undo request,
@@ -49,6 +60,15 @@ export const HANDOVER_LIMIT_NOTE = ` A transfer of more than ${MAX_SHOPPING_ITEM
 
 /** Ingredients of one recipe or meal, and the ingredient ids of one recipe. */
 export const MAX_INGREDIENTS = 200;
+
+/**
+ * Batch changes in one undo of POST /recipes/{id}/take-from-pantry (#3288): the
+ * take answers one change per batch it touched, and the client sends them back
+ * unchanged in ONE POST /pantry/take/undo, so the undo stays atomic. A take that
+ * could touch more batches is refused before it writes anything
+ * (server/services/pantry-take.js), like a kitchen handover.
+ */
+export const MAX_PANTRY_TAKE_CHANGES = 1000;
 
 /** Planned meals applied at once (a week of every meal type, with room for custom types). */
 export const MAX_MEAL_ASSIGNMENTS = 500;
@@ -64,6 +84,21 @@ export const MAX_TOKEN_SCOPES = 100;
 
 /** Raw entries of a list the route dedupes and caps itself (task tags, cycle symptoms, contact entries, reminder instants). */
 export const MAX_RAW_ENTRIES = 100;
+
+/**
+ * Contacts deleted in one request (multi-select, #2981). 500 ids are under
+ * 9 KB, well below the 64 KiB of a `keepalive` body; the contacts page splits
+ * a larger selection into batches sent together.
+ */
+export const MAX_CONTACT_DELETE = 500;
+
+/**
+ * Contacts created in one import request (vCard import, #2906). Smaller than
+ * the delete batch because each entry carries its fields: 200 contacts with
+ * long notes stay well under the body limit even with a low MAX_UPLOAD_MB.
+ * The contacts page splits a larger file into batches.
+ */
+export const MAX_CONTACT_IMPORT = 200;
 
 /** Contact entries per kind (phones, emails, addresses); the route's own cap of 20 answers first. */
 export const MAX_CONTACT_ENTRIES = 50;
@@ -91,3 +126,6 @@ export const MAX_BACKFILL_MOVES = 5000;
 
 /** Quick links in one reorder; the route caps creation at 24, older installs may hold more. */
 export const MAX_QUICK_LINK_ORDER = 100;
+
+/** Rows of one bank file import (#1000); the client reads no more (MAX_IMPORT_ROWS in public/utils/bank-csv.ts). */
+export const MAX_BUDGET_IMPORT_ROWS = 3000;

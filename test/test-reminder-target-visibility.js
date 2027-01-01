@@ -146,10 +146,9 @@ const remindersOf = (database, userId) =>
 async function deliver(database, now = NOW) {
   const push = [];
   const channel = [];
-  await processDueNotifications({
-    database,
+  await processDueNotifications(database, {
     channelStore: createNotificationChannelStore({ db: database }),
-    pushService: { sendPushToUser: async (userId, payload) => { push.push({ userId, ...payload }); return 1; } },
+    pushService: { sendPushToUser: async (_db, userId, payload) => { push.push({ userId, ...payload }); return 1; } },
     providers: {
       ntfy: { id: 'ntfy', send: async ({ channel: target, payload }) => { channel.push({ ...payload, scope: target.scope, channelUser: target.userId ?? null }); return { ok: true, status: 200 }; } },
     },
@@ -229,7 +228,7 @@ const HIDDEN = [
   { label: 'privates Abo im persoenlichen Budget', type: 'subscription', make: (d, a) => makeSubscription(d, a, 'private'), setup: (d) => setBudgetMode(d, 'personal') },
 ];
 
-const SETTABLE = ['task', 'event', 'subscription', 'inventory_item', 'inventory_tracked_date'];
+const SETTABLE = ['task', 'event', 'subscription', 'inventory_item', 'inventory_tracked_date', 'meal'];
 
 // --------------------------------------------------------------------------
 // 0. DER GUARD: jede Herkunft, die ein Mensch setzen kann, hat eine Zielregel

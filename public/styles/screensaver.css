@@ -6,6 +6,8 @@
  * ein Token-Vordergrund hätte dort keinen definierten Kontrast. Radien und
  * Abstände folgen weiter den Tokens.
  */
+
+@layer components {
 .photo-screensaver {
   position: fixed;
   inset: 0;
@@ -40,7 +42,7 @@
 .photo-screensaver p[data-position="3"] { left: 1.25rem; top: 1.25rem; }
 
 /* NACHTS GEDIMMT (#1901): in den Nachtstunden dieses Geraets (Vorgabe 22 bis
-   6 Uhr, utils/night-hours.js) traegt der Schoner `data-night`. Foto, Uhr und
+   6 Uhr, utils/night-hours.ts) traegt der Schoner `data-night`. Foto, Uhr und
    Beschriftung dunkeln um dasselbe Mass ab, ueber `brightness` statt
    `opacity`: die Deckkraft des Fotos ist schon die Ueberblendung zwischen zwei
    Bildern. Halbe Helligkeit laesst ein Foto auf kleinster Hintergrund-
@@ -79,3 +81,4 @@
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
+} /* @layer components */

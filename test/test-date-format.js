@@ -1,6 +1,6 @@
 /**
  * Test: die EINE Datums- und Zeitschreibweise der App (R23, D11,
- * public/utils/date-format.js).
+ * public/utils/date-format.ts).
  *
  * Gefahren wird die echte public/i18n.js mit den echten Locale-Dateien
  * (de, en, fr), dazu die 12-Stunden-Einstellung und eine Haushaltszone, die
@@ -21,6 +21,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { register } from 'node:module';
+import { appSources } from './app-sources.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Browser-absolute Pfade ('/i18n.js', '/utils/...') auf public/ - auf das
@@ -47,8 +48,12 @@ Object.defineProperty(globalThis, 'navigator', { value: { languages: ['de'], lan
 
 const i18n = await import('/i18n.js');
 await i18n.initI18n();
-const tz = await import('/utils/timezone.js');
-const fmt = await import('/utils/date-format.js');
+const tz = await import('/shared/timezone.ts');
+const fmt = await import('/utils/date-format.ts');
+const { monthLabel } = await import('../public/components/datepicker/dates.ts');
+const { dayHeading } = await import('../public/utils/day-label.ts');
+const { birthDateText } = await import('../public/utils/birth-date.ts');
+const { monthLabel: subscriptionMonth } = await import('../public/pages/subscriptions/dates.ts');
 
 const ZONE = process.env.TZ || 'UTC';
 const NBSP = /[  ]/g;
@@ -68,6 +73,31 @@ async function as({ locale = 'de', time = '24h', date = 'dmy', region = null }, 
     await i18n.setLocale('de');
   }
 }
+
+test('month grid headers keep the Gregorian year and local month names', () => {
+  for (const locale of i18n.getSupportedLocales()) {
+    const expected = new Intl.DateTimeFormat(locale, {
+      month: 'long', year: 'numeric', timeZone: 'UTC', calendar: 'gregory',
+    });
+    for (const month of [0, 11]) {
+      assert.equal(monthLabel(locale, 2026, month), expected.format(new Date(Date.UTC(2026, month, 1))), locale);
+    }
+  }
+});
+
+test('Persian day headings, leap birthdays and subscription months match the Gregorian grid', async () => {
+  await as({ locale: 'fa' }, () => {
+    /** @type {(month: number, day: number, options: Intl.DateTimeFormatOptions) => string} */
+    const label = (month, day, options) => new Intl.DateTimeFormat('fa', {
+      calendar: 'gregory', timeZone: 'UTC', ...options,
+    }).format(new Date(Date.UTC(2000, month - 1, day)));
+    assert.equal(dayHeading('2000-01-01').full, label(1, 1, {
+      weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+    }));
+    assert.equal(birthDateText('2000-02-29', true), label(2, 29, { day: 'numeric', month: 'long' }));
+    assert.equal(subscriptionMonth('2000-12'), label(12, 1, { month: 'short' }));
+  });
+});
 
 test(`TZ=${ZONE}: Spanne "06:00 - 14:00", Zeitwort einmal, 12 h ohne "Uhr"`, async () => {
   await as({ locale: 'de' }, () => {
@@ -203,34 +233,27 @@ test(`TZ=${ZONE}: Zeitpunkt mit Tag und Uhrzeit, Jahr nur ausserhalb des laufend
 });
 
 // R23 S11/S11b (D11): JEDES Anzeige-Datum der App laeuft ueber
-// utils/date-format.js - Jahr nur ausserhalb des laufenden, der Tag der
+// utils/date-format.ts - Jahr nur ausserhalb des laufenden, der Tag der
 // Haushaltszone. Ein roher `formatDate(` aus i18n.js schrieb das Jahr immer
 // hin ("24.10.2026" neben "24.10."), ein `toLocaleDateString` folgte weder der
 // Datumsformat-Einstellung noch der Haushaltszone. Vor S11b standen ~100 rohe
 // Aufrufe in 30 Dateien. Erlaubt sind nur die Bausteine selbst und benannte
 // Formen mit eigener Aussage.
 test('R23: kein rohes formatDate/toLocaleDateString ausserhalb der Datums-Bausteine', async () => {
-  const { readdirSync, statSync } = await import('node:fs');
   const ALLOWED = {
     // Definition und interne Nutzer.
+    'public/i18n.ts': Infinity,
+    // Die Fassade fuer Drittmodule reicht die Namen nur weiter.
     'public/i18n.js': Infinity,
-    'public/utils/date-format.js': Infinity,
+    'public/utils/date-format.ts': Infinity,
     // Tagesbezeichnung mit eigenem Proxy ("Heute", "Morgen", sonst Datum).
-    'public/utils/day-label.js': Infinity,
+    'public/utils/day-label.ts': Infinity,
     // Geburtsdatum: das Jahr IST die Aussage (oder fehlt bewusst).
-    'public/utils/birth-date.js': Infinity,
+    'public/utils/birth-date.ts': Infinity,
     // Der Tageskopf der Wand: langer Wochentag + volles Datum, eine eigene Form.
-    'public/pages/dashboard.js': 1,
+    'public/pages/dashboard/clock.ts': 1,
   };
-  const files = [];
-  const walk = (dir) => {
-    for (const name of readdirSync(dir)) {
-      const full = path.join(dir, name);
-      if (statSync(full).isDirectory()) { if (name !== 'vendor') walk(full); continue; }
-      if (name.endsWith('.js')) files.push(full);
-    }
-  };
-  walk(path.join(root, 'public'));
+  const files = appSources().map((file) => path.join(root, 'public', file));
   const found = [];
   for (const full of files) {
     const rel = path.relative(root, full).split(path.sep).join('/');

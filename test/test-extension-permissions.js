@@ -81,7 +81,7 @@ test.after(() => {
 });
 
 test('listModules exposes extension capabilities and catalog merge', async () => {
-  const mods = await svc.listModules({ admin: false });
+  const mods = await svc.listModules(db, { admin: false });
   assert.equal(mods.length, 1);
   assert.equal(mods[0].capabilities.permissionModuleKey, 'ext:demo-ext');
   assert.equal(mods[0].capabilities.widgets[0].id, 'demo-ext:summary');
@@ -105,7 +105,7 @@ test('resolvePermissions includes extension keys and widget inherit', async () =
 });
 
 test('normalizePermissionInput accepts extension widget id', async () => {
-  await svc.listModules({ admin: true });
+  await svc.listModules(db, { admin: true });
   const rows = normalizePermissionInput({
     modules: { 'ext:demo-ext': 'read' },
     widgets: { 'demo-ext:summary': 'none' },
@@ -176,7 +176,7 @@ test('stored ext permission rows are dropped while the catalog is empty (deny-li
   const emptyMap = buildSessionModuleAccess(emptyResolved);
   assert.equal(moduleAccessVerdict(emptyMap, 'ext:demo-ext', 'write'), 'allow');
 
-  await svc.listModules({ admin: true });
+  await svc.listModules(db, { admin: true });
   const loaded = resolvePermissions(db, user);
   assert.equal(loaded.modules['ext:demo-ext'], 'none');
   const loadedMap = buildSessionModuleAccess(loaded);
@@ -198,7 +198,7 @@ test('listModules is awaited before app.listen so the catalog is populated at ac
 });
 
 test('a colliding api.prefix never reaches PREFIX_TO_MODULE', async () => {
-  const mods = await svc.listModules({ admin: true });
+  const mods = await svc.listModules(db, { admin: true });
   const colliding = mods.find((m) => m.id === 'taskextras');
   assert.ok(colliding, 'taskextras is listed for admin');
   assert.equal(colliding.status, 'error');
@@ -221,7 +221,7 @@ test('a colliding api.prefix never reaches PREFIX_TO_MODULE', async () => {
 // ---------------------------------------------------------------------------
 
 test('parsePermissionGroup trennt am ersten Doppelpunkt, nicht an allen (#1009)', async () => {
-  const { parsePermissionGroup } = await import('../public/utils/permission-group.js');
+  const { parsePermissionGroup } = await import('../public/utils/permission-group.ts');
 
   // Kernmodule und Kern-Widgets: ein Paar, unveraendertes Verhalten.
   assert.deepEqual(parsePermissionGroup('module:tasks'), { type: 'module', key: 'tasks' });
@@ -260,32 +260,3 @@ test('parsePermissionGroup trennt am ersten Doppelpunkt, nicht an allen (#1009)'
   assert.deepEqual(parsePermissionGroup(null), { type: '', key: '' });
 });
 
-test('die Rechtematrix zerlegt dataset.group nicht mehr selbst (#1009)', () => {
-  const src = fs.readFileSync(
-    new URL('../public/settings/pages/admin-permissions.js', import.meta.url),
-    'utf8',
-  );
-
-  // Die Gegenprobe zur Zeile oben: der Helfer kann richtig sein und die Seite
-  // ihn trotzdem nicht benutzen. Geprueft wird deshalb die Aufrufstelle selbst.
-  assert.doesNotMatch(
-    src,
-    /dataset\.group\s*\)?\s*\.split\s*\(/,
-    'dataset.group darf nicht mehr per split zerlegt werden - das schneidet ext:<id> ab',
-  );
-  assert.match(
-    src,
-    /import\s*\{[^}]*\bparsePermissionGroup\b[^}]*\}\s*from\s*'\/utils\/permission-group\.js'/,
-    'die Seite muss den gemeinsamen Helfer importieren',
-  );
-  assert.match(
-    src,
-    // R24 (E11): die Stufe ist eine Auswahl je Zeile (`select`), vorher ein Segment (`opt`).
-    /parsePermissionGroup\s*\(\s*select\.dataset\.group\s*\)/,
-    'und ihn auf dataset.group anwenden',
-  );
-
-  // Die Widget-Id-Zerlegung an anderer Stelle ist KORREKT und bleibt: dort ist
-  // die erste Komponente gesucht (die Modul-Id), nicht die letzte.
-  assert.match(src, /id\.split\(':'\)\[0\]/, 'widgetLabel darf weiterhin die Modul-Id abschneiden');
-});

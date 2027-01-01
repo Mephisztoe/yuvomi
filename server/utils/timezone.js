@@ -62,10 +62,41 @@ function cachedFormatter(cache, tzid, parts) {
  */
 export function isValidTimeZone(zone) {
   if (typeof zone !== 'string' || !zone.trim()) return false;
+  if (VALID_ZONES.has(zone)) return true;
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: zone });
-    return true;
   } catch { return false; }
+  if (VALID_ZONES.size >= MAX_VALID_ZONES) VALID_ZONES.clear();
+  VALID_ZONES.add(zone);
+  return true;
+}
+
+// Gemerkt wird nur ein Ja, unter genau der gefragten Schreibweise: ob ICU eine
+// Zone kennt, aendert sich im Prozess nicht. Gedeckelt, weil die Schreibweisen
+// (Gross/klein) von Feeds und Clients kommen.
+const VALID_ZONES = new Set();
+const MAX_VALID_ZONES = 1000;
+
+// Die Systemzone, gemerkt zu genau dem TZ, unter dem sie gelesen wurde. Node
+// setzt die ICU-Vorgabe nur um, wenn jemand `process.env.TZ` schreibt oder
+// loescht - `''` und geloescht sind dabei zwei Zustaende. Der Konstruktor steht
+// im Schluessel, damit ein Test, der ihn ersetzt, seine Antwort bekommt.
+/** @type {{ tz: string|undefined, Format: Intl.DateTimeFormatConstructor, zone: string }|null} */
+let systemZone = null;
+
+function systemTimeZone() {
+  const tz = process.env.TZ;
+  if (systemZone?.tz === tz && systemZone?.Format === Intl.DateTimeFormat) return systemZone.zone;
+  // Auch die System-Zone wird geprüft: ICU meldet für ein TZ, das es nicht
+  // kennt, je nach Plattform `Etc/Unknown` (Windows), und diesen Namen lehnt
+  // Intl.DateTimeFormat selbst als Zone ab.
+  let zone = 'UTC';
+  try {
+    const reported = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (isValidTimeZone(reported)) zone = reported;
+  } catch { /* bleibt UTC */ }
+  systemZone = { tz, Format: Intl.DateTimeFormat, zone };
+  return zone;
 }
 
 /**
@@ -82,13 +113,7 @@ export function isValidTimeZone(zone) {
 export function serverTimeZone() {
   const envTz = (process.env.TZ || '').trim();
   if (envTz && isValidTimeZone(envTz)) return envTz;
-  // Auch die System-Zone wird geprüft: ICU meldet für ein TZ, das es nicht
-  // kennt, je nach Plattform `Etc/Unknown` (Windows), und diesen Namen lehnt
-  // Intl.DateTimeFormat selbst als Zone ab.
-  try {
-    const systemTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return isValidTimeZone(systemTz) ? systemTz : 'UTC';
-  } catch { return 'UTC'; }
+  return systemTimeZone();
 }
 
 /**
@@ -116,7 +141,7 @@ export function householdTimeZone(database) {
  * `householdTimeZone()` ist nie leer, weil sie auf `TZ` zurückfällt. Das ist
  * die richtige Antwort für jede Frage, die nur der Server stellt. Wo eine
  * Oberfläche mitredet, fehlt ihr damit aber eine Unterscheidung: ohne
- * Einstellung liest die Anzeige die Zone des Browsers (public/utils/timezone.js
+ * Einstellung liest die Anzeige die Zone des Browsers (public/shared/timezone.ts
  * spiegelt bewusst `timezone`, nicht `timezone_effective`), der Server `TZ`,
  * im Container meist UTC. Erst die gesetzte Zone ist eine Aussage über den
  * Haushalt, die beide Seiten teilen.
@@ -183,6 +208,16 @@ export function utcDateKey(now = new Date()) {
  */
 export function hasExplicitZone(value) {
   return /(?:Z|[+-]\d{2}:?\d{2})$/.test(String(value ?? ''));
+}
+
+/**
+ * Nennt der Text einen Zeitpunkt oder Tag, den es gibt? `2026-99-99` aus einer
+ * eingelesenen Datei hat die Form eines Datums und ist keins.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isReadableStamp(value) {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
 }
 
 /**
@@ -329,6 +364,19 @@ export function shiftDateKey(dateKey, days) {
 }
 
 /**
+ * Die Monate ab `first` (Jahr * 12 + Monat - 1) bis zu dem von `day`, gezaehlt und
+ * nicht als Text verglichen: nach 9999-12 kaeme "10000-01", und das ist kleiner.
+ * @param {number} first
+ * @param {string} day  YYYY-MM-DD
+ */
+export function* monthsUntil(first, day) {
+  const [year, month] = day.split('-').map(Number);
+  for (let i = first; i < year * 12 + month; i += 1) {
+    yield `${String(Math.floor(i / 12)).padStart(4, '0')}-${String((i % 12) + 1).padStart(2, '0')}`;
+  }
+}
+
+/**
  * Ganze Kalendertage zwischen zwei Datumsschluesseln (YYYY-MM-DD).
  *
  * Die Rechnung bleibt ueber DST-Grenzen korrekt, weil Datumsschluessel als
@@ -427,13 +475,12 @@ function offsetMinutesAt(utcMs, tzid) {
  * also nicht eindeutig.
  *
  * ZWEI FASSUNGEN, NICHT EINE GEAENDERTE: `localToUTC()` bleibt, wie es ist -
- * ICS-Parser und Outbound verlassen sich auf sein exaktes
- * Ein-Durchgang-Verhalten, und eine Umstellung dort waere eine andere Frage mit
- * anderen Tests. Die Serien-Expansion rechnet die Zeitpunkte ihrer Vorkommen
- * seit #2034 ueber `localToUTCOccurrence()` (unten); nur ihr Tagesschluessel
- * bleibt bis zur Umstellung des Schluesselformats auf `localToUTC()`. Wer die tatsaechliche Minute braucht (eine Erinnerung, die eine
- * Stunde zu frueh oder spaet feuert, ist keine Erinnerung mehr), nimmt diese
- * hier: der Schichtplan-Sync (#786) und der Erinnerungspfad des Kalenders
+ * die gespeicherten Schluessel des ICS-Parsers haengen an seinem exakten
+ * Ein-Durchgang-Verhalten. Die Zeitpunkte selbst rechnen die Serien-Expansion
+ * (#2034), der ICS-Parser und die Faelligkeit einer Aufgabe (#4086) ueber
+ * `localToUTCOccurrence()` (unten). Wer die tatsaechliche Minute braucht (eine
+ * Erinnerung, die eine Stunde zu frueh oder spaet feuert, ist keine
+ * Erinnerung mehr), nimmt diese hier: der Schichtplan-Sync (#786) und der Erinnerungspfad des Kalenders
  * (#1300).
  *
  * Verfahren (der uebliche Zwei-Pass-Fixpunkt): Startschaetzung wie localToUTC,

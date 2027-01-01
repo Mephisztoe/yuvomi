@@ -14,17 +14,22 @@ import { existsSync } from 'node:fs';
 
 const BROWSER_PATHS = 'public/tsconfig.json';
 
-// Every file under public/ the server imports today (decision E16), measured with this
-// tool on 12 Nov 2026: 25 modules under public/utils/, none under public/locales/ (the
-// server reads the locale files through fs, which is no import). Frozen on purpose until
-// the move to shared/ at the start of phase 4: a new target is a design decision, not a
-// list edit. `.[jt]s` so that the rename to TypeScript in phase 2 is no new target.
-// Each one is pure (no DOM, no Node) and shared because two copies would drift apart;
-// the reason is noted where it was recorded. test/test-layer-boundary.js reads this
-// named export, so the list exists once.
-export const SERVER_PUBLIC_IMPORT_NAMES = [
+// What the server may import from public/ (decision E16, moved by decision E9 in phase 4, B1):
+// the modules under public/shared/, and nothing else. The rule reads the folder; this list
+// names each module once with the reason it is shared (two copies would drift apart), and
+// test/test-layer-boundary.js holds the folder and the list to the same names, so a new shared
+// module is a design decision with its reason, not a file dropped into a folder. Each module is
+// pure: no window or document (lint SHARED-DOM; timezone.js reads localStorage inside a try,
+// the server has none and falls back), no package and no import outside the folder
+// (shared-is-self-contained), so server/openapi.js stays loadable from server/ + public/
+// without node_modules (iOS spec update, .claude/rules/deploy-targets.md).
+export const SHARED_DIR = 'public/shared/';
+export const SHARED_MODULES = [
   // The Savings chart bucket must identify the same stored category/subcategory in API and UI.
   'budget-chart-category',
+  // #2063: which days a budget month covers. The server sums them, the page names and steps
+  // them; a second definition would show a range other than the one that was summed.
+  'budget-period',
   // One recurrence maximum for the API validation and both budget dialogs; a constant only.
   'budget-recurrence',
   // #1909: how long a phone number may be. The route checks `phone` and `phones` against it,
@@ -39,6 +44,9 @@ export const SERVER_PUBLIC_IMPORT_NAMES = [
   // parameter with the same allowlist the tile cuts with and the dialog builds its radios
   // from; with two lists the server delivered the next step and the browser still showed five.
   'dashboard-event-limit',
+  // Phase 4, B1: local calendar keys (addLocalDays, startOfLocalWeekKey, todayKey). Moved with
+  // health-cycle, which counts its days with them; the server reaches it only through that.
+  'date',
   // #1074: digits of other scripts to ASCII. The client scales a quantity text with it, the
   // server sums the same text into the shopping list; two copies would split on every
   // household that writes its own digits. Derived from Intl.
@@ -57,8 +65,8 @@ export const SERVER_PUBLIC_IMPORT_NAMES = [
   'folder-tree',
   // Cycle prediction (Health): next period, ovulation, fertile window. The cycle tab draws the
   // ring and calendar with it, services/cycle-reminders.js times the reminder; two copies
-  // would name a different day than the ring. Its import of public/utils/date.js is an edge
-  // inside public/, which no rule here restricts.
+  // would name a different day than the ring.
+  // A folder: vocabulary has no import, so the API schema reads the value lists alone.
   'health-cycle',
   // #944: HTML escaping for user text in the HTML part of a reminder mail, the same rule as
   // in the DOM. Kept narrow on purpose: utils/html.js re-exports esc() but carries the note
@@ -80,6 +88,14 @@ export const SERVER_PUBLIC_IMPORT_NAMES = [
   // route which line may change a tick; two copies would draw a box that answers 409, or let
   // a line without a box be rewritten through the route.
   'markdown-checklist',
+  // #2676: when a planned meal is (its own start and duration, else the default of its
+  // type). The server orders the overview with it, the pages draw the time; two copies
+  // would order a day one way and label it another.
+  'meal-time',
+  // #1942: whether a medication is past its last day of intake. The reminder run and the start
+  // page stop its doses with it, the health page marks it as ended; two copies would remind of
+  // a dose the page no longer lists. A comparison of two calendar keys only.
+  'medication-end',
   // #734: how a comment is read against the member list. The browser highlights with it, the
   // server picks the notification recipients; two copies would colour a name nobody notifies.
   'mentions',
@@ -89,31 +105,47 @@ export const SERVER_PUBLIC_IMPORT_NAMES = [
   // Notes category identity must match in the API and the duplicate-name picker; a pure
   // Unicode normalization.
   'note-category-name',
+  // #3797: the OpenDocument types, and the type of an upload the browser could not name. The
+  // folder-upload plan must accept exactly what the upload route does.
+  'opendocument',
   'pantry-units',
+  // #1688: cookability counts and status from confirmed pantry matches only. The server computes
+  // it on GET /recipes, POST /recipes and PUT /recipes/:id; the UI recomputes after editing a
+  // match in place without a second copy of the state rules.
+  'recipe-cookability',
   // #469: what turns an address field into an address, or a refusal. The result becomes the
   // `href` of a home tile; the route checks it because a client check is no boundary, the
   // form checks it to object at once. Two copies would split exactly on the value somebody
   // looking for the split would try.
   'quick-link-url',
   'recipe-meal-types',
+  // #3790: the recipe mirror matches a provider label against the name the page shows for a
+  // built-in shopping category.
+  'shopping-category-keys',
+  // #1713: the server moves a routine on and the tasks tab ranks it by the same interval.
+  'routine',
   // #620: the format of the sync target id. The server validates exactly what the event modal
   // and the settings build.
   'sync-target',
+  // #829: the display zone (todayKey, zonedFields). date.js reads "today" through it, so it moved
+  // with health-cycle; it reads localStorage inside a try, and the server, which has none, falls
+  // back to the browser zone of the process - the cycle maths only take day keys from it.
+  'timezone',
   // #2375: which unit a measurement type carries and what converts. The chart calculates with
   // it, the route accepts exactly that and checks the hard limits on the converted value.
   'vital-units',
+  // #3789: fixed yearly day kinds, icons and year-count helper shared by birthdays, calendar and dashboard.
+  'yearly-day-kinds',
 ];
-
-const SERVER_PUBLIC_IMPORTS = SERVER_PUBLIC_IMPORT_NAMES.map((name) => `^public/utils/${name}\\.[jt]s$`);
 
 export default {
   forbidden: [
     {
       name: 'no-circular',
-      comment: 'A cycle makes load order matter and blocks every later cut of a module.',
+      comment: 'A cycle makes load order matter and blocks every later cut of a module. A cycle made only of type-only imports is gone after type stripping and is allowed.',
       severity: 'error',
       from: {},
-      to: { circular: true },
+      to: { circular: true, viaOnly: { dependencyTypesNot: ['type-only'] } },
     },
     {
       name: 'lower-layers-not-to-routes',
@@ -135,12 +167,26 @@ export default {
     // - server/services/medication-scheduler.js: recipients with Health denied are
     //   skipped (#2602), and only channels the recipient owns get a dose - never a
     //   household channel (#2598). Held by test:medication-scheduler.
-    // - server/routes/tasks.js: the @-mention push asks for each mentioned member
+    // - server/services/daily-summary.ts: a former member is out, every module is asked
+    //   `receive` for the recipient and every row through the row rule, and nothing goes
+    //   into a household channel (#3798). Held by test:medication-scheduler.
+    // - server/routes/tasks/comments.ts: the @-mention push asks for each mentioned member
     //   whether they can see the task and whether Tasks is denied to them
     //   (resolvePermissions, own spelling; moves to authorize() in phase 2).
     //   Held by test:tasks-routes.
+    // - server/routes/calendar/crud/comments.ts: the @-mention push of an event comment
+    //   goes only to a member who reads the thread of the row the comment is stored on
+    //   (eventThread) and whom authorize() lets receive Calendar. Held by
+    //   test:event-comments.
     // - server/routes/push.js: the test push goes to the requester themself, with the
     //   text they sent. Held by test:push.
+    // - server/services/admin-notices.js: a failed scheduled backup notifies only
+    //   admins who are real household members (#1207) - a wall tablet, housekeeping
+    //   staff or guest account with the admin role never gets the push, and the push
+    //   carries no technical error text, only a page to look at. Held by
+    //   test:backup-scheduler.
+    // - server/services/sign-in-changes.js: private notices go to the account
+    //   affected by the committed credential change. Held by test:passkeys and test:push.
     // A provider or the push service handed to another file as a parameter imports
     // nothing these rules could see; the lint selectors CHANNEL-SEND and PUSH-SEND
     // (.oxlintrc.json, server/ only) catch the call there. Neither rule sees a
@@ -157,11 +203,15 @@ export default {
       severity: 'error',
       from: {
         pathNot: [
-          '^server/routes/tasks\\.[jt]s$',
+          '^server/routes/calendar/crud/comments\\.[jt]s$',
+          '^server/routes/tasks/comments\\.[jt]s$',
           '^server/routes/push\\.[jt]s$',
+          '^server/services/admin-notices\\.[jt]s$',
+          '^server/services/daily-summary\\.[jt]s$',
           '^server/services/medication-scheduler\\.[jt]s$',
           '^server/services/notifications\\.[jt]s$',
           '^server/services/push\\.[jt]s$',
+          '^server/services/sign-in-changes\\.[jt]s$',
         ],
       },
       to: { path: '^server/services/push\\.[jt]s$' },
@@ -169,12 +219,13 @@ export default {
     {
       name: 'channel-delivery-importers',
       comment: 'Channel messages (Gotify, ntfy, webhook, e-mail) go through server/services/channel-delivery.js; '
-        + 'only notifications.js and medication-scheduler.js may import it, each with its recipient check named above.',
+        + 'only notifications.js, medication-scheduler.js and daily-summary.ts may import it, each with its recipient check named above.',
       severity: 'error',
       from: {
         pathNot: [
           '^server/services/notifications\\.[jt]s$',
           '^server/services/medication-scheduler\\.[jt]s$',
+          '^server/services/daily-summary\\.[jt]s$',
         ],
       },
       to: { path: '^server/services/channel-delivery\\.[jt]s$' },
@@ -227,10 +278,64 @@ export default {
     },
     {
       name: 'server-not-to-public-except-shared',
-      comment: 'The server imports from public/ only the frozen list SERVER_PUBLIC_IMPORTS, until phase 4 moves them to shared/.',
+      comment: 'The server imports from public/ only what lies under public/shared/ (decisions E16, E9).',
       severity: 'error',
       from: { path: '^server/' },
-      to: { path: '^public/', pathNot: SERVER_PUBLIC_IMPORTS },
+      to: { path: '^public/', pathNot: '^public/shared/' },
+    },
+    {
+      name: 'shared-is-self-contained',
+      comment: 'public/shared/ runs in the browser and on the server: it imports only its own neighbours, no package and no '
+        + 'other browser code (phase 4, B1). server/openapi.js must load from server/ + public/ without node_modules.',
+      severity: 'error',
+      from: { path: '^public/shared/' },
+      to: { pathNot: '^public/shared/' },
+    },
+    {
+      name: 'page-private',
+      comment: 'A page folder public/pages/<module>/ is reached from outside only through its index.ts (phase 4, decision E1): '
+        + 'the rest of the folder is private, so cutting a page into parts adds no second public surface.',
+      severity: 'error',
+      from: { pathNot: '^public/pages/[^/]+/' },
+      to: { path: '^public/pages/[^/]+/', pathNot: '^public/pages/[^/]+/index\\.ts$' },
+    },
+    {
+      name: 'page-private-across',
+      comment: 'One page folder reaches another only through its index.ts, like any other caller (phase 4, decision E1).',
+      severity: 'error',
+      from: { path: '^public/pages/([^/]+)/' },
+      to: { path: '^public/pages/[^/]+/', pathNot: ['^public/pages/$1/', '^public/pages/[^/]+/index\\.ts$'] },
+    },
+    {
+      name: 'modal-private',
+      comment: 'The shared dialog is reached through components/modal/index.ts (phase 4, R3, criterion K6). Six parts are '
+        + 'open to single callers as well: backdrop, footer, dirty, dock, advanced-section, and lifecycle for the router '
+        + '(modal-lifecycle-router-only). The rule sees files, not names: an open part may still export a name meant for '
+        + 'the folder alone. test:modal-utils holds the names at the door.',
+      severity: 'error',
+      from: { pathNot: '^public/components/modal/' },
+      to: {
+        path: '^public/components/modal/',
+        pathNot: '^public/components/modal/(index|backdrop|footer|dirty|dock|advanced-section|lifecycle)\\.ts$',
+      },
+    },
+    {
+      name: 'modal-lifecycle-router-only',
+      comment: 'Only the router ties dialogs to a page and leaves them on a route change. A page asks its context: '
+        + 'captureModalContext().isOpen() from the door (phase 4, R3).',
+      severity: 'error',
+      from: { pathNot: ['^public/components/modal/', '^public/router\\.ts$', '^public/shell/router/'] },
+      to: { path: '^public/components/modal/lifecycle\\.ts$' },
+    },
+    {
+      name: 'app-not-to-facade-shim',
+      comment: 'public/utils/html.js is the facade for third-party modules only; the app imports html.ts (phase 4, R5). '
+        + 'In the modules build (preserveModules, [name].js) both would become utils/html.js, and Rolldown renames one '
+        + 'without a warning (html2.js, measured on #3445); the production build resolves such an import through to the '
+        + 'implementation and leaves no edge in the manifest. Only the import graph before bundling sees it.',
+      severity: 'error',
+      from: { path: '^public/' },
+      to: { path: '^public/utils/html\\.js$' },
     },
     {
       name: 'public-not-to-server',
@@ -242,7 +347,7 @@ export default {
   ],
   options: {
     doNotFollow: { path: 'node_modules' },
-    exclude: { path: ['^public/vendor/', '^public/lucide\\.min\\.js$'] },
+    exclude: { path: ['^public/vendor/'] },
     moduleSystems: ['es6'],
     parser: 'swc',
     // Relative to the working directory: the repository, or a fixture project with its own.

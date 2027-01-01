@@ -18,15 +18,17 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { routerSource } from './page-files.js';
+import { elementOf, sheet, hasState, at, DESKTOP, PHONE } from './css-cascade.js';
 
 let phone = false;
 globalThis.window = globalThis.window ?? {};
 // Jede Query der Seite, die nach der Telefonbreite fragt, folgt dem Schalter.
-globalThis.window.matchMedia = (query) => ({ matches: /max-width:\s*639px/.test(String(query)) ? phone : false });
-globalThis.window.yuvomi = { showToast: () => {} };
+globalThis.window.matchMedia = (query) => /** @type {MediaQueryList} */ (/** @type {unknown} */ ({ matches: /max-width:\s*639px/.test(String(query)) ? phone : false }));
+globalThis.window.yuvomi = /** @type {YuvomiApi} */ (/** @type {unknown} */ ({ showToast: () => {} }));
 globalThis.ResizeObserver = globalThis.ResizeObserver ?? class { observe() {} disconnect() {} };
 
-const { __test: calendar } = await import('../public/pages/calendar.js');
+const { __test: calendar } = await import('../public/pages/calendar/index.ts');
 
 function node() {
   const classes = new Set();
@@ -70,7 +72,7 @@ function mountPage() {
     querySelector: (sel) => parts[sel] ?? null,
     querySelectorAll: () => [],
   };
-  calendar.setContainerForTest(container);
+  calendar.setContainerForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (container)));
   return {
     columns: () => [...parts['#cal-body'].html.matchAll(/class="week-view__col" data-date="(\d{4}-\d{2}-\d{2})"/g)].map((m) => m[1]),
     label: () => parts['#cal-label'].textContent,
@@ -97,7 +99,7 @@ async function withWeek({ cursor }, fn) {
     await fn(requests);
   } finally {
     delete globalThis.__apiStub;
-    calendar.setContainerForTest(null);
+    calendar.setContainerForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (null)));
     Object.assign(calendar.state, previous);
     phone = false;
   }
@@ -158,6 +160,23 @@ test('Gleiches Fenster: der Wechsel zeichnet neu, ohne nachzuladen', async () =>
   });
 });
 
+test('People on a desktop, then the phone width during a search: the agenda stands behind it (#1062)', async () => {
+  phone = false;
+  await withWeek({ cursor: '2026-06-17' }, async () => {
+    calendar.state.view = 'people';
+    const page = mountPage();
+    calendar.setSearchActiveForTest(true);
+    try {
+      phone = true;
+      await calendar.onPhoneQueryChange();
+      assert.equal(calendar.state.view, 'agenda', 'the phone does not offer People');
+      assert.equal(page.label(), '', 'the running search keeps its place');
+    } finally {
+      calendar.setSearchActiveForTest(false);
+    }
+  });
+});
+
 // D1 (Critique 2026-10-16): die Suche ist das Feld im Kopf. Schliesst sie
 // (gefundener Termin, Ansichtswechsel), leert sich das Feld mit - ein
 // stehender Begriff ueber der wiederhergestellten Ansicht behauptete eine
@@ -169,7 +188,7 @@ test('Suche schliessen: das Feld im Kopf leert sich, sein Loeschen-Knopf verschw
     closest: (sel) => (sel === '.page-search__control' ? { querySelector: () => clear } : null),
   };
   const container = { querySelector: (sel) => (sel === '#cal-search-input' ? input : null) };
-  calendar.closeSearchForTest(container);
+  calendar.closeSearchForTest(/** @type {HTMLElement} */ (/** @type {unknown} */ (container)));
   assert.equal(input.value, '', 'das Feld ist leer');
   assert.equal(clear.hidden, true, 'der Loeschen-Knopf ist weg');
 });
@@ -179,14 +198,38 @@ test('das Kuerzel f trifft das Suchfeld, das der Kalender rendert', async () => 
   // `#cal-search-input`), gibt es den Knopf `#cal-search` nicht mehr. Der
   // Router klickte ihn per `?.click()` weiter an: `f` wechselte in den
   // Kalender und tat dann still nichts.
-  const { readFileSync } = await import('node:fs');
-  const router = readFileSync(new URL('../public/router.js', import.meta.url), 'utf8');
-  const cal = readFileSync(new URL('../public/pages/calendar.js', import.meta.url), 'utf8');
+  // Der Router ist in Node nicht ladbar (er zieht die ganze Shell), also wird
+  // seine f-Aktion gelesen; die Kalenderseite dagegen ZEICHNET ihren Kopf, und
+  // gemessen wird, ob darin steht, was die Aktion sucht.
+  const router = routerSource();
   const action = router.match(/key: 'f',[\s\S]*?\} \},/)?.[0] ?? '';
   const ids = [...action.matchAll(/querySelector\('#([\w-]+)'\)/g)].map((m) => m[1]);
   assert.ok(ids.length > 0, 'die f-Aktion sucht ein Element per ID');
+  const head = calendar.toolbarHtml();
   for (const id of ids) {
-    assert.match(cal, new RegExp(`id: '${id}'|id="${id}"`), `#${id} rendert der Kalender nicht`);
+    assert.ok(head.includes(`id="${id}"`), `#${id} rendert der Kalender nicht`);
   }
   assert.match(action, /\.focus\(\)/, 'das Feld bekommt den Fokus - mobil klappt die Lupe per :focus-within auf');
+});
+
+// Die geteilte Regel (layout.css, `.page-toolbar--period`) nimmt eingeklappt Titel und Siegel aus dem Bild. Eine
+// Kopie davon in calendar.css lief schon einmal auseinander. Der Kalender ordnet eingeklappt nur seinen Zeitraum
+// (Stepper samt Ort, Ansichtsmenue); alles andere sieht er in beiden Zustaenden gleich.
+test('eingeklappt aendert calendar.css nur den Zeitraum des Kopfs, nie Titel, Siegel, Werkzeuge oder Aktionen', () => {
+  const css = sheet('calendar.css');
+  const head = (/** @type {string} */ more) => elementOf(`<header class="page-toolbar page-toolbar--wrap page-toolbar--period page-toolbar--period-title cal-toolbar page-toolbar--capped${more}"><span class="module-seal module-seal--head"></span>${calendar.toolbarHtml()}</header>`, 'header');
+  const [open, folded] = [head(''), head(' is-collapsed')];
+  const PROPS = ['display', 'visibility', 'opacity', 'clip-path', 'position', 'width', 'height', 'max-height', 'overflow', 'transform', 'font-size', 'order', 'flex', 'margin-block-start', 'padding-block-start', 'inset'];
+  const own = new Set();
+  for (const env of [PHONE, at(DESKTOP, { width: 834 }), DESKTOP]) {
+    const [before, after] = [open, folded].map((root) => [root, ...root.descendants()]);
+    assert.equal(before.length, after.length);
+    before.forEach((el, i) => {
+      const changed = PROPS.filter((prop) => css.value(el, prop, { env, state: hasState() }) !== css.value(after[i], prop, { env, state: hasState() }));
+      if (!changed.length) return;
+      assert.ok(after[i].closest('.page-toolbar__center'), `${env.viewport}px: .${el.getAttribute('class')} aendert ${changed}`);
+      own.add(el);
+    });
+  }
+  assert.ok(own.size >= 3, `Reichweite: der Zeitraum ordnet sich eingeklappt um (${own.size} Elemente)`);
 });

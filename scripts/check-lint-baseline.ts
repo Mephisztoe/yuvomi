@@ -5,18 +5,22 @@
  *          lint-baseline.json. Exit 1 when a key rises or is new, or when a hard rule fires at
  *          all; exit 2 when a tool did not run. The baseline is a debt register, not a licence.
  *          One mechanism for every tool (pattern: scripts/check-tsc-baseline.ts).
- * Tools:   oxlint (`.oxlintrc.json`, rules with `no-restricted-syntax` are keyed by the tag at the
- *          start of their message, e.g. `oxlint/no-restricted-syntax/LOG-PLUS-500`);
+ * Tools:   oxlint (`.oxlintrc.json`, the pattern rules are keyed by the tag at the start of their
+ *          message, e.g. `oxlint/no-restricted-syntax/LOG-PLUS-500`, although each tag is a
+ *          rule of its own, `yv/<tag>` from scripts/oxlint-tags.mjs);
  *          dependency-cruiser (`.dependency-cruiser.mjs`, one key per violating module and rule,
  *          e.g. `depcruise/no-circular`, plus `depcruise/unresolved-import` for a local import
  *          it cannot resolve; a missing parser is exit 2);
  *          knip (`knip.json`, one key per file and issue type, e.g. `knip/exports`, `knip/files`;
- *          an entry that names no file is exit 2). In the repository every tool must run; under
+ *          an entry that names no file is exit 2);
+ *          CSS tombstones (phase 4, K11): a comment block under public/styles/ that records a
+ *          removal, one key per file, `css/tombstone` (TOMBSTONE below says how it is counted).
+ *          In the repository every tool must run; under
  *          `--root` (fixture projects) a tool other than oxlint runs only when its config file is there.
  * Inline:  oxlint obeys `eslint-disable` and `oxlint-disable` comments and has no switch to
  *          ignore them, so a comment would hide a finding from this gate. Every such directive
  *          in a linted file is counted as `directive/disable` under the same ratchet; one without
- *          a rule list or one naming `no-restricted-syntax` is a hard key. knip skips an export
+ *          a rule list or one naming `no-restricted-syntax` or a pattern rule (`yv/...`) is a hard key. knip skips an export
  *          whose JSDoc tags it public, beta or alias; each such tag is `directive/knip-tag`.
  * Reasons: a baseline key of a rule in REASONED may stand only with a reason of at least twenty
  *          characters in lint-baseline-reasons.json (same key -> why the finding is no debt to
@@ -25,16 +29,19 @@
  *          Limits: a key is a file, not a function, so a new place in a file that has a key
  *          stays green while the count does not rise; and the reason is free text, nothing
  *          checks it against the places it names.
- * Run:     node scripts/check-lint-baseline.ts [--update | --init] [--root <dir>]
+ * Run:     node scripts/check-lint-baseline.ts [--update | --init] [--rename <old> <new>] [--root <dir>]
  *   --update  writes back ONLY lower or vanished counts, never higher ones; the reason of a
  *             key it removes goes with it.
  *   --init    fills a missing or empty baseline completely (one-time start).
+ *   --rename  first moves the keys of a renamed file to its new path, in the baseline and in the
+ *             reasons, counts unchanged. Only a plain rename: the old file is gone, the new one
+ *             has no key yet. A split is moved by hand. Not checked: that the new file is new.
  * Erasable TS syntax only (runs through type stripping on Node 24.12+ and 26, no build).
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 type Counts = Record<string, number>;
@@ -65,12 +72,74 @@ const DEPCRUISE_TARGETS = ['server', 'public', 'scripts', 'tools', 'vite.config.
 // server/authorize/ (phase 2, B5): RIGHTS-MODULE (a module level compared with 'none'), the one door
 // (rights-only-through-authorize) and a permission module that never opens the database
 // (authorize-not-to-db). The settings registry stays a leaf under the services (phase 2,
-// C3: settings-is-a-leaf). A blanket or no-restricted-syntax suppression would switch them
-// off, so it is hard as well.
+// C3: settings-is-a-leaf). The app never imports the html facade shim (phase 4, R5:
+// app-not-to-facade-shim): two files would claim utils/html.js in the modules build. The shared dialog is reached
+// through its door and named parts (phase 4, R3: modal-private, modal-lifecycle-router-only).
+// A blanket or no-restricted-syntax suppression would switch them
+// off, so it is hard as well; so is one that names a pattern rule (`yv/tx-driver`), since every
+// tag is a rule key of its own. SYNC-ONLY (phase 2, F6c) keeps async/await out of the
+// permission module, the migrations, the database core and the read slices: the driver is
+// synchronous, and an await between a read and its write lets another request in.
+// TX-DRIVER (phase 2, F6d) keeps every server transaction on withTx(db, fn): no call of a
+// `transaction` method under server/, so the driver's forgotten second call cannot happen.
+// DOC-CONTENT (#2956) keeps the content columns of a family_documents row fixed once it is
+// created; the calendar's attachment copies reuse what they read across planning rounds.
+// HOUSEHOLD-ZONE (F16) keeps "today" on the household zone: a server reading TZ, a null
+// that skips the setting or a fixed zone puts a day key on the neighbour day.
+// F16, package 4: the server text guards that became pattern rules, each with no finding
+// outside its home (scripts/generate-oxlint-overrides.mjs says what each one keeps).
+// F16, package 5: TASK-STATUS and CAL-UPLOAD-FLAG, written as code in scripts/oxlint-rules/,
+// with no finding at all, and GERMAN-TEXT, once the two German sentences it found that the
+// line reader it replaced did not see were put into English.
 const HARD = new Set([
+  'oxlint/no-restricted-syntax/RRULE-LINE',
+  'oxlint/no-restricted-syntax/CASE-REASONS',
+  'oxlint/no-restricted-syntax/CAL-COLOR-HOME',
+  'oxlint/no-restricted-syntax/CAL-NAME-TRIM',
+  'oxlint/no-restricted-syntax/CALDAV-CLIENT',
+  'oxlint/no-restricted-syntax/CALDAV-WRAP',
+  'oxlint/no-restricted-syntax/STORAGE-REDOS',
+  'oxlint/no-restricted-syntax/UPLOAD-LIMIT',
+  'oxlint/no-restricted-syntax/NODE-VERSION',
+  'oxlint/no-restricted-syntax/SESSION-USERID',
+  'oxlint/no-restricted-syntax/HEALTH-SCOPE',
+  'oxlint/no-restricted-syntax/DRIVER-GATE',
+  'oxlint/no-restricted-syntax/BOOKED-ONLY',
+  'oxlint/no-restricted-syntax/PENDING-LITERAL',
+  'oxlint/no-restricted-syntax/CAL-COLOR-GATE',
+  'oxlint/no-restricted-syntax/CAL-COLOR-OWN',
+  'oxlint/no-restricted-syntax/CAL-COLOR-READ',
+  'oxlint/no-restricted-syntax/SERIES-AUTHORED',
+  'oxlint/no-restricted-syntax/SYNC-WIRING',
+  'oxlint/no-restricted-syntax/CAL-SELECTION',
+  'oxlint/no-restricted-syntax/NOTE-NAME-LIMIT',
+  'oxlint/no-restricted-syntax/UPLOAD-CONTENT',
+  'oxlint/no-restricted-syntax/SSRF-BOUND',
+  'oxlint/no-restricted-syntax/REMOTE-FETCH',
+  'oxlint/no-restricted-syntax/HOUSEHOLD-ZONE',
+  'oxlint/no-restricted-syntax/TASK-STATUS',
+  'oxlint/no-restricted-syntax/CAL-UPLOAD-FLAG',
+  'oxlint/no-restricted-syntax/LIT-UNSAFE',
+  'oxlint/no-restricted-syntax/LIT-URL',
+  'oxlint/no-restricted-syntax/LIT-ESC',
+  'oxlint/no-restricted-syntax/LIT-CONTAINER',
+  'oxlint/no-restricted-syntax/LIT-BINDING',
+  'oxlint/no-restricted-syntax/SHARED-DOM',
+  'oxlint/no-restricted-syntax/DRAW-ICONS',
+  'oxlint/no-restricted-syntax/BROWSER-CLOCK',
+  'oxlint/no-restricted-syntax/ZONE-FORMATTER',
+  'oxlint/no-restricted-syntax/ENTER-IME',
+  'oxlint/no-restricted-syntax/STAGGER-HOST',
+  'oxlint/no-restricted-syntax/MONEY-NUMBER',
+  'oxlint/no-restricted-syntax/MONEY-FORMAT',
+  'oxlint/no-restricted-syntax/DECIMAL-SWAP',
+  'oxlint/no-restricted-syntax/GERMAN-TEXT',
+  'oxlint/no-restricted-syntax/DOC-CONTENT',
+  'oxlint/no-restricted-syntax/SYNC-ONLY',
   'oxlint/no-restricted-syntax/HTML-STRING-WRITE',
   'oxlint/no-restricted-syntax/TX-ASYNC-FN',
   'oxlint/no-restricted-syntax/TX-AWAIT-INSIDE',
+  'oxlint/no-restricted-syntax/TX-DRIVER',
   'oxlint/no-restricted-syntax/CHANNEL-SEND',
   'oxlint/no-restricted-syntax/PUSH-SEND',
   'depcruise/push-service-importers',
@@ -81,6 +150,13 @@ const HARD = new Set([
   'depcruise/rights-only-through-authorize',
   'depcruise/authorize-not-to-db',
   'depcruise/settings-is-a-leaf',
+  'depcruise/server-not-to-public-except-shared',
+  'depcruise/shared-is-self-contained',
+  'depcruise/page-private',
+  'depcruise/app-not-to-facade-shim',
+  'depcruise/modal-private',
+  'depcruise/modal-lifecycle-router-only',
+  'depcruise/page-private-across',
   'directive/blanket-disable',
   'directive/disable-no-restricted-syntax',
 ]);
@@ -88,11 +164,27 @@ const HARD = new Set([
 // Rules whose baseline is not a debt list but a list of exceptions: every key says in
 // lint-baseline-reasons.json why it may stand. ERROR-TEXT took over the allow-list of
 // test-client-error-text-guard.js (phase 1b, section E): the text in the response is our own.
-// RIGHTS-SQL (phase 2, B5): a visibility literal in SQL outside server/authorize/ stands
-// only as a write, never a read. RIGHTS-ROW (phase 2, B8c): a visibility level compared in
+// RIGHTS-SQL (phase 2, B5; scope literals #2988): a visibility or scope literal in SQL outside
+// server/authorize/ stands only as a write, never a read. RIGHTS-ROW (phase 2, B8c): a visibility level compared in
 // JavaScript there stands only as a write filter or data upkeep, never a read rule.
 // SQL-IN-LIST (Refs #2810): a fixed column list built with one placeholder per column
 // stands only with its reason; a list of values goes through sqlInList().
+// TX-MANUAL (phase 2, F6b): a transaction statement written by hand (exec or prepare, string
+// or template literal) stands only where withTx() cannot be the tool: its own implementation
+// (server/db/tx.ts), the instance lock (server/utils/instance-lock.js: BEGIN EXCLUSIVE on a
+// lock file of its own, which the plain BEGIN of withTx() does not take), and two kinds of
+// test instrument: a second
+// connection that holds a lock or transaction open across several steps on purpose, and
+// fixture rows that are rolled back in every case (SAVEPOINT ... ROLLBACK TO; withTx commits
+// on return). Everything else runs through withTx().
+// MEMBER-ORDER and ACCOUNT-ACTIVE (F16): an ORDER BY display_name stands only where the list
+// is no list of members; deactivated_at stands only as a field of the user answer.
+// F16, package 5 (scripts/oxlint-rules/): FLOATING-JOB stands only where the floating promise
+// touches no database or the restore waits for it anyway (#1532); GET-LATE-WRITE only where the
+// restore waits for the write (#1551); GET-AWAIT only where the route writes nothing to the
+// database after its await; PEOPLE-LIST and PEOPLE-LIST-ACTIVE only where a list must see every
+// row of users, staff, guests and displays included, and say what it does with a deactivated
+// account (#1207, #1381). Each key counts the places of its file.
 // A new key of any of them is red like any new key, and --update never takes one in (it only
 // lowers), so the list grows only by hand, with its reason.
 const REASONED = new Set([
@@ -100,8 +192,20 @@ const REASONED = new Set([
   'oxlint/no-restricted-syntax/RIGHTS-SQL',
   'oxlint/no-restricted-syntax/RIGHTS-ROW',
   'oxlint/no-restricted-syntax/SQL-IN-LIST',
+  'oxlint/no-restricted-syntax/TX-MANUAL',
+  'oxlint/no-restricted-syntax/MEMBER-ORDER',
+  'oxlint/no-restricted-syntax/ACCOUNT-ACTIVE',
+  'oxlint/no-restricted-syntax/FLOATING-JOB',
+  'oxlint/no-restricted-syntax/GET-LATE-WRITE',
+  'oxlint/no-restricted-syntax/GET-AWAIT',
+  'oxlint/no-restricted-syntax/PEOPLE-LIST',
+  'oxlint/no-restricted-syntax/PEOPLE-LIST-ACTIVE',
 ]);
 const MIN_REASON = 20;
+
+// The plugin of the pattern rules (scripts/oxlint-tags.mjs): one rule per tag, `yv/<tag>`.
+const PATTERN_PLUGIN = 'yv';
+const PATTERN_RULE = /(^|[\s,])yv\/[\w-]/;
 
 // Line and block comments with eslint-disable, -line or -next-line (or oxlint-...); the rule list is
 // what follows the directive up to `--` and the end of the comment: the end of the line for `//`,
@@ -112,6 +216,17 @@ const MIN_REASON = 20;
 // against it: the same hole as a disable comment, counted as `directive/knip-tag`.
 const JSDOC = /\/\*\*[\s\S]*?\*\//g;
 const KNIP_TAG = /@(?:public|beta|alias)(?![\w-])/g;
+// CSS tombstones (phase 4, K11; decision 18 of the roadmap: a ratchet against comments that
+// only record what used to be there). A block `/* ... */` in a .css file under public/styles/
+// counts once when it carries one of these words, case as written: the counting of the phase 4
+// contract (297 blocks on main c0be36d09), fixed here so that the number can only sink until R6
+// takes it to zero. Limits: a word in another sense counts too ("1100px vom Wort entfernt",
+// "is used to"), and a tombstone without one of the words does not; a sample of the hits found
+// both kinds rare, and the gate errs on the side of red.
+const STYLES_DIR = 'public/styles';
+const CSS_BLOCK = /\/\*[\s\S]*?\*\//g;
+const TOMBSTONE = /\b(entfallen|entfällt|entfernt|gestrichen|Hier stand|hier stand|stand hier|früher|frueher|ehemals|removed|used to)\b/;
+
 const DIRECTIVE = /\/\/\s*(?:eslint|oxlint)-disable(?:-next-line|-line)?(?![\w-])([^\n]*)|\/\*\s*(?:eslint|oxlint)-disable(?:-next-line|-line)?(?![\w-])([\s\S]*?)(?:\*\/|$(?![\s\S]))/g;
 
 function fail(message: string): never {
@@ -119,13 +234,18 @@ function fail(message: string): never {
   process.exit(2);
 }
 
-/** `eslint(max-lines)` -> `max-lines`, `import(namespace)` -> `import/namespace`. */
+/**
+ * `eslint(max-lines)` -> `max-lines`, `import(namespace)` -> `import/namespace`. A pattern rule
+ * (`yv(tx-driver)`, one rule per tag) keeps the key it had as one no-restricted-syntax rule:
+ * `no-restricted-syntax/<TAG>`, the tag read from the message.
+ */
 function oxlintRule(code: string, message: string): string {
   const m = /^([\w-]+)\(([\w/-]+)\)$/.exec(code);
   if (!m) return code;
   const [, plugin, rule] = m as unknown as [string, string, string];
-  const name = plugin === 'eslint' || plugin === 'eslint-js' ? rule : `${plugin}/${rule}`;
-  if (rule !== 'no-restricted-syntax') return name;
+  const pattern = plugin === PATTERN_PLUGIN;
+  const name = pattern ? 'no-restricted-syntax' : plugin === 'eslint' || plugin === 'eslint-js' ? rule : `${plugin}/${rule}`;
+  if (!pattern && rule !== 'no-restricted-syntax') return name;
   const tag = /^([A-Z0-9][A-Z0-9-]*):/.exec(message);
   return tag ? `${name}/${tag[1]}` : name;
 }
@@ -143,7 +263,7 @@ function directives(counts: Counts) {
     for (const m of source.matchAll(DIRECTIVE)) {
       const rules = String(m[1] ?? m[2]).split('--')[0]!.trim();
       const kind = rules === '' ? 'blanket-disable'
-        : /(^|[\s,/])no-restricted-syntax\b/.test(rules) ? 'disable-no-restricted-syntax' : 'disable';
+        : /(^|[\s,/])no-restricted-syntax\b/.test(rules) || PATTERN_RULE.test(rules) ? 'disable-no-restricted-syntax' : 'disable';
       const key = `${posix(file)}\tdirective/${kind}`;
       counts[key] = (counts[key] ?? 0) + 1;
     }
@@ -153,6 +273,16 @@ function directives(counts: Counts) {
       const key = `${posix(file)}\tdirective/knip-tag`;
       counts[key] = (counts[key] ?? 0) + n;
     }
+  }
+}
+
+function tombstones(counts: Counts) {
+  const dir = resolve(root, STYLES_DIR);
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.css')).sort()) {
+    const file = resolve(dir, name);
+    const n = [...readFileSync(file, 'utf8').matchAll(CSS_BLOCK)].filter((m) => TOMBSTONE.test(m[0])).length;
+    if (n > 0) counts[`${posix(file)}\tcss/tombstone`] = n;
   }
 }
 
@@ -231,6 +361,23 @@ function depcruise(counts: Counts) {
 
 type KnipIssue = { file?: string } & Record<string, unknown>;
 
+type KnipConfig = { entry?: unknown; workspaces?: Record<string, { entry?: unknown }> };
+
+// The glob spellings of knip: *, ?, {a,b}, [ab], the extglobs @(a|b), +(a), !(a) and (a|b).
+const GLOB = /[*?{[]|[@+!]\(|\([^)]*\|/;
+
+/**
+ * The entry files knip.json names, relative to the root: a list or a single string, at the top
+ * and in every workspace (relative to it). A trailing `!` marks an entry for production mode and
+ * is no part of the name; a glob, a negated pattern and a workspace named by a glob name no file.
+ */
+function knipEntryFiles(config: KnipConfig): string[] {
+  const areas = [['.', config.entry], ...Object.entries(config.workspaces ?? {}).map(([dir, w]) => [dir, w.entry])] as [string, unknown][];
+  return areas.filter(([dir]) => !GLOB.test(dir)).flatMap(([dir, entry]) => (Array.isArray(entry) ? entry : [entry])
+    .filter((e): e is string => typeof e === 'string' && !e.startsWith('!') && !GLOB.test(e))
+    .map((e) => join(dir, e.replace(/!$/, '')).split(sep).join('/')));
+}
+
 function knip(counts: Counts) {
   const configPath = resolve(root, KNIP_CONFIG);
   if (!existsSync(configPath)) {
@@ -240,14 +387,13 @@ function knip(counts: Counts) {
   if (!existsSync(knipBin)) fail(`knip is not installed (${knipBin}); run npm ci.`);
   // knip skips an entry that names no file without a word: after a rename the files behind a
   // CLI entry would count as dead, or a static page's exports would go unchecked.
-  let entries: unknown;
+  let config: KnipConfig = {};
   try {
-    entries = JSON.parse(readFileSync(configPath, 'utf8')).entry;
+    config = JSON.parse(readFileSync(configPath, 'utf8'));
   } catch {
     fail(`${KNIP_CONFIG} is not valid JSON.`);
   }
-  const named = (Array.isArray(entries) ? entries : []).map(String).filter((e) => !/[*?{[!]/.test(e));
-  const gone = named.filter((e) => !existsSync(resolve(root, e)));
+  const gone = knipEntryFiles(config).filter((e) => !existsSync(resolve(root, e)));
   if (gone.length > 0) fail(`${KNIP_CONFIG} names entry files that do not exist: ${gone.join(', ')}.`);
   const run = spawnSync(process.execPath, [knipBin, '--config', KNIP_CONFIG, '--reporter', 'json', '--no-exit-code', '--no-progress'], {
     cwd: root, encoding: 'utf8', maxBuffer: 1 << 29,
@@ -278,6 +424,7 @@ function measure(): Counts {
   const counts: Counts = {};
   oxlint(counts);
   directives(counts);
+  tombstones(counts);
   depcruise(counts);
   knip(counts);
   return counts;
@@ -322,6 +469,40 @@ function checkReasons(counts: Counts, reasons: Reasons) {
   console.error(`A key of ${[...REASONED].join(', ')} needs a reason of at least ${MIN_REASON} characters; a reason needs its key (CONTRIBUTING.md, "Linting").`);
   process.exit(1);
 }
+
+/** Moves the keys of a renamed file, or stops with exit 2 and writes nothing. */
+function rename(from: string | undefined, to: string | undefined) {
+  if (!from || !to || from.startsWith('--') || to.startsWith('--')) return fail('--rename needs two paths: --rename <old> <new>.');
+  if (args.indexOf('--rename') !== args.lastIndexOf('--rename') || args.includes('--init')) fail('--rename moves one file at a time and does not go with --init.');
+  const [old, next] = [posix(from), posix(to)];
+  // By the listing of the folder: on a disk that ignores case, x.js still "exists" as X.js.
+  const oldPath = resolve(root, old);
+  if (existsSync(oldPath) && readdirSync(dirname(oldPath)).includes(basename(oldPath))) fail(`${old} still exists; --rename moves the keys of a file that is gone, a split is moved by hand.`);
+  if (!existsSync(resolve(root, next))) fail(`${next} does not exist.`);
+  if (!existsSync(baselinePath)) fail('lint-baseline.json is missing (one-time: --init).');
+  const move = <T>(entries: Record<string, T>, name: string) => {
+    let moved = 0;
+    const result: Record<string, T> = {};
+    for (const [key, value] of Object.entries(entries)) {
+      const own = key.startsWith(`${old}\t`);
+      if (key.startsWith(`${next}\t`)) fail(`${next} already has keys in ${name}; move them by hand.`);
+      if (own) moved += 1;
+      result[own ? `${next}\t${ruleOf(key)}` : key] = value;
+    }
+    return { moved, result: Object.fromEntries(Object.entries(result).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) };
+  };
+  const counts: Counts = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  if (!Object.keys(counts).some((key) => key.startsWith(`${old}\t`))) fail(`no baseline key names ${old}.`);
+  const keys = move(counts, 'lint-baseline.json');
+  const why = move(readReasons(), 'lint-baseline-reasons.json');
+  write(keys.result);
+  if (why.moved > 0) writeFileSync(reasonsPath, `${JSON.stringify(why.result, null, 1)}\n`);
+  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  console.log(`Moved ${count(keys.moved, 'baseline key')} and ${count(why.moved, 'reason')} from ${old} to ${next}.`);
+}
+
+const renameIdx = args.indexOf('--rename');
+if (renameIdx >= 0) rename(args[renameIdx + 1], args[renameIdx + 2]);
 
 const current = measure();
 const exists = existsSync(baselinePath);

@@ -18,11 +18,12 @@
  * und es ist der einzige Aufrufer, den sie hat.
  */
 
-import { normalizeDisplayDeviceSettings, parseDisplayDeviceSettings } from '../../public/utils/display-device-settings.js';
+import { normalizeDisplayDeviceSettings, parseDisplayDeviceSettings } from '../../public/shared/display-device-settings.ts';
 import crypto from 'node:crypto';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import * as db from '../db.js';
+import { withTx } from '../db/tx.ts';
 import { createLogger } from '../logger.js';
 import { requireAdmin } from '../middleware/require-admin.js';
 import { validateRequest } from '../api/validate-request.ts';
@@ -37,6 +38,7 @@ import {
   displayCookieOptions,
   issuePairingCode,
   listDisplayDevices,
+  pairingCodeIsOpen,
   redeemPairingCode,
   removeRevokedDisplayDevice,
   revokeDisplayDevice,
@@ -109,11 +111,10 @@ pairingRouter.post('/pair', pairingLimiter, validateRequest(), (req, res, /** @t
   // ZERSTOEREN. Zuerst zerstoeren kostet dagegen nichts, was nicht ohnehin weg
   // soll.
   //
-  // DER PREIS, offen benannt: auch ein FALSCH eingetippter Code meldet die
-  // Sitzung ab. Auf dem Tablett ist das kein Verlust - wer dort koppelt, will
-  // die Sitzung ohnehin loswerden, und die Seite fuehrt danach zur Anmeldung
-  // zurueck. Fremdauslösung scheidet aus: das Sitzungscookie ist `sameSite:
-  // lax`, ein Formular von aussen schickt es gar nicht erst mit.
+  // GEFRAGT WIRD DER CODE VORHER, ohne ihn zu verbrauchen: ein falscher Code
+  // beendet keine Sitzung und raeumt kein Cookie ab. Sonst koennte eine fremde
+  // Seite mit einem Formular abmelden - das Sitzungscookie schickt der Browser
+  // dabei nicht mit, das Loeschen in der Antwort nimmt er aber an.
   //
   // EIN UNERWARTETER FEHLER GEHT PER next() AN DEN ZENTRALEN HANDLER (#2810),
   // NICHT PER throw: `redeem` laeuft auch im Callback des Session-Stores, und
@@ -121,7 +122,7 @@ pairingRouter.post('/pair', pairingLimiter, validateRequest(), (req, res, /** @t
   // Callback ein zweites Mal, dann mit Fehler.
   const redeem = () => {
     try {
-      const paired = redeemPairingCode(req.body?.code, {
+      const paired = redeemPairingCode(db.get(), req.body?.code, {
         label: typeof req.body?.label === 'string' ? req.body.label.slice(0, 120).trim() || null : null,
       });
       if (!paired) {
@@ -136,6 +137,9 @@ pairingRouter.post('/pair', pairingLimiter, validateRequest(), (req, res, /** @t
     }
   };
 
+  if (!pairingCodeIsOpen(db.get(), req.body?.code)) {
+    return res.status(400).json({ error: 'This pairing code is not valid.', code: 400 });
+  }
   if (typeof req.session?.destroy !== 'function') return redeem();
   return req.session.destroy((err) => {
     // Ein Store, der nicht loeschen kann, darf hier NICHT durchwinken: der
@@ -248,7 +252,8 @@ router.use(requireAdmin);
  * niemand sieht, ist keine Ausnahme, sondern ein Loch.
  */
 router.get('/', validateRequest(), (_req, res) => {
-  const rows = db.get().prepare(`
+  const database = db.get();
+  const rows = database.prepare(`
     SELECT u.id, u.display_name, u.avatar_color, da.created_at, da.show_screensaver, da.device_settings
       FROM users u
       JOIN display_accounts da ON da.user_id = u.id
@@ -258,7 +263,7 @@ router.get('/', validateRequest(), (_req, res) => {
     ...row,
     show_screensaver: row.show_screensaver === 1,
     device_settings: parseDisplayDeviceSettings(row.device_settings),
-    devices: listDisplayDevices(row.id),
+    devices: listDisplayDevices(database, row.id),
   }));
   // `area_modules` steht NEBEN der Liste, nicht in jedem Eintrag: es ist eine
   // Tatsache ueber Displays, nicht ueber dieses eine (#1808).
@@ -285,7 +290,7 @@ router.post('/', validateRequest(), (req, res) => {
   }
 
   let userId = null;
-  db.get().transaction(() => {
+  withTx(db.get(), () => {
     // Der Benutzername ist technisch und taucht nirgends auf: ein Display
     // meldet sich nie an. Er muss nur eindeutig sein, und die UNIQUE-Spalte
     // haelt das - ein Zaehler waere eine zweite Buchfuehrung darueber.
@@ -305,14 +310,14 @@ router.post('/', validateRequest(), (req, res) => {
     userId = Number(ins.lastInsertRowid);
     db.get().prepare('INSERT INTO display_accounts (user_id, created_by) VALUES (?, ?)')
       .run(userId, req.authUserId || null);
-  })();
+  });
 
   return res.status(201).json({ data: { id: userId, display_name: displayName, show_screensaver: false, device_settings: null, devices: [] } });
 });
 
 /**
  * Central display options (#1766, #2436).
- * Body: { show_screensaver?: boolean, device_settings?: { night_from, night_until, idle_seconds, show_clock, cover_photo } }
+ * Body: { show_screensaver?: boolean, device_settings?: { night_from, night_until, idle_seconds, show_clock, cover_photo, night_only? } }
  *
  * DIE WAHL TRIFFT EIN ADMINISTRATOR, NICHT DAS TABLETT. Ein Display aendert
  * keine Einstellungen; diese Route liegt hinter `requireAdmin` wie alles hier,
@@ -366,10 +371,11 @@ router.delete('/:id', validateRequest(), (req, res) => {
 router.post('/:id/pairing-code', validateRequest(), (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid id.', code: 400 });
-  const row = db.get().prepare('SELECT 1 FROM display_accounts WHERE user_id = ?').get(id);
+  const database = db.get();
+  const row = database.prepare('SELECT 1 FROM display_accounts WHERE user_id = ?').get(id);
   if (!row) return res.status(404).json({ error: 'Display not found.', code: 404, reason: 'displays_display_not_found' });
 
-  const { code, expiresAt } = issuePairingCode(id, req.authUserId || null);
+  const { code, expiresAt } = issuePairingCode(database, id, req.authUserId || null);
   return res.status(201).json({ data: { code, expires_at: expiresAt } });
 });
 
@@ -386,10 +392,11 @@ router.post('/:id/devices/:deviceId/revoke', validateRequest(), (req, res) => {
   }
   // Das Geraet muss zu DIESEM Display gehoeren: sonst waere der Pfad eine
   // Verzierung und die Geraete-ID allein die Autoritaet.
-  const device = db.get().prepare('SELECT id FROM display_devices WHERE id = ? AND user_id = ?').get(deviceId, id);
+  const database = db.get();
+  const device = database.prepare('SELECT id FROM display_devices WHERE id = ? AND user_id = ?').get(deviceId, id);
   if (!device) return res.status(404).json({ error: 'Device not found.', code: 404, reason: 'displays_device_not_found' });
 
-  revokeDisplayDevice(deviceId);
+  revokeDisplayDevice(database, deviceId);
   return res.json({ data: { id: deviceId, revoked: true } });
 });
 
@@ -407,10 +414,11 @@ router.post('/:id/devices/:deviceId/remove', validateRequest(), (req, res) => {
     return res.status(400).json({ error: 'Invalid id.', code: 400 });
   }
   // Wie beim Widerruf: das Geraet muss zu DIESEM Display gehoeren.
-  const device = db.get().prepare('SELECT id FROM display_devices WHERE id = ? AND user_id = ?').get(deviceId, id);
+  const database = db.get();
+  const device = database.prepare('SELECT id FROM display_devices WHERE id = ? AND user_id = ?').get(deviceId, id);
   if (!device) return res.status(404).json({ error: 'Device not found.', code: 404, reason: 'displays_device_not_found' });
 
-  if (!removeRevokedDisplayDevice(deviceId)) {
+  if (!removeRevokedDisplayDevice(database, deviceId)) {
     return res.status(409).json({
       error: 'A paired device cannot be removed. Revoke it first.',
       code: 409,

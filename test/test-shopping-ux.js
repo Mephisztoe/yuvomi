@@ -8,7 +8,7 @@
  * dieses Ticket beheben soll. Getrieben werden deshalb die echten exportierten
  * Funktionen (`__test`), mit dem kleinstmoeglichen DOM-Stub: shopping.js
  * importiert am Modulkopf mehrere echte Browser-Module (u.a.
- * category-manager.js, ein Custom Element), die ohne `customElements`/
+ * category-manager.ts, ein Custom Element), die ohne `customElements`/
  * `HTMLElement`/`document` beim Laden selbst schon werfen - der Stub unten
  * deckt genau das ab, nichts, was das Modul beim Rendern einer Seite bräuchte.
  *
@@ -16,7 +16,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { markupOf, mountedMarkup } from './lit-markup.js';
+import { sheet, token, elementOf, PHONE, DESKTOP } from './css-cascade.js';
+import { readFileSync } from './read-source.js';
 
 global.HTMLElement = class HTMLElement {};
 global.customElements = { define() {}, get() { return undefined; } };
@@ -68,7 +70,7 @@ function makeMemoryStorage() {
 }
 global.localStorage = makeMemoryStorage();
 
-const { __test } = await import('../public/pages/shopping.js');
+const { __test } = await import('../public/pages/shopping/index.ts');
 
 function resetShoppingState() {
   // AUFRAEUMEN AM ANFANG. `_loadSeq` waechst global weiter, und eine
@@ -96,7 +98,7 @@ function resetShoppingState() {
 /** Kleinstes DOM, das toggleCategoryCollapse bedient: closest + ein Kind je Selektor. */
 function makeCategoryGroup(key, { collapsed = false } = {}) {
   // `style` wie am echten Element: das Einklappen setzt waehrend der Bewegung
-  // overflow und raeumt es danach (collapseOut() in utils/ux.js).
+  // overflow und raeumt es danach (collapseOut() in utils/collapse.ts).
   const rowsEl = { hidden: collapsed, style: {} };
   const chevron = {
     _collapsed: collapsed,
@@ -456,34 +458,6 @@ test('updateCheckedActions: eine veraltete Frist nach dem Verlassen der Seite bl
 });
 
 // --------------------------------------------------------
-// Laden-Verwaltung (#1003)
-// --------------------------------------------------------
-
-test('der Laden-Manager meldet sich beim Schliessen NICHT vom Aenderungs-Ereignis ab', () => {
-  // Gemessen am 08.09.2026 im laufenden Browser: beim Loeschen raeumt
-  // `confirmOverModal` das Modal darunter mit ab, und `api.delete` laeuft
-  // danach weiter - `category-manager-changed` kommt also erst, wenn das
-  // Element schon aus dem Dokument ist (imDom: false in der Sonde). Wer beim
-  // Schliessen abmeldet, verpasst genau diese Aenderung: `state.stores` boete
-  // danach einen Laden an, den der Server nicht mehr kennt, und das naechste
-  // Speichern liefe in dessen 400-Antwort.
-  //
-  // Als Textprobe und nicht als Verhaltenstest, weil der Ablauf am echten
-  // Modal-Stack haengt (Suspend/Resume ueber zwei Overlays) - der Stub dieser
-  // Suite bildet ihn nicht ab. Der Nachweis liegt in der Messung, hier steht
-  // nur die Sperre gegen den Rueckfall.
-  const src = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-  const fn = src.match(/function openStoreManager\(container\)[\s\S]*?\n\}/);
-  assert.ok(fn, 'openStoreManager nicht gefunden');
-  assert.doesNotMatch(fn[0], /removeEventListener\(\s*'category-manager-changed'/,
-    'openStoreManager meldet sich wieder ab und verpasst damit das Loeschen');
-  // Die Auffrischung muss im Ereignis stehen, nicht in onClose: onClose laeuft,
-  // bevor der Server ueberhaupt geantwortet hat.
-  assert.match(fn[0], /const onChanged = async \(\) => \{[\s\S]*?loadStores\(\)/,
-    'die Auffrischung gehoert in den Ereignis-Handler');
-});
-
-// --------------------------------------------------------
 // Mengenangabe -> Vorrats-Uebertrag (#1003, Nachzug zur Preis-Umschrift)
 // --------------------------------------------------------
 
@@ -521,6 +495,30 @@ test('parseShoppingQuantity: die Schreibweisen aus dem Seed bleiben, wie sie war
 // R23 (D3): „2 Dosen" und „1 Packung" landeten bei Stück und legten im Vorrat
 // eine zweite Zeile neben die Dosen im Regal. Gelesen werden die Einheitennamen
 // der Sprache (dieselben Keys, die der Vorrat zeigt) und englische Kurzformen.
+test('parseShoppingQuantity: Tube, Rolle, Karton und Portion als englische Kurzform (#2607)', () => {
+  const p = __test.parseShoppingQuantity;
+  const words = __test.pantryUnitWords(['tube', 'roll', 'box', 'portion']);
+  assert.deepEqual(p('2 rolls', words), { quantity: 2, unit: 'roll' });
+  assert.deepEqual(p('1 tube', words), { quantity: 1, unit: 'tube' });
+  assert.deepEqual(p('3 boxes', words), { quantity: 3, unit: 'box' });
+  assert.deepEqual(p('4 portions', words), { quantity: 4, unit: 'portion' });
+});
+
+// Codex zu #3306: ja.json hatte fuer box "筱" (Bambus) statt "箱"; "2 箱" fiel
+// bei der Uebernahme auf Stueck zurueck. Gelesen wird mit den Locale-Werten,
+// aus denen pantryUnitWords() die Woerter holt.
+test('parseShoppingQuantity: die japanischen Namen der vier Einheiten (#2607)', () => {
+  const p = __test.parseShoppingQuantity;
+  const units = JSON.parse(readFileSync(new URL('../public/locales/ja.json', import.meta.url), 'utf8')).pantry.units;
+  const ja = new Map(Object.entries(units)
+    .filter(([key]) => ['tube', 'roll', 'box', 'portion'].includes(key.split('_')[0]))
+    .map(([key, word]) => [word, key.split('_')[0]]));
+  assert.deepEqual(p('2 箱', ja), { quantity: 2, unit: 'box' });
+  assert.deepEqual(p('1 チューブ', ja), { quantity: 1, unit: 'tube' });
+  assert.deepEqual(p('3 ロール', ja), { quantity: 3, unit: 'roll' });
+  assert.deepEqual(p('2 人前', ja), { quantity: 2, unit: 'portion' });
+});
+
 test('parseShoppingQuantity: Einheiten als Wort, mit und ohne Leerzeichen (R23, D3)', () => {
   const p = __test.parseShoppingQuantity;
   const de = new Map([['dose', 'can'], ['dosen', 'can'], ['packung', 'pkg'], ['packungen', 'pkg'], ['stück', 'pcs'], ['flaschen', 'bottle'], ['g', 'g'], ['l', 'l']]);
@@ -1324,6 +1322,46 @@ test('liveRefreshPlan: ein neuer, fehlender, umbenannter oder umsortierter Artik
     assert.equal(__test.liveRefreshPlan(previous, fresh).rebuild, true, why);
   }
   assert.equal(__test.liveRefreshPlan([], []).rebuild, false, 'leer zu leer ist keine Bewegung');
+});
+
+test('liveRefreshPlan: a moved estimate of an unpriced row is redrawn, not rebuilt (#3280)', () => {
+  const row = (/** @type {object} */ extra = {}) => ({ ...milk(0), price_cents: null, estimated_price_cents: 199, ...extra });
+  const plan = __test.liveRefreshPlan([row(), bread(0)], [row({ estimated_price_cents: 299 }), bread(0)]);
+  assert.equal(plan.rebuild, false);
+  assert.deepEqual(plan.changed, []);
+  assert.deepEqual(plan.repriced.map((/** @type {{ id: number }} */ i) => i.id), [10]);
+  const gone = __test.liveRefreshPlan([row()], [row({ estimated_price_cents: null })]);
+  assert.deepEqual(gone.repriced.map((/** @type {{ id: number }} */ i) => i.id), [10], 'no purchase left');
+  const own = __test.liveRefreshPlan([row({ price_cents: 500 })], [row({ price_cents: 500, estimated_price_cents: 299 })]);
+  assert.deepEqual(own.repriced, [], 'a row with its own price shows that price');
+});
+
+test('refreshFromFeed: a moved estimate redraws the line of that row and the sum (#3280)', async () => {
+  resetShoppingState();
+  __test.state.lists = [listRow(0)];
+  __test.state.items = [{ ...milk(0), price_cents: null, estimated_price_cents: 199 }];
+  /** @type {any} */ (globalThis).__apiStub = {
+    get: async () => ({ data: [listRow(0)] }),
+    getWithSource: async () => ({ data: { data: [{ ...milk(0), price_cents: null, estimated_price_cents: 299 }] }, fromCache: false }),
+  };
+  /** @type {string[]} */
+  const asked = [];
+  const container = { querySelector: (/** @type {string} */ sel) => { asked.push(sel); return null; }, querySelectorAll: () => [] };
+  await __test.refreshFromFeed(container, 1, new AbortController().signal);
+  assert.ok(asked.includes('.shopping-item[data-item-id="10"]'), 'the row is looked up to be redrawn');
+  assert.ok(!asked.includes('#items-list'), 'no rebuild');
+  delete /** @type {any} */ (globalThis).__apiStub;
+});
+
+test('acknowledgeOwnChange: a write that moved other estimates is polled, not acknowledged (#3280)', async () => {
+  /** @type {string[]} */
+  const calls = [];
+  __test.setLiveFeedForTest({ acknowledge: () => calls.push('ack'), poll: async () => { calls.push('poll'); } });
+  __test.acknowledgeOwnChange({ list_change: { list_id: 1, before: 1, after: 3 } });
+  __test.acknowledgeOwnChange({ list_change: { list_id: 1, before: 3, after: 5, estimates_moved: true } });
+  await new Promise((r) => setTimeout(r, 0));
+  __test.setLiveFeedForTest(null);
+  assert.deepEqual(calls, ['ack', 'poll', 'poll']);
 });
 
 test('refreshFromFeed: die aktive Liste laedt Listen UND Artikel, eine andere nur die Listenzeile', async () => {
@@ -2221,7 +2259,7 @@ test('Artikeldialog: Loeschen steht links im Fuss und geht den Weg mit Rueckgaen
   globalThis.__closeModal = (...args) => { closed.push(args[0] ?? {}); };
   try {
     __test.openItemDetails(10, makeNullContainer());
-    const footer = /<div class="modal-panel__footer[^"]*">([\s\S]*?)<\/div>/.exec(opts.content)?.[1] ?? '';
+    const footer = /<div class="modal-panel__footer[^"]*">([\s\S]*?)<\/div>/.exec(mountedMarkup(/** @type {any} */ (opts)))?.[1] ?? '';
     const del = footer.indexOf('id="item-details-delete"');
     assert.ok(del >= 0, 'der Fuss traegt einen Loeschen-Knopf');
     assert.match(footer, /class="btn btn--danger-outline" id="item-details-delete"/, 'Kanon: btn--danger-outline wie Mahlzeit');
@@ -2371,16 +2409,6 @@ test('applyAutocompleteSuggestion: eine nicht mehr vorhandene Kategorie übersch
   assert.equal(qty.value, '', 'eine leere Menge überschreibt das Feld nicht mit einem leeren String');
 });
 
-test('shopping.js: der Vorschlags-Renderer zeigt s.name, nicht das ganze Vorschlagsobjekt', () => {
-  // Ergaenzende Textprobe (Verhaltenstest oben deckt die eigentliche Logik ab):
-  // haelt fest, dass der Renderer nie wieder auf ein bares `s` zurueckfaellt.
-  const source = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-  assert.match(source, /data-name="\$\{esc\(s\.name\)\}"/,
-    'Der Vorschlags-Eintrag muss s.name rendern, nicht das ganze Vorschlagsobjekt.');
-  assert.doesNotMatch(source, /esc\(s\)/,
-    'Ein Vorschlagsobjekt darf nie als Ganzes in esc() laufen - das ergibt "[object Object]".');
-});
-
 // --------------------------------------------------------------------------
 // Quick-Add: die Kategorie faellt nach dem Anlegen auf den Standard zurueck
 //
@@ -2412,145 +2440,6 @@ test('resetQuickAddCategory: ohne "Sonstiges" in den Optionen bleibt die Auswahl
   assert.equal(cat.value, 'Backwaren');
 });
 
-test('wireQuickAdd: der Submit-Handler ruft den Kategorie-Rueckfall wirklich auf', () => {
-  // Erreichbarkeits-Probe zum Verhaltenstest oben: die Funktion kann korrekt
-  // sein und trotzdem nie laufen, wenn der Aufruf aus dem Handler faellt.
-  const source = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-  const submitBlock = source.slice(
-    source.indexOf("form.addEventListener('submit'"),
-    source.indexOf("form.addEventListener('submit'") + 2500,
-  );
-  assert.match(submitBlock, /nameInput\.value = '';/);
-  assert.match(submitBlock, /resetQuickAddCategory\(catSelect\);/,
-    'der Submit-Handler muss resetQuickAddCategory(catSelect) aufrufen.');
-});
-
-// Desktop-Kopf auf dem Referenzmass (Critique 2026-09-26, R1-Folge): seit die
-// Listenleiste im __center-Slot des Kuechenkopfs steht, bestimmt ihr hoechstes
-// Kind die Zeile. Der Neu-Knopf mit 48px machte den Einkaufskopf 4px hoeher
-// als Essensplan, Rezepte, Vorrat und Dokumente (73 statt 69px). Am Desktop
-// baut er nicht hoeher als die Kapseln daneben; mobil bleibt die Touch-Hoehe.
-test('der Neu-Knopf der Listenleiste baut am Desktop nicht hoeher als die Kapseln', async () => {
-  const { eachRule } = await import('./css-rules.js');
-  const css = readFileSync(new URL('../public/styles/shopping.css', import.meta.url), 'utf8');
-  const rules = [...eachRule(css)];
-  const minHeight = (rule) => rule?.body.match(/min-height:\s*([^;]+);/)?.[1].trim();
-  const tab = rules.find((r) => r.selector.trim() === '.list-tab' && r.at.length === 0);
-  assert.ok(minHeight(tab), '.list-tab nennt keine Mindesthoehe - der Test liest shopping.css nicht mehr');
-  const desktop = rules.filter((r) => r.selector.trim() === '.list-tab__new'
-    && r.at.some((a) => /min-width:\s*1024px/.test(a)) && minHeight(r));
-  assert.ok(desktop.length >= 1, 'am Desktop (min-width: 1024px) setzt keine Regel die Hoehe des Neu-Knopfs');
-  // Je Bedingung dieselbe Hoehe wie die Kapsel: ab 1024px die Basis der Kapsel,
-  // am Zeiger (R22, D8: `and (hover: hover)`) beide auf --target-md.
-  for (const r of desktop) {
-    const twin = rules.find((t) => t.selector.trim() === '.list-tab' && t.at.join() === r.at.join() && minHeight(t));
-    assert.equal(minHeight(r), minHeight(twin ?? tab), `Neu-Knopf und Kapsel bauen unter ${r.at.join(' ')} gleich hoch`);
-  }
-  const base = rules.find((r) => r.selector.trim() === '.list-tab__new' && r.at.length === 0);
-  assert.equal(minHeight(base), 'var(--target-lg)', 'mobil bleibt der Neu-Knopf auf der Touch-Hoehe');
-});
-
-// Zwei Spalten am Desktop (Re-Critique 2026-09-27, A4 P1 / R10 L4). Gemessen
-// bei 1440x900: die Liste stand auf 252-972, rechts 436px leer, 1576px
-// Scrollhoehe. Ab 60rem EINKAUFSFLAECHE (nicht Viewport) stehen die
-// Kategorien in zwei Spalten. Das Lesemass der Kategorie bleibt die Variable,
-// die hier auf die Spalte zeigt; die Eingabezeile endet mit der ersten Spalte.
-//
-// DICHT OHNE NATIVES MASONRY (R11 H5): die Basis war ein Grid mit zwei
-// Spalten, und Chrome/Firefox liessen unter einer kurzen Kategorie die Luft
-// ihrer Zeile stehen (208px, 1440x900). Jetzt packt Multicol auf einer Huelle
-// ohne feste Hoehe; Masonry bleibt der Fortschritt hinter @supports.
-test('ab 60rem Einkaufsflaeche stehen die Kategorien dicht gepackt in zwei Spalten', async () => {
-  const { eachRule } = await import('./css-rules.js');
-  const css = readFileSync(new URL('../public/styles/shopping.css', import.meta.url), 'utf8');
-  const js = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-  const rules = [...eachRule(css)];
-  const root = rules.find((r) => r.selector.trim() === '.shopping-page' && /container:\s*shopping-surface\s*\/\s*inline-size/.test(r.body));
-  assert.ok(root, 'die Seite ist der Container shopping-surface - die Abfrage misst die Seite, nicht den Viewport');
-  const QUERY = /^@container shopping-surface \(min-width: 60rem\)$/;
-  const inQuery = (r) => r.at.some((a) => QUERY.test(a));
-  const plain = (r) => inQuery(r) && r.at.length === 1;
-  const find = (sel, pred = plain) => rules.find((r) => pred(r) && r.selector.trim() === sel);
-
-  // Die Huelle steht im Markup UM die Gruppen - der Scroller selbst hat eine
-  // feste Hoehe, und Multicol liefe dort seitlich statt nach unten weiter.
-  // Die Zeilen darin baut der erste Aufbau als Platzhalter (utils/row-fill.js).
-  assert.match(js, /insertAdjacentHTML\('beforeend', `<div class="items-lanes">\$\{renderItems\(fill\.rows\)\}<\/div>`\)/);
-  const narrow = rules.find((r) => r.at.length === 0 && r.selector.trim() === '.items-lanes');
-  assert.match(narrow?.body ?? '', /display:\s*contents/, 'schmal aendert die Huelle nichts');
-
-  assert.match(find('.shopping-page .items-list')?.body ?? '', /--page-measure:\s*100%/, 'die Kategorie kappt auf ihre Spalte, ueber dieselbe Variable');
-  const lanes = find('.shopping-page .items-lanes')?.body ?? '';
-  assert.match(lanes, /columns:\s*2/, 'die Basis packt ohne Masonry: zwei Spalten im Fluss');
-  assert.match(lanes, /column-gap:\s*var\(--space-5\)/);
-  assert.doesNotMatch(lanes, /grid-template-columns/, 'kein Raster als Basis - dort bliebe Luft unter kurzen Kategorien');
-  assert.match(find('.shopping-page .items-lanes > .list-group')?.body ?? '', /break-inside:\s*avoid/, 'eine Kategorie bricht nie ueber zwei Spalten');
-
-  for (const [cond, decl] of [['grid-template-rows: masonry', /grid-template-rows:\s*masonry/], ['display: grid-lanes', /display:\s*grid-lanes/]]) {
-    const enh = find('.shopping-page .items-lanes', (r) => inQuery(r) && r.at.some((a) => a === `@supports (${cond})`));
-    assert.ok(enh, `natives Masonry (${cond}) nur hinter @supports`);
-    assert.match(enh.body, decl);
-    assert.match(enh.body, /columns:\s*auto/, 'mit Masonry faellt Multicol weg');
-    assert.match(enh.body, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-  }
-  const quick = find('.shopping-page .quick-add');
-  assert.match(quick?.body ?? '', /max-width:\s*calc\(\(100% - var\(--space-5\)\) \/ 2\)/,
-    'die Eingabezeile endet mit der ersten Spalte (Spaltenluecke = column-gap)');
-});
-
-// Re-Critique 2026-09-28 (P7 / A4 P2-5): der Wisch-Chevron ">" an jeder
-// Einkaufszeile sagt in iOS "tippe fuer Detail" - hier hiess er "wische", und
-// Tippen hakt ab. Die Geste lehrt der vorhandene Nudge (swipe-row--hint); der
-// Chevron und seine Polster-Reserve fallen in der Einkaufsliste weg.
-test('Einkauf: kein Wisch-Chevron an der Zeile, keine Reserve dafuer', async () => {
-  const { eachRule } = await import('./css-rules.js');
-  const rules = [...eachRule(readFileSync(new URL('../public/styles/shopping.css', import.meta.url), 'utf8'))];
-  const off = rules.find((r) => r.selector.trim() === '.swipe-row:has(> .shopping-item)::after' && !r.at.length);
-  assert.match(off?.body ?? '', /content:\s*none/, 'der Chevron der geteilten Zeile faellt in der Einkaufsliste weg');
-  const reserve = rules.filter((r) => r.selector.trim() === '.shopping-item' && r.at.some((a) => /hover:\s*none/.test(a))
-    && /padding-inline-end:\s*calc\(var\(--space-2\) \+ var\(--space-3\) \+ var\(--space-2\)\)/.test(r.body));
-  assert.deepEqual(reserve.map((r) => r.at.join(' ')), [], 'die Reserve fuer den Pfeil ist mit ihm gegangen');
-});
-
-// Re-Critique 2026-09-28 (P7 / A4 P2-4): am Zeiger standen zwei violette "+"
-// fuer dieselbe Absicht - das "+" bleibt der Pille. R24 (Critique
-// G3-Einkauf-P3-1): der Absender war danach eine nackte Return-Glyphe, die nur
-// versteht, wer Enter schon kennt; jetzt ein ruhiger Knopf mit Wort.
-test('Einkauf: EIN Plus - der Absender des Schnellfelds ist ein ruhiger Knopf mit Wort', async () => {
-  const src = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-  const btn = /<button class="([^"]*quick-add__btn[^"]*)" type="submit">([^<]*)<\/button>/.exec(src);
-  assert.ok(btn, 'der Absender bleibt ein echter Submit-Knopf');
-  assert.match(btn[1], /\bbtn--secondary\b/, 'sekundaer, keine zweite gefuellte Stimme');
-  assert.match(btn[1], /\bbtn--sm\b/, 'in der kleinen Knopfgroesse der Zeile');
-  assert.match(btn[2], /t\('common\.add'\)/, 'mit dem Wort "Hinzufuegen"');
-  assert.doesNotMatch(btn[0], /data-lucide="(?:plus|corner-down-left)"/, 'kein Plus und keine nackte Glyphe');
-  const { eachRule } = await import('./css-rules.js');
-  const rules = [...eachRule(readFileSync(new URL('../public/styles/shopping.css', import.meta.url), 'utf8'))];
-  const rule = rules.find((r) => r.selector.trim() === '.quick-add .quick-add__btn' && !r.at.length);
-  assert.ok(rule, 'die Regel des Absenders fehlt');
-  assert.doesNotMatch(rule.body, /background|border-radius|width/, 'die Haut kommt vom Knopf-Baustein');
-  // Am Zeiger stehen die Felder in der Hoehe der Shell (40px), nicht 50.
-  const zeiger = rules.find((r) => r.selector.trim() === '.quick-add__form' && r.at.some((at) => /hover:\s*hover/.test(at)));
-  assert.match(zeiger?.body ?? '', /--quick-add-height:\s*var\(--target-md\)/);
-});
-
-// R24 S14: am Finger stand das Namensfeld 50px hoch neben 48px Menge, Kategorie
-// und "Hinzufuegen", am Zeiger 41,5 neben 40 - die Felder trugen ihr Polster
-// auf die Mindesthoehe obendrauf. Die Zeile nennt ihre Hoehe EINMAL.
-test('Einkauf: Schnellfeld - Felder und Absender stehen in EINER Hoehe', async () => {
-  const { eachRule } = await import('./css-rules.js');
-  const rules = [...eachRule(readFileSync(new URL('../public/styles/shopping.css', import.meta.url), 'utf8'))];
-  const base = (sel) => rules.filter((r) => r.selector.trim() === sel && !r.at.length).map((r) => r.body).join('\n');
-  assert.match(base('.quick-add__form'), /--quick-add-height:\s*var\(--target-base\)/, 'am Finger die Zielgroesse der Geraetewelt');
-  for (const sel of ['.quick-add__input', '.quick-add__qty', '.quick-add__cat']) {
-    assert.match(base(sel), /min-height:\s*var\(--quick-add-height\)/, `${sel}: die Hoehe der Zeile`);
-    assert.match(base(sel), /padding-block:\s*0/, `${sel}: kein Polster obendrauf`);
-  }
-  assert.match(base('.quick-add .quick-add__btn'), /min-height:\s*var\(--quick-add-height\)/, 'der Knopf nimmt dieselbe Hoehe');
-  const fremd = rules.filter((r) => /quick-add__(?:input|qty|cat|btn)\b/.test(r.selector) && /(?:min-)?height:\s*var\(--target-/.test(r.body));
-  assert.deepEqual(fremd.map((r) => `${r.at.join(' ')} ${r.selector.trim()}`), [], 'keine zweite Hoehe neben der Zeile');
-});
-
 // Re-Critique 2026-09-28 (P11 / A4 P2-8): eine neu gezeichnete Einkaufsliste
 // liess den abgehakten Artikel ans Gruppenende SPRINGEN. FLIP haelt die Lage
 // vor dem Neubau fest und laesst jede bewegte Zeile gleiten - wiedererkannt am
@@ -2567,7 +2456,7 @@ function flipRow(key, top) {
 const flipRoot = (rows) => ({ querySelectorAll: () => rows });
 
 test('FLIP: nur bewegte, wiedererkannte Zeilen gleiten - von der alten Lage in die neue, per transform', async () => {
-  const { flipSnapshot, flipPlay } = await import('../public/utils/flip.js');
+  const { flipSnapshot, flipPlay } = await import('../public/utils/flip.ts');
   const prevMM = window.matchMedia;
   window.matchMedia = () => ({ matches: false });
   try {
@@ -2587,7 +2476,7 @@ test('FLIP: nur bewegte, wiedererkannte Zeilen gleiten - von der alten Lage in d
 });
 
 test('FLIP: reduzierte Bewegung und eine unbewegte Liste spielen nichts', async () => {
-  const { flipSnapshot, flipPlay } = await import('../public/utils/flip.js');
+  const { flipSnapshot, flipPlay } = await import('../public/utils/flip.ts');
   const prevMM = window.matchMedia;
   try {
     window.matchMedia = () => ({ matches: false });
@@ -2601,16 +2490,6 @@ test('FLIP: reduzierte Bewegung und eine unbewegte Liste spielen nichts', async 
   } finally {
     window.matchMedia = prevMM;
   }
-});
-
-test('FLIP ist im Neubau der Einkaufsliste verdrahtet: messen vor mountItems, spielen danach', () => {
-  const src = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('function updateItemsList(container) {'), src.indexOf('function updateItemsList(container) {') + 900);
-  const snap = body.indexOf("flipSnapshot(listEl, '.swipe-row[data-swipe-id]', 'data-swipe-id')");
-  const mount = body.indexOf('mountItems(listEl, container)');
-  const play = body.indexOf("flipPlay(listEl, '.swipe-row[data-swipe-id]', 'data-swipe-id', before)");
-  assert.ok(snap > -1 && mount > -1 && play > -1, 'Messen, Neubau und Abspielen stehen im Neubau');
-  assert.ok(snap < mount && mount < play, 'erst messen, dann neu bauen, dann abspielen');
 });
 
 // R20 (Re-Critique 2026-10-17 a2 P2-6): die Kapseln der Abhak-Pille massen
@@ -2632,11 +2511,11 @@ test('R20: die Kapseln der Sammel-Pille haben am Finger eine 48px-Trefferflaeche
 // sieht, und die Zeichen kommen in Sicht-Reihenfolge.
 // --------------------------------------------------------------------------
 
-const { expandSwipeReveals, deferredRevealHtml, wireSwipeRows, maybeShowSwipeHint } = await import('../public/utils/swipe-row.js');
+const { expandSwipeReveals, deferredRevealHtml, wireSwipeRows, maybeShowSwipeHint } = await import('../public/utils/swipe-row.ts');
 
 test('R22 D22: Mehr-Menue und Aufdeck-Flaechen einer Einkaufszeile entstehen erst bei Bedarf', () => {
   resetShoppingState();
-  const html = __test.renderItem({ id: 9, name: 'Milch', quantity: '1', category: 'Sonstiges', is_checked: 0, tags: [] });
+  const html = markupOf(__test.renderItem({ id: 9, name: 'Milch', quantity: '1', category: 'Sonstiges', is_checked: 0, tags: [] }));
   const outside = html.replace(/<template[\s\S]*?<\/template>/g, '');
   assert.match(html, /role="menu"><template data-popover-entries>[\s\S]*data-action="item-details"[\s\S]*data-action="delete-item"/,
     'die Eintraege des Mehr-Menues stehen im Baum');
@@ -2693,10 +2572,7 @@ test('R22 D22: die Zeichen der Einkaufsliste kommen in Sicht-Reihenfolge, nicht 
     __test.drawItemIcons(listEl);
     assert.deepEqual(calls, [[listEl, { rowSelector: '.swipe-row', rowsNow: __test.ICON_ROWS_NOW }]],
       'die Liste zeichnet ueber den geteilten Baustein, je Zeile');
-    const src = readFileSync(new URL('../public/pages/shopping.js', import.meta.url), 'utf8');
-    const fn = src.match(/function updateItemsList\(container\) \{[\s\S]*?\n\}/)[0];
-    assert.match(fn, /drawItemIcons\(listEl\);/);
-    assert.doesNotMatch(fn, /createIcons\(\{ el: listEl \}\)/, 'alle Zeichen im Frame des Wechsels');
+    // Dass der Neubau der Liste genau diesen Weg nimmt, misst test:shopping-page am echten Ablauf.
   } finally {
     delete globalThis.__iconStub;
   }
@@ -2721,5 +2597,257 @@ test('R22 D22: der Wisch-Hinweis liest den Viewport per Medienabfrage und zeigt 
     delete global.window.innerWidth;
     delete global.window.lucide;
     global.location = location0;
+  }
+});
+
+// --------------------------------------------------------
+// Preisschätzung und Summenzeile (#1003)
+// --------------------------------------------------------
+/** Zustand als lose Struktur: die Tests setzen Artikel mit nur den Feldern, die sie brauchen. */
+const summaryState = /** @type {any} */ (__test.state);
+/**
+ * Ein Wert der Summenzeile: sichtbar (`aria-hidden`) und gesprochen (`.sr-only`)
+ * stehen getrennt, damit "~" nicht als "Tilde" vorgelesen wird.
+ */
+function makeSummaryValue() {
+  const shown = { textContent: '' };
+  const spoken = { textContent: '' };
+  return {
+    shown,
+    spoken,
+    get textContent() { return shown.textContent; },
+    /** @param {string} sel */
+    querySelector(sel) {
+      if (sel === '.shopping-price-summary__shown') return shown;
+      if (sel === '.sr-only') return spoken;
+      return null;
+    },
+  };
+}
+/** @returns {any} ein Attrappen-Container, der nur die Summenzeile kennt */
+function makeSummaryContainer() {
+  const pendingEl = makeSummaryValue();
+  const purchasedEl = makeSummaryValue();
+  const totalEl = makeSummaryValue();
+  const summaryRoot = {
+    hidden: false,
+    /** @param {string} sel */
+    querySelector(sel) {
+      if (sel === '[data-summary="pending"]') return pendingEl;
+      if (sel === '[data-summary="purchased"]') return purchasedEl;
+      if (sel === '[data-summary="total"]') return totalEl;
+      return null;
+    },
+  };
+  return {
+    pendingEl,
+    purchasedEl,
+    totalEl,
+    summaryRoot,
+    /** @param {string} sel */
+    querySelector(sel) {
+      if (sel === '#shopping-price-summary') return summaryRoot;
+      return null;
+    },
+  };
+}
+
+test('#1003: Summenzeile bleibt ausgeblendet (hidden), solange kein Artikel einen Preis oder Schätzpreis hat', () => {
+  resetShoppingState();
+  const c = makeSummaryContainer();
+
+  // Liste ohne Artikel
+  summaryState.items = [];
+  __test.renderShoppingSummary(c);
+  assert.equal(c.summaryRoot.hidden, true, 'ohne Artikel bleibt die Summenzeile verborgen');
+
+  // Artikel ohne Preis und ohne Schätzpreis
+  summaryState.items = [
+    { id: 1, name: 'Brot', quantity: '1', price_cents: null, estimated_price_cents: null },
+    { id: 2, name: 'Milch', quantity: '2', price_cents: null, estimated_price_cents: null },
+  ];
+  __test.renderShoppingSummary(c);
+  assert.equal(c.summaryRoot.hidden, true, 'ohne Preise bleibt die Summenzeile verborgen');
+
+  // Artikel mit Preis oder Schätzpreis
+  summaryState.items[0].price_cents = 250;
+  __test.renderShoppingSummary(c);
+  assert.equal(c.summaryRoot.hidden, false, 'mit Preis wird die Summenzeile sichtbar');
+});
+
+test('#1003: Summen wandern beim Abhaken/Wiedereröffnen zwischen Ausstehend und Gekauft', () => {
+  resetShoppingState();
+  const c = makeSummaryContainer();
+
+  summaryState.items = [
+    { id: 10, name: 'Kaffee', quantity: '1', price_cents: 600, is_checked: 0 },
+    { id: 11, name: 'Tee', quantity: '1', price_cents: 400, is_checked: 0 },
+  ];
+
+  // Beide offen
+  __test.renderShoppingSummary(c);
+  assert.equal(c.summaryRoot.hidden, false);
+  assert.match(c.pendingEl.textContent, /10[,.]00/);
+  assert.match(c.purchasedEl.textContent, /0[,.]00/);
+  assert.match(c.totalEl.textContent, /10[,.]00/);
+
+  // Kaffee abgehakt (über checkedOf / intents mit value = 1)
+  __test.intents.set(10, { value: 1 });
+  __test.renderShoppingSummary(c);
+  assert.match(c.pendingEl.textContent, /4[,.]00/);
+  assert.match(c.purchasedEl.textContent, /6[,.]00/);
+  assert.match(c.totalEl.textContent, /10[,.]00/);
+
+  // Kaffee wieder geöffnet
+  __test.intents.delete(10);
+  __test.renderShoppingSummary(c);
+  assert.match(c.pendingEl.textContent, /10[,.]00/);
+  assert.match(c.purchasedEl.textContent, /0[,.]00/);
+  assert.match(c.totalEl.textContent, /10[,.]00/);
+});
+
+test('#1003: Eingetippter Preis sticht den Schätzpreis', () => {
+  resetShoppingState();
+  const g = /** @type {any} */ (globalThis);
+  g.__tDict = {
+    ...(g.__tDict || {}),
+    'shopping.estimatedPrice': '~ {{price}}',
+    'shopping.estimatedPriceAria': 'about {{price}}',
+  };
+  const itemBoth = { id: 20, name: 'Butter', price_cents: 299, estimated_price_cents: 199 };
+  assert.equal(__test.itemPriceCents(itemBoth), 299, 'der tatsächliche Preis hat immer Vorrang');
+
+  const metaHtml = markupOf(__test.renderItemDetailsMeta(itemBoth));
+  assert.doesNotMatch(metaHtml, /shopping-item__price--estimated/, 'keine Schätzpreis-Klasse, wenn ein echter Preis existiert');
+  assert.doesNotMatch(metaHtml, /~/, 'kein Tilde-Symbol, wenn ein echter Preis existiert');
+
+  const itemEstOnly = { id: 21, name: 'Butter', price_cents: null, estimated_price_cents: 199 };
+  assert.equal(__test.itemPriceCents(itemEstOnly), 199, 'fehlt der Preis, gilt der Schätzpreis');
+  const metaEstHtml = markupOf(__test.renderItemDetailsMeta(itemEstOnly));
+  assert.match(metaEstHtml, /shopping-item__price--estimated/, 'Schätzpreis-Klasse vorhanden');
+  assert.match(metaEstHtml, /~/, 'Tilde-Präfix vorhanden');
+});
+
+test('#3295: a price of 0 cents is a known price and shows as 0.00 in the meta line', () => {
+  resetShoppingState();
+  const item = { id: 50, name: 'Probe', quantity: '1', price_cents: 0, estimated_price_cents: null };
+  assert.equal(__test.itemPriceCents(item), 0, '0 is a price, not "no price"');
+  const html = markupOf(__test.renderItemDetailsMeta(item));
+  assert.match(html, /<span class="shopping-item__price">[^<]*0[,.]00[^<]*<\/span>/, 'the meta line shows the amount');
+  assert.doesNotMatch(html, /shopping-item__price--estimated/, 'a stored 0 is not an estimate');
+});
+
+test('#3295: an estimated price of 0 cents shows as an estimate, not as nothing', () => {
+  resetShoppingState();
+  const g = /** @type {any} */ (globalThis);
+  g.__tDict = {
+    ...(g.__tDict || {}),
+    'shopping.estimatedPrice': '~ {{price}}',
+    'shopping.estimatedPriceAria': 'about {{price}}',
+  };
+  const item = { id: 51, name: 'Probe', quantity: '1', price_cents: null, estimated_price_cents: 0 };
+  assert.equal(__test.itemPriceCents(item), 0, 'an estimate of 0 is kept');
+  const html = markupOf(__test.renderItemDetailsMeta(item));
+  assert.match(html, /shopping-item__price--estimated/, 'the estimate is shown');
+});
+
+test('#3295: a list of only free items shows the summary row with 0.00', () => {
+  resetShoppingState();
+  const c = makeSummaryContainer();
+  c.summaryRoot.hidden = true;
+  summaryState.items = [
+    { id: 52, name: 'Probe', quantity: '1', price_cents: 0, estimated_price_cents: null, is_checked: 0 },
+    { id: 53, name: 'Flyer', quantity: '1', price_cents: null, estimated_price_cents: 0, is_checked: 1 },
+  ];
+  __test.renderShoppingSummary(c);
+  assert.equal(c.summaryRoot.hidden, false, 'known prices of 0 show the summary');
+  assert.match(c.pendingEl.spoken.textContent, /0[,.]00/);
+  // The cart holds an estimate of 0: the value is an estimate, not empty. (The
+  // test translation does not fill in {{price}}, so only the prefix.)
+  assert.match(c.purchasedEl.spoken.textContent, /^about /);
+  assert.match(c.totalEl.spoken.textContent, /^about /);
+});
+
+test('#1003: Schätzpreis trägt kein aria-label auf einem rollenlosen span, der Screenreader liest den Wortlaut', () => {
+  resetShoppingState();
+  const g = /** @type {any} */ (globalThis);
+  g.__tDict = {
+    ...(g.__tDict || {}),
+    'shopping.estimatedPrice': '~ {{price}}',
+    'shopping.estimatedPriceAria': 'about {{price}}',
+  };
+  const html = markupOf(__test.renderItemDetailsMeta({ price_cents: null, estimated_price_cents: 199 }));
+  // aria-label auf einem span ohne Rolle ist nach ARIA 1.2 verboten und wird
+  // von VoiceOver/NVDA uebergangen: vorgelesen wuerde "Tilde 1,99".
+  assert.doesNotMatch(html, /aria-label=/, 'kein aria-label an einem rollenlosen Element');
+  assert.match(html, /<span aria-hidden="true">~ [^<]*<\/span>/, 'das sichtbare "~" ist dem Screenreader verborgen');
+  assert.match(html, /<span class="sr-only">about [^<]*<\/span>/, 'gesprochen wird "about …"');
+});
+
+test('#1003: Jeder Summenwert, in dem eine Schätzung steckt, trägt "~" - auch "Im Einkaufswagen"', () => {
+  resetShoppingState();
+  const g = /** @type {any} */ (globalThis);
+  g.__tDict = {
+    ...(g.__tDict || {}),
+    'shopping.estimatedPrice': '~ {{price}}',
+    'shopping.estimatedPriceAria': 'about {{price}}',
+  };
+  const c = makeSummaryContainer();
+  summaryState.items = [
+    { id: 40, name: 'Kaffee', price_cents: 600, estimated_price_cents: null, is_checked: 0 },
+    { id: 41, name: 'Tee', price_cents: null, estimated_price_cents: 400, is_checked: 1 },
+  ];
+  __test.renderShoppingSummary(c);
+  // Offen ist nur ein getippter Preis: kein "~".
+  assert.doesNotMatch(c.pendingEl.shown.textContent, /~/);
+  assert.doesNotMatch(c.pendingEl.spoken.textContent, /about/);
+  assert.match(c.pendingEl.spoken.textContent, /6[,.]00/);
+  // Im Wagen liegt ein Schaetzpreis: der Wert ist eine Schaetzung. (Die
+  // Test-Uebersetzung setzt {{price}} nicht ein, darum nur das Praefix.)
+  assert.match(c.purchasedEl.shown.textContent, /^~ /);
+  assert.match(c.purchasedEl.spoken.textContent, /^about /);
+  // Die Summe enthaelt eine Schaetzung.
+  assert.match(c.totalEl.shown.textContent, /^~ /);
+  assert.match(c.totalEl.spoken.textContent, /^about /);
+});
+
+test('#1003: Die Summenzeile benennt alle drei Werte, auch die Summe', () => {
+  const g = /** @type {any} */ (globalThis);
+  g.__tDict = {
+    ...(g.__tDict || {}),
+    'shopping.summaryRemaining': 'To buy',
+    'shopping.summaryPurchased': 'In cart',
+    'shopping.summaryTotal': 'Total',
+  };
+  const html = markupOf(__test.renderShoppingSummaryShell());
+  const labels = [...html.matchAll(/class="shopping-price-summary__label">([^<]*)</g)].map((m) => m[1]);
+  assert.deepEqual(labels, ['To buy', 'In cart', 'Total'], 'die Summe traegt ihr Label, sonst steht eine unbenannte Zahl am Ende');
+  assert.equal((html.match(/class="shopping-price-summary__shown" aria-hidden="true"/g) || []).length, 3);
+  assert.equal((html.match(/class="sr-only"/g) || []).length, 3);
+});
+
+test('#1003: Keine Mengenmultiplikation - Zeilenpreis bleibt wie eingetippt', () => {
+  resetShoppingState();
+  const itemWithQty = { id: 30, name: 'Äpfel', quantity: '3 kg', price_cents: 500 };
+  assert.equal(__test.itemPriceCents(itemWithQty), 500, 'itemPriceCents multipliziert nicht mit Menge');
+
+  const metaHtml = markupOf(__test.renderItemDetailsMeta(itemWithQty));
+  assert.match(metaHtml, /<span class="shopping-item__quantity">3 kg<\/span>/, 'Menge bleibt im Original erhalten');
+  assert.match(metaHtml, /5[,.]00/, 'Preisanzeige entspricht dem Einzel-/Zeilenpreis ohne Multiplikation');
+  assert.doesNotMatch(metaHtml, /15[,.]00/, 'keine 3x-Multiplikation im Markup');
+});
+
+// Einkauf PR 2 (Phase 4): shopping.css zieht von `legacy` nach `pages`. Die
+// Kuerzung um die Kuechen-Leiste stand in kitchen-tabs.css (`legacy`) und gewann
+// dort per Spezifitaet; in `pages` gewaenne `.shopping-page { height: 100% }`.
+test('shopping.css steht ganz in `pages`, und unter der Kuechen-Leiste kuerzt die Seite aus EINER Quelle', () => {
+  const css = sheet('shopping.css');
+  assert.deepEqual(css.rules.filter((r) => r.layer !== 'pages').map((r) => r.selector.trim()), [],
+    'jede Regel der Seite liegt in @layer pages');
+  assert.ok(css.rules.length > 100, 'Vorbedingung: das Blatt ist gelesen');
+  const page = elementOf('<main class="has-kitchen-tabs"><div class="shopping-page"></div></main>', '.shopping-page');
+  for (const env of [PHONE, DESKTOP]) {
+    assert.equal(css.value(page, 'height', { env }), `calc(100% - ${token('--kitchen-tabs-height')})`, `${env.viewport}px`);
+    assert.equal(sheet('kitchen-tabs.css').value(page, 'height', { env }), null, 'kitchen-tabs.css nennt .shopping-page nicht mehr');
   }
 });

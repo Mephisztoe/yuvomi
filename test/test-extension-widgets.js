@@ -5,10 +5,10 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { withoutBlockComments } from './source-text.js';
+import { mountedMarkup } from './lit-markup.js';
+import { routerSource } from './page-files.js';
 
-const ext = await import('../public/utils/extension-widgets.js');
+const ext = await import('../public/utils/extension-widgets.ts');
 
 const savedExtWidget = {
   id: 'akahu:balance',
@@ -100,7 +100,7 @@ test('selectThirdPartyModuleList keeps previous when a successful body is not an
 });
 
 test('syncThirdPartyModules uses selectThirdPartyModuleList instead of clearing on error', () => {
-  const raw = readFileSync(new URL('../public/router.js', import.meta.url), 'utf8');
+  const raw = routerSource();
   const start = raw.indexOf('async function syncThirdPartyModules');
   const end = raw.indexOf('function moduleSnapshot', start);
   assert.ok(start >= 0 && end > start, 'syncThirdPartyModules must precede moduleSnapshot');
@@ -143,15 +143,63 @@ test('normalizeDashboardConfigWithExtensions still drops unknown core widget ids
   assert.equal(cfg.some((w) => w.id === 'not-a-widget'), false);
 });
 
-test('openExtensionWidgetOptions uses its own empty-schema copy, not the task-categories one', () => {
-  const src = withoutBlockComments(
-    readFileSync(new URL('../public/pages/dashboard.js', import.meta.url), 'utf8'),
-  ).replace(/^\s*\/\/.*$/gm, '');
-  const start = src.indexOf('async function openExtensionWidgetOptions');
-  const end = src.indexOf('async function openWidgetOptions', start);
-  assert.ok(start >= 0 && end > start, 'openExtensionWidgetOptions must precede openWidgetOptions');
-  const body = src.slice(start, end);
-  assert.equal(body.includes('optionTaskCategoriesEmpty'), false);
-  assert.equal(body.includes('optionExtensionEmpty'), true);
-  assert.equal(src.includes('optionTaskCategoriesEmpty'), true);
+// An extension widget whose optionsSchema has no fields used to say "no task
+// categories yet" - the copy of the tasks dialog. The dialog is opened through
+// the real openWidgetOptions; the modal stub (test-browser-loader) hands back
+// its content.
+test('openExtensionWidgetOptions uses its own empty-schema copy, not the task-categories one', async () => {
+  const { __test: dash } = await import('../public/pages/dashboard/index.ts');
+  ext.setExtensionModules([{
+    id: 'demo-ext', enabled: true, status: 'enabled',
+    capabilities: { widgets: [{ id: 'demo-ext:summary', defaultSize: '1x2', optionsSchema: {} }] },
+  }]);
+  /** @type {{ __openModal?: (config: { content?: string, mount?: (body: any, lifecycle: { signal: AbortSignal }) => unknown, onClose?: () => void }) => void }} */
+  const hooks = /** @type {any} */ (globalThis);
+  /** @param {string} id @returns {Promise<string>} */
+  const opened = async (id) => {
+    const prev = hooks.__openModal;
+    let content = '';
+    hooks.__openModal = (config) => { content = mountedMarkup(config); config.onClose?.(); };
+    try {
+      await dash.openWidgetOptions(id, {});
+      return content;
+    } finally {
+      hooks.__openModal = prev;
+    }
+  };
+  const extension = await opened('demo-ext:summary');
+  assert.match(extension, /dashboard\.optionExtensionEmpty/);
+  assert.doesNotMatch(extension, /optionTaskCategoriesEmpty/);
+  // Reach: the tasks dialog without categories still says its own sentence.
+  assert.match(await opened('tasks'), /dashboard\.optionTaskCategoriesEmpty/);
+});
+
+test('a widget of a module gets the shell as `app`, taken before its script arrives', async () => {
+  const { mountExtensionWidgets } = await import('../public/pages/dashboard/layout.ts');
+  const { endModuleFeedback } = await import('../public/utils/toast-show.ts');
+  const globals = /** @type {any} */ (globalThis);
+  const before = { window: globals.window, document: globals.document, told: globals.__widgetTold };
+  const entry = `data:text/javascript,${encodeURIComponent('export function renderWidget(container, context) { globalThis.__widgetTold = context; }')}`;
+  ext.setExtensionModules([{ ...sampleModules[0], capabilities: { ...sampleModules[0].capabilities, widgets: [{ ...sampleModules[0].capabilities.widgets[0], entry }] } }]);
+  /** @type {string[]} */
+  const asked = [];
+  const mount = { closest: () => ({ dataset: { widgetId: 'demo-ext:summary' } }), replaceChildren() {} };
+  try {
+    globals.window = {};
+    globals.document = { getElementById: (/** @type {string} */ id) => { asked.push(id); return null; }, querySelectorAll: () => [] };
+    const mounted = mountExtensionWidgets(/** @type {any} */ ({ querySelectorAll: () => [mount] }), /** @type {any} */ ([{ id: 'demo-ext:summary', size: '1x2' }]), /** @type {any} */ ({ id: 1 }));
+    // The person leaves the overview while the script of the widget is still on its way.
+    endModuleFeedback();
+    await mounted;
+    const { app, ...rest } = globals.__widgetTold;
+    assert.deepEqual(rest, { size: '1x2', options: {}, user: { id: 1 } });
+    assert.deepEqual([Object.keys(app).sort(), Object.isFrozen(app)], [['navigate', 'showToast'], true]);
+    app.showToast('Saved', 'success');
+    assert.deepEqual(asked, [], 'the toast belongs to the overview, not to the next module');
+    app.showToast('Not saved', 'danger');
+    assert.equal(asked.length, 1);
+  } finally {
+    ext.setExtensionModules(sampleModules);
+    Object.assign(globals, { window: before.window, document: before.document, __widgetTold: before.told });
+  }
 });

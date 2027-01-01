@@ -36,6 +36,7 @@
  *   - Budget subscriptions (streaming, storage, gym - mixed billing cycles, one ending)
  *   - Schedule (Linda rotating early/late weeks, Alex nights, on-call extras and a
  *     vacation override in this and next week)
+ *   - Waste collection (four bins, weekly and fortnightly pickups)
  *   - Household preferences (EUR, dd.mm.yyyy, 24h, weather = Dortmund)
  *
  * Login for all demo users: <username> / demo1234
@@ -56,6 +57,7 @@ import { computeLoanSchedule } from '../server/services/loan-amortization.js';
 import { buildDemoPdf } from './seed-demo-pdf.js';
 import { assignPantryProduct, writeMinimumThrough } from '../server/services/pantry-products.js';
 import { applyChildStartPermissions } from '../server/authorize/index.ts';
+import { createSchedule, createType } from '../server/services/waste-store.js';
 import { recordCompletion } from '../server/services/task-completions.js';
 
 const args = process.argv.slice(2);
@@ -204,7 +206,7 @@ const WIPE = [
   'budget_entry_attachments',
   // Serien-Definitionen (#1035) haengen per CASCADE am Anker - die greift hier
   // aber nicht, weil der Wipe mit foreign_keys = OFF laeuft.
-  'budget_series_responsibles', 'budget_series',
+  'budget_series_responsibles', 'budget_series', 'budget_series_ended',
   'budget_loan_payments', 'budget_loans', 'budget_recurrence_skipped', 'budget_entries',
   'budget_plans', 'budget_accounts',
   'contact_phones', 'contact_emails', 'contact_addresses', 'contacts',
@@ -242,6 +244,10 @@ const WIPE = [
   'reward_ledger', 'reward_redemptions', 'reward_participants', 'reward_catalog',
   'reward_allowances', 'reward_money_accounts',
   'budget_subscriptions',
+  // Abfuhr: die Arten zuletzt, alles andere zeigt ohne ON DELETE auf sie.
+  'waste_reminder_entries', 'waste_reminder_settings', 'waste_imported_pickups',
+  'waste_source_mapping_types', 'waste_source_mappings', 'waste_sources',
+  'waste_schedule_overrides', 'waste_one_off_pickups', 'waste_schedules', 'waste_types',
   // Schichtplan: Werte, Felder und Erinnerungsanker vor ihren Eintraegen, die
   // Schichtarten zuletzt (RESTRICT von Mustertagen, Ausnahmen und Extras).
   'schedule_custom_field_values', 'schedule_shift_type_fields', 'schedule_custom_fields',
@@ -277,7 +283,7 @@ cfgSet.run('currency', 'EUR');
 cfgSet.run('disabled_modules', '[]');
 // 'dmy', nicht 'dmy_dot': beide schreiben 20.09.2026, aber die Region wird
 // aus dem Tripel Waehrung/Datum/Uhrzeit abgeleitet (detectRegion() in
-// public/settings/region-presets.js), und de-DE fuehrt 'dmy'. Mit 'dmy_dot'
+// public/utils/region-presets.ts), und de-DE fuehrt 'dmy'. Mit 'dmy_dot'
 // stand der Demo-Haushalt auf „Benutzerdefiniert" statt auf einer Region.
 // test:region-presets haelt das Tripel dieser Datei gegen die Presets.
 cfgSet.run('date_format', 'dmy');
@@ -693,9 +699,9 @@ const insertTemplateIng = db.prepare(`
 // nicht - an einem Freitag stand dort sonst kein Abendessen. Mit gesetzter
 // recurrence_template_id legt der Server es nicht ein zweites Mal an.
 const pizzaMealId = db.prepare(`
-  INSERT INTO meals (date, meal_type, title, notes, recipe_id, recurrence_template_id, created_by)
-  SELECT ?, meal_type, title, notes, recipe_id, id, created_by FROM meal_recurrence_templates WHERE id = ?
-`).run(weekDayKey(4), pizzaTemplateId).lastInsertRowid;
+  INSERT INTO meals (date, meal_type, title, notes, recipe_id, recurrence_template_id, recurrence_date, created_by)
+  SELECT @day, meal_type, title, notes, recipe_id, id, @day, created_by FROM meal_recurrence_templates WHERE id = @template
+`).run({ day: weekDayKey(4), template: pizzaTemplateId }).lastInsertRowid;
 db.prepare(`
   INSERT INTO meal_ingredients (meal_id, name, quantity, category)
   SELECT ?, name, quantity, category FROM meal_recurrence_ingredients WHERE template_id = ? ORDER BY id
@@ -755,7 +761,7 @@ const insertPantry = db.prepare(`
   INSERT INTO pantry_items (name, quantity, unit, location_id, category, expires_on, min_quantity, notes, created_by)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
-// unit MUSS aus PANTRY_UNITS stammen (public/utils/pantry-units.js) - alles
+// unit MUSS aus PANTRY_UNITS stammen (public/shared/pantry-units.ts) - alles
 // andere fällt beim Speichern still auf 'pcs' zurück.
 // "Fast leer" ist ein Signal, keine Grundfarbe (Critique 2026-10-21, a2): es
 // stand an 10 von 24 Zeilen, weil fast jeder Bestand genau auf seinem Minimum
@@ -999,7 +1005,7 @@ const insertBirthday = db.prepare(`
   VALUES (?, ?, ?, ?, ?, ?)
 `);
 // reminder_offset ist ein Minutenwert als Text, wie ihn das Formular schreibt
-// (REMINDER_OFFSETS in public/pages/birthdays.js - nur deren Werte, sonst zeigt das Formular
+// (REMINDER_OFFSETS in public/pages/birthdays/reminders.ts - nur deren Werte, sonst zeigt das Formular
 // eine Auswahl, die es nicht kennt; der Server liest ihn per
 // parseInt). Hier stand '1d'/'3d'/'1w' - daraus wurden 1, 3 und wieder 1 Minute (parseInt liest nur die Ziffer), und
 // jeder Demo-Geburtstag erinnerte kurz vor Mittag AM Tag selbst statt Tage vorher.
@@ -1222,7 +1228,7 @@ function addExpense(groupId, payerId, memberIds, title, description, euros, cate
   // Ledger: payer +full, each member -their share
   insertLedger.run(groupId, expId, payerId, null, amount, title, payerId);
   for (const s of shares) insertLedger.run(groupId, expId, s.uid, payerId, -s.amount_minor, title, payerId);
-  // Typ muss exakt einer der Typen sein, die server/routes/split-expenses.js
+  // Typ muss exakt einer der Typen sein, die server/routes/split-expenses/
   // schreibt - der Feed übersetzt über splitExpenses.activityType.<type>, ein
   // erfundener Typ rendert als roher Key.
   insertActivity.run(groupId, payerId, 'expense_created', 'expense', expId, JSON.stringify({ title, amount_minor: amount }));
@@ -1766,6 +1772,23 @@ insertExtraShift.run(alexId, weekDayKey(2), shiftTypeId.oncall, null, alexId);
 db.prepare(`
   INSERT INTO schedule_overrides (user_id, date_key, shift_type_id, note) VALUES (?, ?, ?, ?)
 `).run(alexId, weekDayKey(7), shiftTypeId.vacation, null);
+
+// ── Waste collection ─────────────────────────────────────────────────────────
+
+console.log('Inserting waste collection…');
+// Ueber den Dienst der Routen, damit die Demo nur Plaene kennt, die auch die
+// Seite anlegen koennte. Verankert am Montag dieser Woche.
+[
+  [L('Residual waste', 'Restmüll'), 'trash-2',  '#78808C', 0, 'MO', 2],
+  [L('Organic waste', 'Biotonne'),  'leaf',     '#16A34A', 1, 'TU', 1],
+  [L('Paper', 'Papier'),            'newspaper', '#D97706', 3, 'TH', 4],
+  [L('Packaging', 'Gelber Sack'),   'recycle',  '#3B82F6', 4, 'FR', 2],
+].forEach(([name, icon, color, day, weekday, interval]) => {
+  const type = createType(db, { name, icon, color }, alexId);
+  createSchedule(db, {
+    type_id: type.id, recurrence_kind: 'weekly', anchor_date: weekDayKey(day), interval, weekdays: [weekday],
+  }, alexId);
+});
 
 // ── Reminders ────────────────────────────────────────────────────────────────
 

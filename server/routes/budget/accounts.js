@@ -6,9 +6,10 @@
 import express from 'express';
 import { validateRequest } from '../../api/validate-request.ts';
 import * as db from '../../db.js';
+import { withTx } from '../../db/tx.ts';
 import { str, oneOf, num, color as validateColor, MAX_SHORT } from '../../api/formats.ts';
 import { resyncSubscriptionBookings } from '../subscriptions.js';
-import { CURRENCY_CODES } from '../../../public/utils/currency-codes.js';
+import { CURRENCY_CODES } from '../../../public/shared/currency-codes.ts';
 import {
   budgetFilter, listAccounts, netWorthSummary, accountGoneFor, ACCOUNT_SHELL, ACCOUNT_TYPE_KEYS, nextAccountSortOrder, cents, refusal, refusals, refuse,
 } from './helpers.js';
@@ -35,9 +36,10 @@ function pathId(req, name = 'id') {
  * (netWorthSummary in helpers.js, #2302)
  */
 router.get('/accounts', validateRequest(), (req, res) => {
+  const database = db.get();
   const includeArchived = req.query.include_archived === '1' || req.query.include_archived === 'true';
   const accounts = listAccounts(includeArchived, budgetFilter(req, 'e', { scoped: false }));
-  res.json({ data: { accounts, ...netWorthSummary(accounts) } });
+  res.json({ data: { accounts, ...netWorthSummary(database, accounts) } });
 });
 
 /**
@@ -175,14 +177,8 @@ router.put('/accounts/:id', validateRequest(), async (req, res) => {
   // ABOS MIT DIESEM KONTO (#1277): die Buchung ihrer naechsten Zahlung
   // folgt dem Abo, und ein Abo auf einem archivierten Konto bucht ohne Konto
   // (bookingAccountId in routes/subscriptions.js). Archivieren nimmt ihr das
-  // Konto, Zurueckholen gibt es ihr wieder; bezahlte Buchungen sind nicht
-  // mehr verknuepft und bleiben, wie sie sind.
-  if (Boolean(archived) !== Boolean(existing.archived)) {
-    db.get().prepare(`UPDATE budget_entries SET account_id = ?
-      WHERE id IN (SELECT budget_entry_id FROM budget_subscriptions
-                   WHERE account_id = ? AND budget_entry_id IS NOT NULL)`)
-      .run(archived ? null : id, id);
-  }
+  // Konto, Zurueckholen gibt es ihr wieder - samt Betrag, also nur dort
+  // geschrieben (#3867). Bezahlte Buchungen sind nicht mehr verknuepft.
   // Mit dem Konto wechselt die Waehrung ihrer Buchung (#2302).
   if (Boolean(archived) !== Boolean(existing.archived) || currency !== existing.currency) {
     await resyncSubscriptionBookings(subscriptionsOn(id));
@@ -214,7 +210,7 @@ router.delete('/accounts/:id', validateRequest(), async (req, res) => {
   }
 
   const affected = subscriptionsOn(id);
-  const tx = db.get().transaction(() => {
+  withTx(db.get(), () => {
     // Zuordnung explizit leeren (unabhängig vom FK-Pragma), Einträge bleiben
     // bestehen - aber nur die, die der Aufrufer sieht: ueber fremde private
     // entscheidet er nicht (Critique R23).
@@ -241,7 +237,6 @@ router.delete('/accounts/:id', validateRequest(), async (req, res) => {
       db.get().prepare('DELETE FROM budget_accounts WHERE id = ?').run(id);
     }
   });
-  tx();
   await resyncSubscriptionBookings(affected);
 
   res.status(204).end();

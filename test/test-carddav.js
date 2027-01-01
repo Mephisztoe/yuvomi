@@ -3,10 +3,11 @@
  * Purpose: Verify Migration 30 - CardDAV multi-account contacts sync tables
  */
 
+import { parseVCard as parseImportedVCard } from '../public/utils/vcard.ts';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3-multiple-ciphers';
-import { MIGRATIONS, _setTestDatabase, _resetTestDatabase } from '../server/db.js';
+import { MIGRATIONS, _setTestDatabase, _resetTestDatabase, get } from '../server/db.js';
 import {
   sync,
   pruneRemovedContacts,
@@ -481,6 +482,7 @@ describe('CardDAV Contacts Schema (Migration 30)', () => {
 
 describe('CardDAV Sync Service', () => {
   let testDb;
+  /** @type {(vCardText: string) => Record<string, any>} */
   let parseVCard;
 
   before(async () => {
@@ -536,6 +538,69 @@ describe('CardDAV Sync Service', () => {
   // ========================================
 
   describe('parseVCard', () => {
+    // --------------------------------------------------------
+    // PHOTO (#2128): beide vCard-Formen, und der Typ aus TYPE=
+    // --------------------------------------------------------
+    const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    it('liest die vCard-4-Form PHOTO:data:image/...;base64,... (#2128)', () => {
+      // Der Weg, den Nextcloud und iCloud heute schreiben. Vor #2128 sah der
+      // Parser nur ENCODING=BASE64 und liess diese Karten ganz ohne Foto.
+      const vCardText = `BEGIN:VCARD
+VERSION:4.0
+UID:urn:uuid:photo-4
+FN:Vier Punkt Null
+PHOTO:data:image/png;base64,${PNG_B64}
+END:VCARD`;
+
+      const result = parseVCard(vCardText);
+      assert.strictEqual(result.photo, `data:image/png;base64,${PNG_B64}`);
+    });
+
+    it('normalisiert die vCard-3-Form ENCODING=BASE64 zu einer data-URL (#2128)', () => {
+      const vCardText = `BEGIN:VCARD
+VERSION:3.0
+UID:urn:uuid:photo-3
+FN:Drei Punkt Null
+PHOTO;ENCODING=BASE64;TYPE=PNG:${PNG_B64}
+END:VCARD`;
+
+      const result = parseVCard(vCardText);
+      assert.strictEqual(result.photo, `data:image/png;base64,${PNG_B64}`);
+    });
+
+    it('nimmt TYPE= in jeder Schreibweise und nie doppelt (#2128)', () => {
+      // `TYPE=image/jpeg` ergab `image/image/jpeg` - der Wert wurde ungeprueft
+      // hinter `image/` gesetzt. Jetzt entscheidet die Allowlist.
+      const card = (/** @type {string} */ typeParam) => `BEGIN:VCARD
+VERSION:3.0
+UID:urn:uuid:photo-type
+FN:Typ-Probe
+PHOTO;ENCODING=BASE64;${typeParam}:${PNG_B64}
+END:VCARD`;
+
+      assert.strictEqual(parseVCard(card('TYPE=image/png')).photo, `data:image/png;base64,${PNG_B64}`,
+        'TYPE=image/png darf nicht zu image/image/png werden');
+      assert.strictEqual(parseVCard(card('TYPE=JPEG')).photo, `data:image/jpeg;base64,${PNG_B64}`);
+      assert.strictEqual(parseVCard(card('TYPE=jpg')).photo, `data:image/jpeg;base64,${PNG_B64}`,
+        'jpg und jpeg sind derselbe Typ');
+      // Ein Typ, den die Allowlist nicht kennt, faellt auf jpeg zurueck statt
+      // in das data-Praefix zu wandern.
+      assert.strictEqual(parseVCard(card('TYPE=heic')).photo, `data:image/jpeg;base64,${PNG_B64}`);
+    });
+
+    it('laesst nur Bildtypen der Allowlist durch, auch in vCard 4 (#2128)', () => {
+      const v4 = (/** @type {string} */ mime) => `BEGIN:VCARD
+VERSION:4.0
+UID:urn:uuid:photo-allow
+FN:Allowlist
+PHOTO:data:${mime};base64,${PNG_B64}
+END:VCARD`;
+      assert.equal(parseVCard(v4('image/svg+xml')).photo, null, 'SVG wird nie gespeichert');
+      assert.equal(parseVCard(v4('image/bmp')).photo, null, 'bmp steht nicht auf der Allowlist');
+      assert.strictEqual(parseVCard(v4('image/png')).photo, `data:image/png;base64,${PNG_B64}`);
+    });
+
     it('should parse basic vCard with FN and UID', () => {
       const vCardText = `BEGIN:VCARD
 VERSION:3.0
@@ -546,6 +611,23 @@ END:VCARD`;
       const result = parseVCard(vCardText);
       assert.strictEqual(result.uid, 'urn:uuid:12345');
       assert.strictEqual(result.name, 'John Doe');
+    });
+
+    it('liest Properties mit Gruppe (RFC 6350 3.3: item1.EMAIL)', () => {
+      const result = parseVCard(`BEGIN:VCARD
+VERSION:3.0
+item9.UID:urn:uuid:grouped
+FN:Ada Lovelace
+item1.TEL;TYPE=CELL:111
+item1.X-ABLabel:Handy
+item2.EMAIL;TYPE=INTERNET:ada@example.com
+item3.ADR;TYPE=HOME:;;Hauptstr. 1;Berlin;;10115;Germany
+X-FOO.BAR.TEL:888
+END:VCARD`);
+      assert.strictEqual(result.uid, 'urn:uuid:grouped');
+      assert.deepStrictEqual(result.phones, [{ label: 'cell', value: '111' }]);
+      assert.deepStrictEqual(result.emails, [{ label: 'internet', value: 'ada@example.com' }]);
+      assert.strictEqual(result.addresses[0].city, 'Berlin');
     });
 
     it('should parse N as fallback when FN missing', () => {
@@ -1750,7 +1832,18 @@ describe('Multi-Value Validators', () => {
 // CardDAV API Routes
 // ========================================
 
+/**
+ * Die Anfrage eines angemeldeten Admins (Nutzer 1 des API-Schemas), wie
+ * requireAuth und requireAdmin sie hinterlassen: "Adressbuecher aktualisieren"
+ * fragt das Admin-Recht nach der Abfrage beim Server noch einmal (#2947).
+ */
+const ADMIN_SESSION = Object.freeze({
+  authUserId: 1, authRole: 'admin', authMethod: 'session', sessionModuleAccess: null,
+  method: 'POST', baseUrl: '/api/v1/contacts/cardav', path: '/accounts/1/addressbooks/refresh',
+});
+
 describe('CardDAV API Routes', () => {
+  /** @type {any} */
   let apiTestDb;
 
   before(async () => {
@@ -1769,8 +1862,16 @@ describe('CardDAV API Routes', () => {
         username TEXT NOT NULL,
         display_name TEXT,
         avatar_color TEXT,
-        avatar_data  TEXT
+        avatar_data  TEXT,
+        -- Seit #2947 fragt "Adressbuecher aktualisieren" nach der Abfrage beim
+        -- Server, ob das Konto noch Admin ist (requestAsOfNow): Rolle, Status
+        -- und die zwei Tabellen, an denen der Akteur seine Art abliest.
+        role TEXT NOT NULL DEFAULT 'admin',
+        family_role TEXT,
+        deactivated_at TEXT
       );
+      CREATE TABLE split_expense_guest_users (user_id INTEGER);
+      CREATE TABLE display_accounts (user_id INTEGER);
 
       CREATE TABLE contacts (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1903,6 +2004,7 @@ describe('CardDAV API Routes', () => {
       const cardavRouter = await import('../server/routes/cardav.js');
 
       const req = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -1965,6 +2067,7 @@ describe('CardDAV API Routes', () => {
 
       // First create an account to delete
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2076,6 +2179,7 @@ describe('CardDAV API Routes', () => {
 
       // Create account first
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2158,6 +2262,7 @@ describe('CardDAV API Routes', () => {
 
       // Create account first
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2182,6 +2287,7 @@ describe('CardDAV API Routes', () => {
 
       // Refresh addressbooks
       const req = {
+        ...ADMIN_SESSION,
         params: { id: String(accountId) },
         query: {},
         body: {}
@@ -2202,6 +2308,132 @@ describe('CardDAV API Routes', () => {
       assert.strictEqual(res.statusCode, 200);
       assert.ok(Array.isArray(res.data.data));
     });
+
+  });
+
+  // Die Abfrage beim Server, waehrenddessen geaendert (#2947): eigener Block,
+  // die Handler-Anfragen tragen eine Admin-Sitzung (ADMIN_SESSION).
+  describe('Abfrage beim Server, waehrenddessen geaendert (#2947)', () => {
+    // Die Abfrage beim Server ist ein await; der Test haelt sie an, aendert das
+    // Konto und gibt sie dann frei (#2947).
+    /**
+     * @param {number|bigint} accountId
+     * @param {() => void} during
+     */
+    async function refreshWhileHeld(accountId, during) {
+      const cardavRouter = await import('../server/routes/cardav.js');
+      const cardavSync = await import('../server/services/cardav-sync.js');
+      /** @type {() => void} */
+      let release = () => {};
+      const gate = new Promise((resolve) => { release = () => resolve(undefined); });
+      /** @type {() => void} */
+      let asked = () => {};
+      const started = new Promise((resolve) => { asked = () => resolve(undefined); });
+      cardavSync._mockTestConnection(async () => {
+        asked();
+        await gate;
+        return { ok: true, addressbooks: [{ url: 'https://old.example/carddav/held', displayName: 'Alt' }] };
+      });
+      /** @type {any} */
+      const res = {
+        statusCode: 200,
+        status(/** @type {number} */ code) { this.statusCode = code; return this; },
+        json(/** @type {unknown} */ data) { this.data = data; return this; },
+      };
+      const refreshHandler = /** @type {any} */ (cardavRouter.default).stack.find(
+        (/** @type {any} */ layer) => layer.route?.path === '/accounts/:id/addressbooks/refresh' && layer.route.methods.post
+      )?.route?.stack.at(-1)?.handle;
+      try {
+        const pending = refreshHandler({ ...ADMIN_SESSION, params: { id: String(accountId) }, query: {}, body: {} }, res);
+        await started;
+        during();
+        release();
+        await pending;
+      } finally {
+        cardavSync._mockTestConnection(async () => ({
+          ok: true,
+          addressbooks: [
+            { url: 'https://example.com/carddav/addressbook1', displayName: 'Contacts' },
+            { url: 'https://example.com/carddav/addressbook2', displayName: 'Work' }
+          ]
+        }));
+      }
+      return res;
+    }
+
+    it('POST /accounts/:id/addressbooks/refresh - an account deleted during the query answers 404 as before it (#2947)', async () => {
+      const accountId = apiTestDb.prepare(`
+        INSERT INTO carddav_accounts (name, carddav_url, username, password) VALUES ('Weg', 'https://old.example/carddav/', 'gone-2947', 'p')
+      `).run().lastInsertRowid;
+      const res = await refreshWhileHeld(accountId, () => {
+        apiTestDb.prepare('DELETE FROM carddav_accounts WHERE id = ?').run(accountId);
+      });
+      assert.deepEqual([res.statusCode, res.data], [404, { error: 'Account not found', errorCode: 'account_not_found', code: 404 }]);
+    });
+
+    it('POST /accounts - an admin demoted during the connection test gets the admin refusal, no account (#2947)', async () => {
+      const cardavRouter = await import('../server/routes/cardav.js');
+      const cardavSync = await import('../server/services/cardav-sync.js');
+      const before = apiTestDb.prepare('SELECT COUNT(*) AS n FROM carddav_accounts').get().n;
+      cardavSync._mockTestConnection(async () => {
+        apiTestDb.prepare("UPDATE users SET role = 'member' WHERE id = 1").run();
+        return { ok: true, addressbooks: [{ url: 'https://example.com/carddav/new', displayName: 'Neu' }] };
+      });
+      /** @type {any} */
+      const res = {
+        statusCode: 200,
+        status(/** @type {number} */ code) { this.statusCode = code; return this; },
+        json(/** @type {unknown} */ data) { this.data = data; return this; },
+      };
+      const postAccountHandler = /** @type {any} */ (cardavRouter.default).stack.find(
+        (/** @type {any} */ layer) => layer.route?.path === '/accounts' && layer.route.methods.post
+      )?.route?.stack.at(-1)?.handle;
+      try {
+        await postAccountHandler({
+          ...ADMIN_SESSION, path: '/accounts', params: {}, query: {},
+          body: { name: 'Neu 2947', cardavUrl: 'https://example.com/carddav-2947', username: 'neu-2947', password: 'p' },
+        }, res);
+      } finally {
+        apiTestDb.prepare("UPDATE users SET role = 'admin' WHERE id = 1").run();
+        cardavSync._mockTestConnection(async () => ({
+          ok: true,
+          addressbooks: [
+            { url: 'https://example.com/carddav/addressbook1', displayName: 'Contacts' },
+            { url: 'https://example.com/carddav/addressbook2', displayName: 'Work' }
+          ]
+        }));
+      }
+      assert.deepEqual([res.statusCode, res.data], [403, { error: 'Admin access required.', code: 403, reason: 'admin_required' }]);
+      assert.strictEqual(apiTestDb.prepare('SELECT COUNT(*) AS n FROM carddav_accounts').get().n, before, 'kein Konto');
+    });
+
+    it('POST /accounts/:id/addressbooks/refresh - an admin demoted during the query gets the admin refusal, nothing stored (#2947)', async () => {
+      const accountId = apiTestDb.prepare(`
+        INSERT INTO carddav_accounts (name, carddav_url, username, password) VALUES ('Rolle', 'https://old.example/carddav/', 'role-2947', 'p')
+      `).run().lastInsertRowid;
+      try {
+        const res = await refreshWhileHeld(accountId, () => {
+          apiTestDb.prepare("UPDATE users SET role = 'member' WHERE id = 1").run();
+        });
+        assert.deepEqual([res.statusCode, res.data], [403, { error: 'Admin access required.', code: 403, reason: 'admin_required' }]);
+        assert.strictEqual(apiTestDb.prepare('SELECT COUNT(*) AS n FROM carddav_addressbook_selection WHERE account_id = ?').get(accountId).n, 0);
+      } finally {
+        apiTestDb.prepare("UPDATE users SET role = 'admin' WHERE id = 1").run();
+      }
+    });
+
+    it('POST /accounts/:id/addressbooks/refresh - an account moved to another server during the query keeps no address book of the old one (#2947)', async () => {
+      const accountId = apiTestDb.prepare(`
+        INSERT INTO carddav_accounts (name, carddav_url, username, password) VALUES ('Umzug', 'https://old.example/carddav/', 'moved-2947', 'p')
+      `).run().lastInsertRowid;
+      const res = await refreshWhileHeld(accountId, () => {
+        apiTestDb.prepare("UPDATE carddav_accounts SET carddav_url = 'https://new.example/carddav/' WHERE id = ?").run(accountId);
+      });
+      assert.strictEqual(res.statusCode, 200);
+      assert.deepEqual(res.data.data, []);
+      assert.strictEqual(apiTestDb.prepare('SELECT COUNT(*) AS n FROM carddav_addressbook_selection WHERE account_id = ?').get(accountId).n, 0,
+        'kein Adressbuch des alten Servers am umgestellten Konto');
+    });
   });
 
   describe('Addressbook Management', () => {
@@ -2210,6 +2442,7 @@ describe('CardDAV API Routes', () => {
 
       // First create an account (which creates addressbooks)
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2313,6 +2546,7 @@ describe('CardDAV API Routes', () => {
 
       // Create account (which creates addressbooks)
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2409,7 +2643,8 @@ describe('Contacts API - Multi-Value Fields', () => {
         username TEXT NOT NULL,
         display_name TEXT,
         avatar_color TEXT,
-        avatar_data  TEXT
+        avatar_data  TEXT,
+        deactivated_at TEXT
       );
 
       CREATE TABLE contacts (
@@ -2472,15 +2707,19 @@ describe('Contacts API - Multi-Value Fields', () => {
     // "Ein Geburtstag heisst genauso" (`suggested_birthday_id`, GET/PUT /:id)
     // laesst Mitglieder-Geburtstage aus: `family_user_id`.
     contactsApiDb.exec(`
+      -- The contact answers read the household's name order (#3791).
+      CREATE TABLE sync_config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE birthdays (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
         name         TEXT NOT NULL,
         birth_date   TEXT NOT NULL,
         year_unknown INTEGER NOT NULL DEFAULT 0,
         family_user_id INTEGER,
-        contact_id   INTEGER REFERENCES contacts(id) ON DELETE SET NULL
+        contact_id   INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
+        date_follows_contact INTEGER NOT NULL DEFAULT 0, -- Migration 298 (#2124)
+        kind         TEXT NOT NULL DEFAULT 'birthday' CHECK (kind IN ('birthday', 'anniversary', 'memorial', 'other')) -- Migration 326 (#3789)
       );
-      CREATE UNIQUE INDEX idx_birthdays_contact_id ON birthdays(contact_id) WHERE contact_id IS NOT NULL;
+      CREATE UNIQUE INDEX idx_birthdays_contact_id ON birthdays(contact_id) WHERE contact_id IS NOT NULL AND kind = 'birthday';
     `);
 
     // Override db.get() to use our test database
@@ -2807,6 +3046,7 @@ describe('Contacts API - Multi-Value Fields', () => {
 
       // First create a contact with multi-value fields
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2894,6 +3134,7 @@ describe('Contacts API - Multi-Value Fields', () => {
 
       // Create a contact first
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -2943,6 +3184,7 @@ describe('Contacts API - Multi-Value Fields', () => {
 
       // Create contact with multi-value fields
       const createReq = {
+        ...ADMIN_SESSION, path: '/accounts',
         params: {},
         query: {},
         body: {
@@ -3000,6 +3242,7 @@ describe('Contacts API - Multi-Value Fields', () => {
 });
 
 describe('pruneRemovedContacts: server-side contact deletions', () => {
+  /** @type {any} */
   let db;
   const ABOOK = 'https://dav.example.com/abook/';
 
@@ -3014,7 +3257,8 @@ describe('pruneRemovedContacts: server-side contact deletions', () => {
         carddav_account_id      INTEGER,
         carddav_uid             TEXT,
         carddav_addressbook_url TEXT,
-        carddav_origin          TEXT CHECK (carddav_origin IN ('remote', 'merged'))
+        carddav_origin          TEXT CHECK (carddav_origin IN ('remote', 'merged')),
+        family_user_id          INTEGER
       );
     `);
   }
@@ -3037,6 +3281,25 @@ describe('pruneRemovedContacts: server-side contact deletions', () => {
 
     assert.deepStrictEqual(result, { deleted: 1, decoupled: 0 });
     assert.deepStrictEqual(names(), ['Bleibt']);
+  });
+
+  it('keeps the contact of an account and only decouples it, an unlinked one goes', () => {
+    setup();
+    addContact('Bleibt', 'uid-1', 'remote');
+    addContact('Mitglied', 'uid-2', 'remote');
+    addContact('Ohne Konto', 'uid-3', 'remote');
+    db.prepare("UPDATE contacts SET family_user_id = 7 WHERE carddav_uid = 'uid-2'").run();
+
+    const result = pruneRemovedContacts(db, 1, ABOOK, new Set(['uid-1']));
+
+    assert.deepStrictEqual(result, { deleted: 1, decoupled: 1 });
+    assert.deepStrictEqual(names(), ['Bleibt', 'Mitglied']);
+    assert.deepStrictEqual({ ...db.prepare(`
+      SELECT family_user_id, carddav_account_id, carddav_uid, carddav_addressbook_url, carddav_origin
+      FROM contacts WHERE name = 'Mitglied'
+    `).get() }, {
+      family_user_id: 7, carddav_account_id: null, carddav_uid: null, carddav_addressbook_url: null, carddav_origin: null,
+    });
   });
 
   it('only decouples an adopted contact instead of deleting it (no data loss)', () => {
@@ -3470,6 +3733,124 @@ describe('parseAndMergeContact scalar + category wiring (#531 DB integration)', 
   });
 });
 
+describe('ein Wert steht nach dem Sync einmal da, auch wenn er hier anders heisst (#3570)', () => {
+  const abUrl = 'https://dav.example.com/abook/';
+  const vcf = (/** @type {string} */ uid, /** @type {string[]} */ ...lines) =>
+    ['BEGIN:VCARD', 'VERSION:3.0', `UID:${uid}`, ...lines, 'END:VCARD'].join('\r\n');
+  // Der Block darueber hat die Datenbank im Speicher samt Konto angelegt.
+  const conn = { prepare: (/** @type {string} */ sql) => get().prepare(sql) };
+  const merge = async (/** @type {string} */ card) => {
+    const { parseAndMergeContact } = await import('../server/services/cardav-sync.js');
+    return parseAndMergeContact(card, Number(conn.prepare("SELECT id FROM carddav_accounts WHERE name = 't'").pluck().get()), abUrl);
+  };
+
+  it('ein vCard-Import und danach der Sync derselben Karte legen keinen Wert doppelt an', async () => {
+    const card = vcf('dup-import', 'FN:Ina Import', 'TEL;TYPE=HOME,VOICE:+49 30 5555555', 'TEL;TYPE=CELL:+49 170 5555555',
+      'item1.EMAIL;TYPE=INTERNET:ina@example.org');
+    const parsed = parseImportedVCard(card);
+    const valuesOf = (/** @type {string} */ table) => conn.prepare(`SELECT value FROM ${table} WHERE contact_id = ? ORDER BY id`).pluck().all(id);
+    const id = conn.prepare("INSERT INTO contacts (name, phone, email) VALUES ('Ina Import', ?, ?)").run(parsed.phone, parsed.email).lastInsertRowid;
+    for (const p of parsed.phones) {
+      conn.prepare('INSERT INTO contact_phones (contact_id, label, value, is_primary) VALUES (?, ?, ?, ?)').run(id, p.label, p.value, p.isPrimary ? 1 : 0);
+    }
+    for (const e of parsed.emails) {
+      conn.prepare('INSERT INTO contact_emails (contact_id, label, value, is_primary) VALUES (?, ?, ?, ?)').run(id, e.label, e.value, e.isPrimary ? 1 : 0);
+    }
+
+    assert.strictEqual(await merge(card), id, 'Vorbedingung: der Sync findet den importierten Kontakt');
+    await merge(card);
+
+    assert.deepStrictEqual(valuesOf('contact_phones'), ['+49 30 5555555', '+49 170 5555555']);
+    assert.deepStrictEqual(valuesOf('contact_emails'), ['ina@example.org']);
+  });
+
+  it('dieselbe Hauptnummer und Hauptadresse in anderer Schreibweise ist kein zweiter Wert', async () => {
+    const id = conn.prepare("INSERT INTO contacts (name, phone, email) VALUES ('Ole Schreibweise', '+49 30 12345678', 'Ole@example.org')").run().lastInsertRowid;
+    conn.prepare("INSERT INTO contact_phones (contact_id, label, value, is_primary, value_e164) VALUES (?, 'home', '+49 30 12345678', 1, '+493012345678')").run(id);
+    conn.prepare("INSERT INTO contact_emails (contact_id, label, value, is_primary) VALUES (?, 'other', 'Ole@example.org', 1)").run(id);
+    const card = vcf('dup-spelling', 'FN:Ole Schreibweise', 'TEL;TYPE=HOME,VOICE:+49 (30) 1234-5678', 'TEL;TYPE=CELL:+49 170 7777777', 'EMAIL;TYPE=INTERNET:ole@example.org');
+    assert.strictEqual(await merge(card), id, 'Vorbedingung: der Sync findet den Kontakt');
+    await merge(card);
+    const valuesOf = (/** @type {string} */ table) => conn.prepare(`SELECT value FROM ${table} WHERE contact_id = ? ORDER BY id`).pluck().all(id);
+    assert.deepStrictEqual(valuesOf('contact_phones'), ['+49 30 12345678', '+49 170 7777777']);
+    assert.deepStrictEqual(valuesOf('contact_emails'), ['Ole@example.org']);
+  });
+
+  // Was als "derselbe Wert" gilt, faellt aus der Einfuegeliste - eine andere Nummer darf es nie sein.
+  const rowsAfter = async (/** @type {{ table: string, label: string, value: string, region?: string }} */ primary, /** @type {string[]} */ ...lines) => {
+    const name = `Paul ${primary.table} ${lines.join(' ')}`.replace(/[;:,]/g, ' ');
+    const id = conn.prepare('INSERT INTO contacts (name, carddav_account_id, carddav_uid, carddav_addressbook_url, carddav_origin) VALUES (?, (SELECT id FROM carddav_accounts WHERE name = ?), ?, ?, ?)')
+      .run(name, 't', name, abUrl, 'merged').lastInsertRowid;
+    conn.prepare(`INSERT INTO ${primary.table} (contact_id, label, value, is_primary) VALUES (?, ?, ?, 1)`).run(id, primary.label, primary.value);
+    const before = conn.prepare("SELECT value FROM sync_config WHERE key = 'region'").pluck().get();
+    const setRegion = (/** @type {any} */ region) => (region
+      ? conn.prepare("INSERT OR REPLACE INTO sync_config (key, value) VALUES ('region', ?)").run(region)
+      : conn.prepare("DELETE FROM sync_config WHERE key = 'region'").run());
+    setRegion(primary.region);
+    try {
+      const card = vcf(name, `FN:${name}`, ...lines);
+      for (let i = 0; i < 3; i += 1) assert.strictEqual(await merge(card), id);
+    } finally { setRegion(before); }
+    return conn.prepare(`SELECT label || ' ' || value FROM ${primary.table} WHERE contact_id = ? ORDER BY id`).pluck().all(id);
+  };
+  const table = 'contact_phones';
+
+  it('eine Durchwahl ist eine andere Nummer', async () => {
+    assert.deepStrictEqual(
+      await rowsAfter({ table, label: 'home', value: '+49 30 1234567' }, 'TEL;TYPE=WORK,VOICE:+49 30 1234567 ext. 12'),
+      ['home +49 30 1234567', 'work,voice +49 30 1234567 ext. 12'],
+    );
+  });
+
+  it('eine Durchwahl vor der Hauptnummer bleibt, die Hauptnummer steht einmal da', async () => {
+    assert.deepStrictEqual(
+      await rowsAfter({ table, label: 'work', value: '+49 30 1234567' }, 'TEL;TYPE=WORK,VOICE:+49 30 1234567 ext. 12', 'TEL;TYPE=WORK,VOICE:+49 30 1234567'),
+      ['work +49 30 1234567', 'work,voice +49 30 1234567 ext. 12'],
+    );
+  });
+
+  it('der wortgleiche Eintrag geht vor dem mit anderer Schreibweise', async () => {
+    assert.deepStrictEqual(
+      await rowsAfter({ table, label: 'home', value: '+49 30 1234567', region: 'de-DE' }, 'TEL;TYPE=FAX:030 1234567', 'TEL;TYPE=HOME,VOICE:+49 30 1234567'),
+      ['home +49 30 1234567', 'fax 030 1234567'],
+    );
+  });
+
+  it('auch die wortgleiche Adresse geht vor der mit anderem Gross/Klein', async () => {
+    assert.deepStrictEqual(
+      await rowsAfter({ table: 'contact_emails', label: 'other', value: 'Ole@example.org' }, 'EMAIL;TYPE=WORK:ole@example.org', 'EMAIL;TYPE=HOME:Ole@example.org'),
+      ['other Ole@example.org', 'work ole@example.org'],
+    );
+  });
+
+  it('mit gesetzter Region sind 030 und +49 30 eine Nummer', async () => {
+    assert.deepStrictEqual(
+      await rowsAfter({ table, label: 'home', value: '+49 30 1234567', region: 'de-DE' }, 'TEL;TYPE=HOME,VOICE:030 1234567'),
+      ['home +49 30 1234567'],
+    );
+  });
+
+  it('mit gesetzter Region bleiben zwei Buchstabennummern zwei', async () => {
+    assert.deepStrictEqual(
+      await rowsAfter({ table, label: 'home', value: '1-800-FLOWERS', region: 'de-DE' }, 'TEL;TYPE=WORK:1-800-TAXI'),
+      ['home 1-800-FLOWERS', 'work 1-800-TAXI'],
+    );
+  });
+
+  it('eine Nummer unter zwei Bezeichnungen behält beide, auch beim zweiten Sync', async () => {
+    const card = vcf('dup-two-labels', 'FN:Lea Doppelt', 'TEL;TYPE=HOME,VOICE:+49 30 6666666', 'TEL;TYPE=FAX:+49 30 6666666');
+    const id = await merge(card);
+    const labels = () => conn.prepare('SELECT label FROM contact_phones WHERE contact_id = ? ORDER BY id').pluck().all(id);
+    await merge(card);
+    assert.deepStrictEqual(labels(), ['home,voice', 'fax']);
+
+    conn.prepare("UPDATE contact_phones SET label = 'home' WHERE contact_id = ? AND is_primary = 1").run(id);
+    await merge(card);
+    await merge(card);
+    assert.deepStrictEqual(labels(), ['home', 'fax'], 'im Formular umbenannt: nur der eine Eintrag gilt als derselbe');
+  });
+});
+
 // --------------------------------------------------------
 // No-op-Syncs laufen bei jedem Scheduler-Tick durch und dürfen im
 // Standard-Log-Level (info) nichts ausgeben, sonst rauscht das Log zu.
@@ -3659,5 +4040,199 @@ describe('Smart-Merge haelt verschiedene Karten auseinander (#2513)', () => {
     assert.deepStrictEqual(phones.map((p) => ({ ...p })), [{ value: '+49 170 2513001', is_primary: 1 }]);
     const emails = database.prepare('SELECT value FROM contact_emails WHERE contact_id = ?').all(id);
     assert.deepStrictEqual(emails, []);
+  });
+});
+
+// ========================================
+// #2943: Laeufe eines Kontos ueberlappen nicht, die Auswahl gilt beim Schreiben
+// ========================================
+
+describe('CardDAV: one run per account, the selection holds at the write (#2943)', () => {
+  /** @type {any} */
+  let database;
+  /** @type {any} */
+  let syncAccount;
+  /** @type {number | bigint} */
+  let accountId;
+  /** @type {number | bigint} */
+  let selectionId;
+  const abUrl = 'https://overlap-2943.example.com/ab/';
+  /** @param {string} uid @param {string} name */
+  const vcf = (uid, name) =>
+    ['BEGIN:VCARD', 'VERSION:3.0', `UID:${uid}`, `FN:${name}`, 'END:VCARD'].join('\r\n');
+  // Ein Makrotask-Durchgang: alles, was nur auf Mikrotasks wartet, laeuft bis
+  // zu seinem naechsten echten Warten. Kein Takt, keine Wartezeit.
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+  /**
+   * Ein Client, dessen vCard-Abrufe haengen, bis der Test sie beantwortet;
+   * `pending` haelt je offenem Abruf seine Nummer (Reihenfolge der Abrufe).
+   */
+  function heldClientFactory() {
+    /** @type {Array<{ index: number, resolve: (value: any) => void }>} */
+    const pending = [];
+    let calls = 0;
+    const createClient = async () => ({
+      fetchAddressBooks: async () => [{ url: abUrl, displayName: 'Familie' }],
+      fetchVCards: () => new Promise((resolve) => pending.push({ index: calls++, resolve })),
+    });
+    return { pending, createClient };
+  }
+
+  before(async () => {
+    const dbModule = await import('../server/db.js');
+    dbModule.init();
+    database = dbModule.get();
+    ({ syncAccount } = await import('../server/services/cardav-sync.js'));
+  });
+
+  const uids = () => database.prepare(
+    'SELECT carddav_uid FROM contacts WHERE carddav_account_id = ? ORDER BY carddav_uid'
+  ).all(accountId).map((/** @type {any} */ r) => r.carddav_uid);
+
+  /** @param {string} name */
+  function freshAccount(name) {
+    accountId = database.prepare(
+      "INSERT INTO carddav_accounts (name, carddav_url, username, password) VALUES (?, 'https://overlap-2943.example.com', ?, 'p')"
+    ).run(name, name).lastInsertRowid;
+    selectionId = database.prepare(`
+      INSERT INTO carddav_addressbook_selection (account_id, addressbook_url, addressbook_name, enabled)
+      VALUES (?, ?, 'Familie', 1)
+    `).run(accountId, abUrl).lastInsertRowid;
+  }
+
+  it('an older run does not delete a contact a later run just imported', async () => {
+    freshAccount('overlap');
+    const { pending, createClient } = heldClientFactory();
+    // Der Server antwortet dem spaeteren Abruf mit dem neueren Stand: erst nur
+    // Anker, dann ist dort ein neuer Kontakt dazugekommen.
+    const answers = [
+      [{ url: `${abUrl}anchor.vcf`, data: vcf('ov-anchor', 'Anker') }],
+      [{ url: `${abUrl}anchor.vcf`, data: vcf('ov-anchor', 'Anker') },
+        { url: `${abUrl}new.vcf`, data: vcf('ov-new', 'Neu') }],
+    ];
+
+    // Stundenlauf und "Jetzt synchronisieren" fuer dasselbe Konto.
+    const runs = [syncAccount(accountId, { createClient }), syncAccount(accountId, { createClient })];
+    // Offene Abrufe immer vom juengsten her beantworten: laufen beide Laeufe
+    // gleichzeitig, importiert der spaetere den neuen Kontakt, bevor der
+    // aeltere mit seiner Liste ohne ihn aufraeumt.
+    let answered = 0;
+    while (answered < answers.length) {
+      await turn();
+      const open = pending.splice(0);
+      assert.ok(open.length > 0, 'a fetch is waiting');
+      for (const call of open.reverse()) call.resolve(answers[call.index]);
+      answered += open.length;
+    }
+    await Promise.all(runs);
+
+    assert.deepStrictEqual(uids(), ['ov-anchor', 'ov-new'], 'the contact the server now has stays');
+  });
+
+  it('an address book switched off during the fetch is not imported', async () => {
+    freshAccount('switched-off');
+    const { pending, createClient } = heldClientFactory();
+    const run = syncAccount(accountId, { createClient });
+    await turn();
+    assert.equal(pending.length, 1, 'the run waits on the fetch');
+    // Waehrenddessen schaltet jemand das Adressbuch ab.
+    database.prepare('UPDATE carddav_addressbook_selection SET enabled = 0 WHERE id = ?').run(selectionId);
+    pending[0].resolve([{ url: `${abUrl}late.vcf`, data: vcf('off-late', 'Spaet') }]);
+    await run;
+
+    assert.deepStrictEqual(uids(), [], 'nothing from the switched-off address book');
+  });
+});
+
+describe('Migration: Bestandsfotos ohne data-Praefix (#2128)', () => {
+  // Die Migration fasst Bestandsdaten an: jedes vor #2128 synchronisierte Foto
+  // liegt als nackte Base64-Zeichen da. Sie findet sich ueber ihre Beschreibung,
+  // weil die Nummer erst beim Merge feststeht.
+  const migration = MIGRATIONS.find((m) => String(m.description).includes('#2128'));
+  // `up` ist SQL-Text oder eine Funktion; diese Migration ist eine Funktion.
+  const up = /** @type {(db: unknown) => void} */ (/** @type {unknown} */ (migration?.up));
+  const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).toString('base64');
+  const GIF = Buffer.from('GIF89a\x01\x00\x01\x00', 'binary').toString('base64');
+
+  it('setzt den erkannten Typ davor, laesst Fertiges und Unbekanntes stehen und ist wiederholbar', () => {
+    assert.ok(migration && typeof up === 'function', 'Migration fuer #2128 fehlt');
+    const mdb = new Database(':memory:');
+    mdb.exec('CREATE TABLE contacts (id INTEGER PRIMARY KEY, photo TEXT)');
+    const rows = {
+      1: PNG, // nackt, PNG trotz frueherem image/jpeg-Etikett
+      2: JPEG,
+      3: `${GIF.slice(0, 8)}\n${GIF.slice(8)}`, // umbrochen wie in alten vCards
+      4: `data:image/png;base64,${PNG}`, // schon normalisiert
+      5: Buffer.from('kein Bild, nur Text').toString('base64'), // unbekannte Bytes
+      6: 'nicht base64 %%%',
+      7: null,
+    };
+    const insert = mdb.prepare('INSERT INTO contacts (id, photo) VALUES (?, ?)');
+    for (const [id, photo] of Object.entries(rows)) insert.run(Number(id), photo);
+
+    up(mdb);
+    const read = () => Object.fromEntries(
+      /** @type {Array<{ id: number, photo: string | null }>} */ (mdb.prepare('SELECT id, photo FROM contacts').all())
+        .map((r) => [r.id, r.photo]),
+    );
+    const after = read();
+    assert.equal(after[1], `data:image/png;base64,${PNG}`);
+    assert.equal(after[2], `data:image/jpeg;base64,${JPEG}`);
+    assert.equal(after[3], `data:image/gif;base64,${GIF}`, 'Zeilenumbrueche fallen weg');
+    assert.equal(after[4], rows[4], 'eine data-URL bleibt unberuehrt');
+    assert.equal(after[5], rows[5], 'unbekannte Bytes bleiben stehen (kein Datenverlust)');
+    assert.equal(after[6], rows[6]);
+    assert.equal(after[7], null);
+
+    up(mdb);
+    assert.deepEqual(read(), after, 'ein zweiter Lauf aendert nichts');
+    mdb.close();
+  });
+
+  // Codex-Review zu #2128: ein `.all()` ueber die Fotos laedt den ganzen
+  // Base64-Bestand auf einmal in den Heap - 1000 Fotos zu 1 MiB sind ~1,3 GiB,
+  // und die Migration laeuft synchron vor dem Start. Gesammelt werden nur die
+  // ids, jedes Foto kommt einzeln (Vorbild: Migration 0067).
+  it('laedt die Fotos einzeln, nie alle auf einmal', () => {
+    const mdb = new Database(':memory:');
+    mdb.exec('CREATE TABLE contacts (id INTEGER PRIMARY KEY, photo TEXT)');
+    const insert = mdb.prepare('INSERT INTO contacts (id, photo) VALUES (?, ?)');
+    for (let id = 1; id <= 3; id += 1) insert.run(id, PNG);
+    /** @type {string[]} */
+    const bulkWithPhoto = [];
+    const watched = new Proxy(mdb, {
+      get(target, prop) {
+        if (prop !== 'prepare') { const v = Reflect.get(target, prop); return typeof v === 'function' ? v.bind(target) : v; }
+        return (/** @type {string} */ sql) => {
+          const stmt = target.prepare(sql);
+          return new Proxy(stmt, {
+            get(st, key) {
+              const value = Reflect.get(st, key);
+              if (key !== 'all' && key !== 'iterate') return typeof value === 'function' ? value.bind(st) : value;
+              return (/** @type {unknown[]} */ ...args) => {
+                const result = value.apply(st, args);
+                const rows = key === 'all' ? result : [...result];
+                if (rows.some((/** @type {Record<string, unknown>} */ r) => r && Object.hasOwn(r, 'photo'))) bulkWithPhoto.push(sql);
+                return key === 'all' ? rows : rows[Symbol.iterator]();
+              };
+            },
+          });
+        };
+      },
+    });
+    up(watched);
+    assert.deepEqual(bulkWithPhoto, [], `keine Sammelabfrage darf die Fotos tragen: ${bulkWithPhoto.join(' | ')}`);
+    const after = /** @type {Array<{ photo: string }>} */ (mdb.prepare('SELECT photo FROM contacts').all());
+    assert.ok(after.every((r) => r.photo === `data:image/png;base64,${PNG}`), 'jede Zeile ist trotzdem normalisiert');
+    mdb.close();
+  });
+
+  it('tut nichts, wenn die Tabelle keine Foto-Spalte hat', () => {
+    const mdb = new Database(':memory:');
+    mdb.exec('CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT)');
+    assert.doesNotThrow(() => up(mdb));
+    mdb.close();
   });
 });

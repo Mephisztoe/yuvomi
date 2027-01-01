@@ -145,6 +145,27 @@ test('GET /api/preflight liefert die Allowlist-Werte und von Secrets nur die Nam
   }
 });
 
+test('ein Rerun belegt beide Home-Assistant-Adressen aus der bestehenden .env vor', async () => {
+  // Ohne Allowlist-Eintrag kaeme der Wert nie beim Wizard an: das Feld startete
+  // leer, und wer im zweiten Lauf etwas anderes aenderte, sah seine
+  // Home-Assistant-Anmeldung auf der Pruefseite als "nicht eingerichtet".
+  const dir = tempDir('yuvomi-rerun-ha-');
+  try {
+    writeFileSync(join(dir, '.env'), envText
+      + 'HOMEASSISTANT_URL=https://ha.example.test\nHOMEASSISTANT_INTERNAL_URL=http://homeassistant:8123\n');
+    await withServer(dir, async (/** @type {string} */ base) => {
+      const d = await (await fetch(`${base}/api/preflight`)).json();
+      assert.equal(d.rerunValues?.HOMEASSISTANT_URL, 'https://ha.example.test');
+      assert.equal(d.rerunValues.HOMEASSISTANT_INTERNAL_URL, 'http://homeassistant:8123');
+      const fields = /** @type {Record<string, unknown>} */ (prefillPlan(d.rerunValues, d.keptSecrets).fields);
+      assert.equal(fields['ha-url'], 'https://ha.example.test');
+      assert.equal(fields['ha-internal-url'], 'http://homeassistant:8123');
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('GET /api/preflight ohne .env liefert leere Rerun-Felder', async () => {
   const dir = tempDir('oikos-rerun-');
   try {
@@ -406,7 +427,7 @@ test('ein unverändert übernommener Teil-SMTP-Abschnitt wird nicht auf Vollstä
 
 test('ein unverändert übernommenes Kalender-Paar wird beim Rerun nicht blockiert', () => {
   // Nur APPLE_USERNAME in der .env, das App-Passwort steht in der App
-  // (sync_config; server/services/apple-calendar.js getCredentials() löst
+  // (sync_config; server/services/apple-credentials.js appleCredentials() löst
   // URL, Nutzer und Passwort einzeln auf). keptSecrets kennt nur .env-Secrets,
   // die Paarprüfung hielt einen unveränderten Rerun an calendar.errApplePair fest.
   const cal = handler('cal-next');

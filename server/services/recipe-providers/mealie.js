@@ -16,9 +16,10 @@
  *               server/utils/ssrf.js, ./categorize.js
  */
 import { categorizeIngredient } from './categorize.js';
-import { markupToText, servingsFrom } from './markup-text.js';
+import { markupToText, numberedSteps, servingsFrom } from './markup-text.js';
 import { safeRequest } from '../../utils/http.js';
 import { createGuardedLookup } from '../../utils/ssrf.js';
+import { MAX_NUTRIENT } from '../health-fields.js';
 // Opt-in RECIPE_PROVIDER_ALLOW_PRIVATE_NETWORK: eine Stelle fuer beide Adapter
 // und die Route, damit der Schalter in der Fehlermeldung derselbe ist wie hier.
 import { isPrivateNetworkAllowed, isPrivateNetworkRefusal } from './private-network.js';
@@ -83,39 +84,63 @@ function formatQuantity(quantity, unit) {
  * Mealies recipeIngredient-Objekt (quantity/unit/food getrennt) auf das flache
  * name/quantity/category-Schema von recipe_ingredients abbilden. Ohne verknüpftes
  * food (freie Texteingabe in Mealie) übernimmt display/originalText die komplette
- * Zeile als Name, Menge bleibt leer - sie steckt dann schon im Text. Nur intern
- * gebraucht (innerhalb getRecipe()), kein anderes Modul importiert diese Funktion.
+ * Zeile als Name, Menge bleibt leer - sie steckt dann schon im Text. Zeigt die
+ * Zutat auf ein anderes Rezept (food null, referencedRecipe gesetzt), hielte
+ * display nur Menge und Einheit ("500 Gramm"); der Name kommt dann aus dem
+ * Rezept (#2823). Die Notiz der Zeile ("red, small") steht in Klammern hinter
+ * dem Namen, damit sie im Rezept und auf der Einkaufsliste ankommt (#2875);
+ * eine Freitextzeile traegt sie schon in display. Nur intern gebraucht
+ * (innerhalb getRecipe()), kein anderes Modul importiert diese Funktion.
  */
 function flattenIngredient(ing) {
   const foodName = ing.food?.name?.trim();
-  const name = foodName || (ing.display || ing.originalText || '').trim() || '?';
-  const quantity = foodName ? formatQuantity(ing.quantity, ing.unit) : null;
-  const category = categorizeIngredient({ labelName: ing.food?.label?.name, foodName });
-  return { name, quantity, category };
+  const linkedName = foodName || ing.referencedRecipe?.name?.trim();
+  const note = typeof ing.note === 'string' ? ing.note.trim() : '';
+  const name = linkedName
+    ? (note ? `${linkedName} (${note})` : linkedName)
+    : (ing.display || ing.originalText || '').trim() || '?';
+  const quantity = linkedName ? formatQuantity(ing.quantity, ing.unit) : null;
+  const label = ing.food?.label?.name?.trim();
+  const category = categorizeIngredient({ labelName: label, foodName: linkedName });
+  // Die Gruppe nennt Mealie nur an ihrer ersten Zutat (#2822); so bleibt es auch hier.
+  const groupTitle = typeof ing.title === 'string' ? ing.title.trim() : '';
+  // `label` geht mit: ob es eine Kategorie des Haushalts nennt, entscheidet der Sync.
+  return { name, quantity, category, ...(label && { label }), ...(groupTitle && { groupTitle }) };
 }
 
 /**
- * Beschreibung und Zubereitungsschritte zu einem `notes`-Text (#2363).
- * Yuvomi-Rezepte haben kein Schrittfeld; `notes` ist Klartext und wird im
- * Frontend per textContent mit white-space: pre-wrap gezeigt - Markdown (etwa
- * fette Titel) bliebe dort als Sternchen stehen, HTML als Tag (#2558). Deshalb
- * laeuft jeder Text durch markupToText(), dann: Beschreibung, eine Leerzeile,
- * je Schritt "N. Titel: Text". Leerzeilen INNERHALB eines Schritts fallen weg,
- * damit die Nummern die einzige Gliederung bleiben. Leere Schritte (auch einer,
- * der nur ein Bild war) fallen raus und zählen nicht mit; nichts von beidem
- * ergibt null wie bisher.
+ * Mealies Naehrwerte je Portion auf die acht eigenen (#1329). Mealie schickt sie
+ * als Text ohne Einheit: Energie in kcal, Natrium in mg, alles andere in g. Die
+ * Angabe gilt schon fuer EINE Portion, durch recipeServings wird nicht geteilt.
+ * Was keine blosse Zahl ist, wird nicht gedeutet, sondern bleibt leer (NULL ist
+ * nicht 0). Cholesterin, Transfette und ungesaettigte Fette haben hier keinen
+ * Platz (docs/DECISIONS.md Abschnitt 8).
+ *
+ * `null` heisst: die Quelle sagt gar nichts ueber Naehrwerte. Der Sync laesst
+ * dann den letzten bekannten Stand stehen.
+ * @param {unknown} nutrition
  */
-function composeNotes(description, instructions) {
-  const steps = (Array.isArray(instructions) ? instructions : [])
-    .map((step) => {
-      const title = markupToText(step?.title).replace(/\s+/g, ' ');
-      const text = markupToText(step?.text).replace(/\n{2,}/g, '\n');
-      return title && text ? `${title}: ${text}` : title || text;
-    })
-    .filter(Boolean)
-    .map((line, i) => `${i + 1}. ${line}`);
-  const parts = [markupToText(description), steps.join('\n')].filter(Boolean);
-  return parts.length ? parts.join('\n\n') : null;
+function nutritionFrom(nutrition) {
+  if (!nutrition || typeof nutrition !== 'object' || Array.isArray(nutrition)) return null;
+  const given = /** @type {Record<string, unknown>} */ (nutrition);
+  const amount = (/** @type {string} */ field, factor = 1) => {
+    const text = ['string', 'number'].includes(typeof given[field]) ? String(given[field]).trim() : '';
+    if (!/^\d+(\.\d+)?$/.test(text)) return null;
+    const value = Number(text) * factor;
+    return value <= MAX_NUTRIENT ? value : null;
+  };
+  // Salz = Natrium x 2,5 (Verordnung (EU) Nr. 1169/2011, Anhang I), auf zwei Stellen wie auf der Packung.
+  const salt = amount('sodiumContent', 2.5 / 1000);
+  return {
+    energy_kcal: amount('calories'),
+    fat_g: amount('fatContent'),
+    saturated_fat_g: amount('saturatedFatContent'),
+    carbs_g: amount('carbohydrateContent'),
+    sugar_g: amount('sugarContent'),
+    protein_g: amount('proteinContent'),
+    salt_g: salt === null ? null : Math.round(salt * 100) / 100,
+    fiber_g: amount('fiberContent'),
+  };
 }
 
 export class MealieAdapter {
@@ -126,8 +151,17 @@ export class MealieAdapter {
     // provider_updated_at und holt so jedes schon gespiegelte Rezept einmal neu,
     // auch wenn es sich bei Mealie nicht geaendert hat (recipe-provider-sync.js,
     // syncStamp). 2 = Zubereitungsschritte in notes (#2363), 3 = Schritte als
-    // Klartext statt Markdown/HTML und Portionen aus recipeServings (#2558).
-    this.mirrorFormat = 3;
+    // Klartext statt Markdown/HTML und Portionen aus recipeServings (#2558),
+    // 4 = Abschnitt und Schrittueberschrift in notes, Name eines verknuepften
+    // Rezepts, Zutatennotiz in Klammern (#2822, #2823, #2875), 5 = Schritte
+    // in preparation statt in notes (#1751), 6 = Label gegen die
+    // Einkaufskategorien des Haushalts (#3790), 7 = Naehrwerte je Portion (#1329),
+    // 8 = Gruppenueberschriften der Zutaten (#2822),
+    // 9 = wiederholte Gruppenueberschriften auf Folgezutaten weglassen (#4004).
+    this.mirrorFormat = 9;
+    // getRecipe() liefert je Zutat `label`; der Sync holt ein Rezept dann auch
+    // neu, wenn sich die Einkaufskategorien aendern.
+    this.matchesLabels = true;
     this.base = String(account.base_url || '').replace(/\/+$/, '');
     this.token = account.api_token;
     // `base_url` muss vom Server aus erreichbar sein (z. B. ein Docker-internes
@@ -194,17 +228,35 @@ export class MealieAdapter {
   async getRecipe(ref) {
     const res = await this.#request(`/api/recipes/${encodeURIComponent(ref)}`);
     const detail = await readJson(res);
+    let lastGroup = '';
+    const ingredients = (detail.recipeIngredient || []).map((/** @type {any} */ ing) => {
+      const flat = flattenIngredient(ing);
+      const groupTitle = typeof flat.groupTitle === 'string' ? flat.groupTitle : '';
+      if (!groupTitle) return flat;
+      // Wie lastSection in numberedSteps() (markup-text.js) beendet ein leerer
+      // Titel die Gruppe nicht. Anders als dort zaehlen auch Gross-/Klein-
+      // schreibung und Leerzeichenfolgen nicht als neue Gruppe (#4004).
+      const groupKey = groupTitle.replace(/\s+/g, ' ').toLowerCase();
+      if (groupKey === lastGroup) {
+        delete flat.groupTitle;
+        return flat;
+      }
+      lastGroup = groupKey;
+      return flat;
+    });
     return {
       id: detail.id,
       updatedAt: detail.updatedAt,
       slug: detail.slug,
       title: detail.name,
-      notes: composeNotes(detail.description, detail.recipeInstructions),
+      notes: markupToText(detail.description) || null,
+      preparation: numberedSteps(detail.recipeInstructions),
       hasImage: Boolean(detail.image),
       // Mealie 1.x+: recipeServings (Zahl, 0 = keine Angabe). recipeYield ist
       // freier Text ("1 Laib") und bewusst KEINE Quelle fuer Portionen.
       servings: servingsFrom(detail.recipeServings),
-      ingredients: (detail.recipeIngredient || []).map(flattenIngredient),
+      nutrition: nutritionFrom(detail.nutrition),
+      ingredients,
     };
   }
 

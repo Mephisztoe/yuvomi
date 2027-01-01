@@ -10,9 +10,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { keySetDiff, foreignReferenceVariants } from './i18n-plural-keys.js';
+import { appSources } from './app-sources.js';
+import { routerSource } from './page-files.js';
 
 const LOCALES_DIR = new URL('../public/locales/', import.meta.url);
-const I18N_PATH = new URL('../public/i18n.js', import.meta.url);
+const I18N_PATH = new URL('../public/i18n.ts', import.meta.url);
 const REFERENCE = 'de';
 
 /**
@@ -225,16 +227,7 @@ test('jeder statisch geschriebene t()-Schlüssel steht auch in der Referenz-Loca
   // (`t(\`settings.oidcLinkError_${err}\`)`) lassen sich hier nicht auflösen;
   // sie zu erraten hieße, Rauschen zu melden, und ein Guard, der Rauschen
   // meldet, wird abgeschaltet statt befolgt.
-  const files = [];
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === 'vendor' || entry.name === 'locales') continue;
-      const child = new URL(`${entry.name}${entry.isDirectory() ? '/' : ''}`, dir);
-      if (entry.isDirectory()) walk(child);
-      else if (entry.name.endsWith('.js')) files.push(child);
-    }
-  };
-  walk(new URL('../public/', import.meta.url));
+  const files = appSources().map((file) => new URL(`../public/${file}`, import.meta.url));
 
   const offenders = [];
   for (const file of files) {
@@ -580,8 +573,23 @@ test('jede Gedankenstrich-Ausnahme trifft einen Wert, der den Strich wirklich tr
   }
 });
 
+// Ein leerer Wert steht als leere Beschriftung in der Oberflaeche; Schluessel und
+// Platzhalter stimmen dabei. Die eine Ausnahme ist ein Zusatz, den nur manche Sprachen
+// haben (timeSuffix: "Uhr") - in de, der Referenz und Rueckfall-Locale, steht er. Ein
+// Wert, der kein Text ist (null, Zahl, Liste), zeichnete sich als "null" oder "3".
+test('jeder Locale-Wert ist Text und nicht leer', () => {
+  const hits = [];
+  for (const locale of LOCALES) {
+    for (const [key, value] of flatten(JSON.parse(readLocale(locale)))) {
+      const mayBeEmpty = key === 'calendar.timeSuffix' && locale !== 'de';
+      if (typeof value !== 'string' || (!mayBeEmpty && !value.trim())) hits.push(`${locale}: ${key}`);
+    }
+  }
+  assert.deepEqual(hits, []);
+});
+
 // Kein Locale-Wert traegt HTML. Die Aufrufer setzen t() als Text (textContent,
-// esc() in settingRowHtml); ein Tag in der Uebersetzung steht dann woertlich da.
+// Bindung in settingRowTemplate); ein Tag in der Uebersetzung steht dann woertlich da.
 // Gefunden 25.10.2026: der Apple-Passworthinweis zeigte "<strong>appleid...</strong>"
 // in allen 27 Sprachen. Hervorhebung gehoert ins Markup des Aufrufers, nie in die Locale.
 test('kein Locale-Wert traegt ein HTML-Tag', () => {
@@ -695,9 +703,7 @@ test('die Liste der Sprachen ohne Lateinschrift deckt sich mit dem Bestand', () 
 test('kein String im Frontend-JS traegt einen Gedankenstrich', async () => {
   const { withoutCommentsKeepingLines } = await import('./source-text.js');
   const root = new URL('../public/', import.meta.url);
-  const files = readdirSync(root, { recursive: true })
-    .filter((f) => f.endsWith('.js') && !f.startsWith('vendor/'));
-  assert.ok(files.length > 100, `zu wenige Dateien gelesen: ${files.length}`);
+  const files = appSources();
   const hits = [];
   for (const file of files) {
     const code = withoutCommentsKeepingLines(readFileSync(new URL(file, root), 'utf8'));
@@ -993,7 +999,7 @@ test('der Aufklapper fuer weitere Felder heisst ueberall gleich (Critique R21, D
     assert.equal(reference.has(key), false, `${key} ist ein zweites Wort fuer "Weitere Angaben"`);
   }
   assert.equal(reference.get('modal.moreDetails'), 'Weitere Angaben');
-  const modal = readFileSync(new URL('../public/components/modal.js', import.meta.url), 'utf8');
+  const modal = readFileSync(new URL('../public/components/modal/advanced-section.ts', import.meta.url), 'utf8');
   assert.match(modal, /label \?\? t\('modal\.moreDetails'\)/, 'der Baustein nennt sich selbst "Weitere Angaben"');
 });
 
@@ -1131,9 +1137,18 @@ test('getWeekStart/setWeekStart: haushaltsweiter Wochenstart fuer Komponenten (#
     else delete globalThis.localStorage;
   }
   const { withoutCommentsKeepingLines } = await import('./source-text.js');
-  const router = withoutCommentsKeepingLines(readFileSync(new URL('../public/router.js', import.meta.url), 'utf8'));
+  const router = withoutCommentsKeepingLines(routerSource());
   const apply = router.slice(router.indexOf('function applyStartPreferences('), router.indexOf('async function syncThirdPartyModules('));
   assert.match(apply, /setWeekStart\(res\.data\.week_start\)/, 'der Router spiegelt week_start beim Start');
-  const settings = withoutCommentsKeepingLines(readFileSync(new URL('../public/settings/pages/modules-calendar.js', import.meta.url), 'utf8'));
+  const settings = withoutCommentsKeepingLines(readFileSync(new URL('../public/settings/pages/modules-calendar/events.ts', import.meta.url), 'utf8'));
   assert.match(settings, /savePreferences\(\{ week_start: value \}\);\s*setWeekStart\(value\);/, 'die Einstellung spiegelt nach dem Speichern');
+});
+
+test('the question before reactivating an account names passkeys in every locale (#3782)', () => {
+  for (const file of readdirSync(LOCALES_DIR).filter((name) => name.endsWith('.json'))) {
+    const words = JSON.parse(readFileSync(new URL(file, LOCALES_DIR), 'utf8'));
+    // The word as the passkey settings use it; inflected languages share its first letters.
+    const word = words.passkeys.title.replace(/^Mga /, '').slice(0, 4).toLowerCase();
+    assert.ok(words.settings.reactivateMemberConfirmDetail.toLowerCase().includes(word), `${file}: ${word}`);
+  }
 });

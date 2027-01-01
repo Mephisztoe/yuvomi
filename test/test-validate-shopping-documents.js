@@ -1,7 +1,7 @@
 /**
  * Test: request validation in shopping, documents, Google Drive storage and
  *       the DMS (#2810, phase 2 section E, group 8)
- * Purpose: server/routes/shopping.js (28 routes), documents.js (17),
+ * Purpose: server/routes/shopping/ (28 routes), documents.js (17),
  *          document-storage-google-drive.js (4) and dms.js (8) check every
  *          request against the schema of its operation in the OpenAPI
  *          document (`validateRequest()` in every route) before the handler
@@ -10,11 +10,11 @@
  *          the routers, the central error handler;
  *          test/shopping-documents-app.js):
  *            - THE OWN CALLERS: the requests public/pages/shopping.js,
- *              components/category-manager.js, utils/kitchen-transfer.js,
- *              pages/pantry.js, pages/documents.js (after its switch to
- *              numeric folder and account ids), components/document-attach.js,
- *              pages/housekeeping.js, settings/pages/documents-storage.js and
- *              documents-dms.js send pass, ids as numbers and as legacy digit
+ *              components/category-manager/index.ts, utils/kitchen-transfer.ts,
+ *              pages/pantry/, pages/documents.js (after its switch to
+ *              numeric folder and account ids), components/document-attach.ts,
+ *              pages/housekeeping.js, settings/pages/documents-storage.ts and
+ *              documents-dms.ts send pass, ids as numbers and as legacy digit
  *              text, an upload as a base64 data URL, a real OAuth callback;
  *            - REFUSED: garbage per field is a 400 with `reason: 'validation'`
  *              and `fields`: a path id that is not plain decimal digits
@@ -50,10 +50,10 @@ for (const key of ['DOCUMENT_STORAGE_LOCAL_PATH', 'WEBDAV_URL', 'WEBDAV_USERNAME
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { createShoppingDocumentsApp } from './shopping-documents-app.js';
 import { assertArrayLimit } from './array-limit-cases.js';
 import { MAX_SHOPPING_ITEMS, MAX_ORDER_ROWS } from '../server/openapi/array-limits.js';
+import { pageSource } from './page-files.js';
 
 const dbmod = await import('../server/db.js');
 const { buildOpenApiSpec } = await import('../server/openapi.js');
@@ -222,6 +222,12 @@ test('shopping: the page, the category manager, the kitchen transfers and the pa
   assertPassed(await call('PATCH', '/shopping/categories/reorder', { json: { order: ids.map(String) } }), 'category order, legacy text');
   assertPassed(await call('PUT', `/shopping/stores/${store.body.data.id}`, { json: { name: 'Markt Süd' } }), 'shop rename');
   assertPassed(await call('DELETE', `/shopping/stores/${store.body.data.id}`), 'shop removed');
+  const usual = await call('POST', '/shopping/usual-ingredients', { json: { name: 'Salz' } });
+  assertPassed(usual, 'usual ingredient create');
+  assertPassed(await call('GET', '/shopping/usual-ingredients'), 'usual ingredient list');
+  assertPassed(await call('POST', `/shopping/${list}/import-meal-plan`, { json: { from: '2026-01-05', to: '2026-01-11', preview: true, include: ['Salz'] } }), 'meal-plan import include');
+  assertPassed(await call('DELETE', `/shopping/usual-ingredients/${usual.body.data.id}`), 'usual ingredient remove');
+  assertRefused(await call('POST', '/shopping/usual-ingredients', { json: { name: 5 } }), 'body/name', 'type', 'usual ingredient name type');
 });
 
 test('documents: the upload dialog, the attachment component, the folder tree and the edit dialog pass', async () => {
@@ -239,7 +245,7 @@ test('documents: the upload dialog, the attachment component, the folder tree an
   const created = await call('POST', '/documents', { json: { ...payload, original_name: 'vertrag.txt', content_data: TEXT_FILE } });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const doc = created.body.data.id;
-  // components/document-attach.js and pages/housekeeping.js.
+  // components/document-attach.ts and pages/housekeeping.js.
   assertPassed(await call('POST', '/documents', { json: {
     name: 'Beleg', description: '', category: 'finance', visibility: 'family', status: 'active', allowed_member_ids: [],
     original_name: 'beleg.txt', content_data: TEXT_FILE, folder_key: 'budget', folder_name: 'Budget',
@@ -267,7 +273,7 @@ test('documents: the upload dialog, the attachment component, the folder tree an
 });
 
 test('storage settings, Google Drive and the DMS: the settings pages and the link dialog pass', async () => {
-  // settings/pages/documents-storage.js: empty text clears, the selector alone.
+  // settings/pages/documents-storage.ts: empty text clears, the selector alone.
   assertPassed(await call('PUT', '/documents/storage/config', { json: { enabled: false, url: '', username: '', path: '', confirm_existing_access: true } }), 'WebDAV form');
   assertPassed(await call('PUT', '/documents/storage/config', { json: { selected_upload_backend: 'local' } }), 'selector');
   assertPassed(await call('POST', '/documents/storage/test', { json: { enabled: true, url: 'https://dav.invalid/', username: 'u', password: 'p', path: 'docs' } }), 'WebDAV test');
@@ -280,7 +286,7 @@ test('storage settings, Google Drive and the DMS: the settings pages and the lin
 
   _setAdapterFactory(() => FAKE_ADAPTER);
   try {
-    // settings/pages/documents-dms.js.
+    // settings/pages/documents-dms.ts.
     const papra = await call('POST', '/documents/dms/accounts', { json: { provider: 'papra', name: 'Papra', base_url: 'https://papra.test', api_token: 't', org_id: 'org' } });
     assert.equal(papra.status, 201, JSON.stringify(papra.body));
     assertPassed(await call('POST', '/documents/dms/accounts', { json: { name: 'Ohne Anbieter', base_url: 'https://pl.test', api_token: 't' } }), 'without provider');
@@ -560,7 +566,7 @@ test('the own callers: both document PUTs of the page send every required field 
   /** @type {string[]} */
   const required = spec.paths['/api/v1/documents/{id}'].put.requestBody.content['application/json'].schema.required;
   assert.deepEqual(required, ['allowed_member_ids']);
-  const calls = documentPuts(readFileSync(new URL('../public/pages/documents.js', import.meta.url), 'utf8'));
+  const calls = documentPuts(pageSource('documents'));
   // moveSelected() and saveDocument().
   assert.equal(calls.length, 2, `the document PUTs found ${JSON.stringify(calls)}`);
   for (const found of calls) {

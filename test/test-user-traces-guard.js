@@ -20,7 +20,8 @@
  *             `deactivated`, und keine Tabelle ausserhalb der privaten verliert
  *             dabei eine Zeile. Eine NEUE Spalte faellt ohne Zutun hierher.
  *          5. Die Spalte `users.deactivated_at` wird unter server/ nur an den
- *             Stellen geschrieben und gelesen, die hier stehen. Eine zweite
+ *             benannten Stellen geschrieben und gelesen (Lint-Regel
+ *             ACCOUNT-ACTIVE, F16; nicht mehr hier). Eine zweite
  *             Fassung von "ist dieses Konto aktiv" waere genau die zweite
  *             Wahrheit, gegen die das Praedikat gebaut ist.
  *          6. Das Entfernen laeuft in EINER Transaktion - insbesondere enden
@@ -37,16 +38,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-import { withoutCommentsKeepingLines } from './source-text.js';
-
 process.env.DB_PATH = ':memory:';
 process.env.SESSION_SECRET = 'user-traces-guard-test-secret-32chars';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const db = (await import('../server/db.js')).get();
 const {
   PRIVATE_USER_COLUMNS, FEED_TOKEN_COLUMNS, RemovalRefused, removeUser, userReferenceColumns, userTraces,
@@ -157,6 +151,133 @@ test('keine RESTRICT- oder NO-ACTION-Spalte ist privat', () => {
   }
 });
 
+/**
+ * Every column on `users(id)` that counts as a TRACE. A new column is red until
+ * it stands here or in PRIVATE_USER_COLUMNS: `user_availability.user_id` was in
+ * neither, and an account with nothing but a status could no longer be deleted
+ * (#3745). Kept as a list of names, one decision per line.
+ */
+const SHARED_USER_COLUMNS = new Set([
+  'api_tokens.created_by',
+  'birthdays.created_by',
+  'budget_accounts.created_by',
+  'budget_entries.created_by',
+  'budget_entries.owner_id',
+  'budget_entry_attachments.created_by',
+  'budget_entry_responsibles.user_id',
+  'budget_loan_payments.created_by',
+  'budget_loans.created_by',
+  'budget_loans.owner_id',
+  'budget_series_responsibles.user_id',
+  'budget_subscriptions.created_by',
+  'budget_subscriptions.owner_id',
+  'birthday_people.user_id',
+  'calendar_events.assigned_to',
+  'calendar_events.created_by',
+  'comments.user_id',
+  'display_accounts.created_by',
+  'event_assignments.user_id',
+  'expense_activity.actor_id',
+  'expense_attachments.created_by',
+  'expense_comments.user_id',
+  'expense_group_members.invited_by',
+  'expense_groups.created_by',
+  'expense_ledger_entries.counterparty_id',
+  'expense_ledger_entries.created_by',
+  'expense_ledger_entries.user_id',
+  'expense_splits.user_id',
+  'expenses.created_by',
+  'expenses.payer_id',
+  'family_document_folders.created_by',
+  'family_documents.created_by',
+  'family_documents.subject_user_id',
+  'health_fasting_settings.safety_acknowledged_by',
+  'health_fasts.created_by',
+  'health_fasts.updated_by',
+  'health_nutrition_entries.created_by',
+  'health_prevention_records.created_by',
+  'housekeeping_decay_tasks.created_by',
+  'housekeeping_maintenance_log.created_by',
+  'housekeeping_supply_requests.created_by',
+  'housekeeping_work_sessions.created_by',
+  'ics_subscriptions.created_by',
+  'inventory_item_dates.created_by',
+  'inventory_item_documents.created_by',
+  'inventory_item_entries.created_by',
+  'inventory_item_service_log.created_by',
+  'inventory_items.created_by',
+  'invites.created_by',
+  'local_calendars.created_by',
+  'meal_recurrence_exceptions.created_by',
+  'meal_recurrence_templates.cook_user_id',
+  'meal_recurrence_templates.created_by',
+  'meals.cook_user_id',
+  'meals.created_by',
+  'note_categories.created_by',
+  'note_category_assignments.assigned_by',
+  'notes.created_by',
+  'outlook_accounts.owner_user_id',
+  'pantry_items.created_by',
+  'pantry_product_matches.confirmed_by',
+  'pantry_products.created_by',
+  'paperless_view_folders.created_by',
+  'quick_links.created_by',
+  'recipe_provider_accounts.created_by',
+  'recipes.created_by',
+  'recurring_expenses.created_by',
+  'recurring_expenses.payer_id',
+  'reward_allowances.created_by',
+  'reward_catalog.created_by',
+  'reward_ledger.created_by',
+  'reward_ledger.user_id',
+  'reward_money_accounts.created_by',
+  'reward_redemptions.decided_by',
+  'reward_redemptions.requested_by',
+  'reward_redemptions.user_id',
+  'schedule_custom_fields.created_by',
+  'schedule_extra_shifts.created_by',
+  'schedule_shift_types.created_by',
+  'settlement_entries.from_user_id',
+  'settlement_entries.to_user_id',
+  'settlements.created_by',
+  'settlements.payee_id',
+  'settlements.payer_id',
+  'shopping_lists.created_by',
+  'shopping_stores.created_by',
+  'shopping_usual_ingredients.created_by',
+  'split_expense_guest_users.created_by',
+  'task_assignments.user_id',
+  'task_comments.user_id',
+  'task_completions.done_by_user_id',
+  'task_completions.user_id',
+  'task_documents.created_by',
+  'task_rotation_pool.user_id',
+  'task_templates.created_by',
+  'tasks.assigned_to',
+  'tasks.created_by',
+  'tasks.rotation_last_user',
+  'waste_one_off_pickups.created_by',
+  'waste_schedules.created_by',
+  'waste_sources.created_by',
+  'waste_types.created_by',
+]);
+
+test('every column on users has a decision: private or a trace', () => {
+  const undecided = COLUMNS.filter((col) => !PRIVATE_USER_COLUMNS.has(col.key) && !SHARED_USER_COLUMNS.has(col.key))
+    .map((col) => `${col.key} (${col.onDelete})`);
+  assert.deepEqual(undecided, [],
+    'new column on users(id): data of the account alone goes into PRIVATE_USER_COLUMNS (server/services/user-removal.js), everything else into SHARED_USER_COLUMNS here');
+  assert.deepEqual([...SHARED_USER_COLUMNS].filter((key) => !KEYS.has(key)), [], 'entry without a column - remove it');
+  assert.deepEqual([...SHARED_USER_COLUMNS].filter((key) => PRIVATE_USER_COLUMNS.has(key)), [], 'a column is private or a trace, not both');
+});
+
+test('an account with only an availability status is deleted, the status goes with it', () => {
+  const id = addUser('Nur Status');
+  db.prepare("INSERT INTO user_availability (user_id, state, expires_at) VALUES (?, 'busy', '2999-01-01T00:00:00Z')").run(id);
+  assert.equal(removeUser(db, id).outcome, 'deleted');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_availability WHERE user_id = ?').get(id).n, 0);
+});
+
 test('was als geteilt gilt, obwohl es naheliegt, es privat zu nennen', () => {
   // Diese Abgrenzung ist eine Entscheidung, kein Versehen (#1381). Wer eine
   // davon nach PRIVATE_USER_COLUMNS verschiebt, loescht beim Entfernen eines
@@ -182,7 +303,8 @@ test('ein Konto mit je einer Zeile in JEDER privaten Spalte wird geloescht', () 
     for (const col of COLUMNS.filter((c) => c.private)) insertRow(col.table, col.column, id);
   });
   for (const col of COLUMNS.filter((c) => c.private)) {
-    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM "${col.table}" WHERE "${col.column}" = ?`).get(id).n, 1,
+    // Mindestens eine: eine Teilnahme an den Praemien legt ueber ihren Trigger auch einen Zaehler an (#3982).
+    assert.ok(db.prepare(`SELECT COUNT(*) AS n FROM "${col.table}" WHERE "${col.column}" = ?`).get(id).n >= 1,
       `Vorbedingung: ${col.key} hat eine Zeile`);
   }
   assert.deepEqual(userTraces(db, id), [], 'private Zeilen sind keine Spur');
@@ -264,11 +386,7 @@ function recording(database) {
           });
         };
       }
-      if (prop === 'transaction') {
-        // Die Transaktion der ECHTEN Verbindung, mit dem Proxy als Empfaenger
-        // der Aufrufe darin.
-        return (fn) => target.transaction(fn);
-      }
+      // exec und inTransaction (withTx) gehen an die ECHTE Verbindung.
       const value = target[prop];
       return typeof value === 'function' ? value.bind(target) : value;
     },
@@ -354,6 +472,7 @@ const SECRET_COLUMNS = {
   'users.cycle_feed_token': 'ended: auf NULL gesetzt',
   'users.schedule_feed_token': 'ended: auf NULL gesetzt',
   'users.waste_feed_token': 'ended: auf NULL gesetzt',
+  'users.meal_feed_token': 'ended: auf NULL gesetzt',
   'api_tokens.token_hash': 'ended: revoked_at fuer Subjekt UND Aussteller',
   'api_tokens.token_prefix': 'no-secret: Anzeigehilfe zum Token darueber',
   'password_resets.token_hash': 'ended: geloescht',
@@ -371,7 +490,10 @@ const SECRET_COLUMNS = {
   'outlook_accounts.token_expiry': 'no-secret: Ablaufzeit',
   'caldav_accounts.password': 'household: Zugang zu einem fremden Kalenderdienst',
   'carddav_accounts.password': 'household: Zugang zu einem fremden Adressbuchdienst',
+  'health_feed_state.secret': 'household: seals the cursors of the health change feed; opens nothing without a session or token',
   'dms_accounts.api_token': 'household: Zugang zu einem fremden Dokumentendienst',
+  'paperless_live_settings.token_mode': 'no-secret: selects shared or personal authentication for a household connection',
+  'paperless_user_tokens.api_token': 'ended: personal DMS credentials are deleted on deactivation and cascade on deletion',
   'recipe_provider_accounts.api_token': 'household: Zugang zu einem fremden Rezeptdienst',
   'google_calendar_selection.sync_token': 'no-secret: Fortschrittsmarke des Abgleichs',
 };
@@ -443,60 +565,5 @@ test('was beim Deaktivieren als "ended" gilt, ist danach wirklich weg', () => {
     'das gekoppelte Geraet eines Tabletts bleibt');
 });
 
-// --------------------------------------------------------------------------
-// 5: die Spalte hat genau ein Zuhause
-// --------------------------------------------------------------------------
-
-/**
- * Wo `deactivated_at` unter server/ stehen darf. Die ersten vier schreiben oder
- * lesen die Spalte selbst; die Eintraege mit Zahl nennen nur den NAMEN des
- * API-Felds, und die Zahl haelt fest, dass dort nichts dazukommt.
- */
-const COLUMN_HOMES = new Map([
-  ['server/services/account-state.js', null],
-  ['server/services/user-removal.js', null],
-  ['server/db.js', null],
-  ['server/db-schema-test.js', null],
-  // publicUser(): `deactivated_at: row.deactivated_at ?? null` - das Feld der Antwort.
-  ['server/auth.js', 2],
-  // Die Beschreibung desselben Felds an GET /auth/users.
-  ['server/openapi/paths/auth.js', 1],
-  // Dasselbe Feld im Schema `User`.
-  ['server/openapi/schemas.js', 1],
-]);
-
-function sourceFiles(dir) {
-  const out = [];
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry);
-    if (statSync(full).isDirectory()) out.push(...sourceFiles(full));
-    // .ts too: phase 2 puts server code in TypeScript (server/authorize/, server/table-owners.ts).
-    else if (/\.(js|mjs|cjs|ts)$/.test(entry)) out.push(full);
-  }
-  return out;
-}
-
-test('users.deactivated_at wird unter server/ nur an den benannten Stellen geschrieben', () => {
-  const seen = new Map();
-  for (const file of sourceFiles(join(ROOT, 'server'))) {
-    const rel = relative(ROOT, file).split(sep).join('/');
-    const code = withoutCommentsKeepingLines(readFileSync(file, 'utf8'));
-    const hits = code.match(/deactivated_at/g)?.length ?? 0;
-    if (hits) seen.set(rel, hits);
-  }
-  for (const [file, hits] of seen) {
-    assert.ok(COLUMN_HOMES.has(file),
-      `${file} nennt deactivated_at (${hits}x). Die Frage "ist dieses Konto aktiv" stellt activeAccountSql() `
-      + 'aus server/services/account-state.js (weitergereicht von household-members.js) - nicht eine eigene Bedingung.');
-    const allowed = COLUMN_HOMES.get(file);
-    if (allowed !== null) assert.equal(hits, allowed, `${file}: erwartet ${allowed} Nennung(en) des Feldnamens, gefunden ${hits}`);
-  }
-  for (const file of COLUMN_HOMES.keys()) {
-    assert.ok(seen.has(file), `${file} steht in COLUMN_HOMES, nennt die Spalte aber nicht mehr - Eintrag entfernen`);
-  }
-});
-
-test('Selbsttest: der Schnitt liest Code, keine Kommentare', () => {
-  const code = withoutCommentsKeepingLines('// deactivated_at\nconst a = "deactivated_at"; /* deactivated_at */\n');
-  assert.equal(code.match(/deactivated_at/g).length, 1);
-});
+// 5: die Spalte hat genau ein Zuhause - haelt die Lint-Regel ACCOUNT-ACTIVE (F16), die
+// Antwortfelder stehen mit Grund in lint-baseline-reasons.json.

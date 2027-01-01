@@ -23,12 +23,15 @@ the guarantees are what did not change:
    an exact version in `package.json` and `package-lock.json` (`.npmrc` sets `save-exact`),
    listed in `IMPORTED_PACKAGES` in `test/test-vendor-policy.js`, and its license appears in
    the generated `dist/THIRD-PARTY-NOTICES.txt`. Open an issue before adding one: it ends up
-   in every household's browser. The four hand copies under `public/vendor/` (PDF.js,
-   SortableJS, libphonenumber) and `public/lucide.min.js` stay until phase 4 of the
-   architecture roadmap moves them.
+   in every household's browser. A package whose files need an address of their own (PDF.js
+   starts its worker by URL, the Lucide icons are a classic script) is copied by the build instead of bundled: `PACKAGE_COPIES` in
+   `scripts/build/static-files.ts`, listed in `COPIED_PACKAGES` in the same test, with the
+   same pin and the same notices.
 4. **Markup is the DOM.** Pages build their markup with `insertAdjacentHTML`,
-   `replaceChildren()` and the DOM API, and user data goes through `esc()`. No virtual DOM, no
-   component framework, no `innerHTML` assignment.
+   `replaceChildren()` and the DOM API, and user data goes through `esc()`; a page or component may
+   instead draw with lit-html templates, which bind values without a markup string
+   ([docs/frontend-templates.md](docs/frontend-templates.md)). No virtual DOM, no component
+   framework, no `innerHTML` assignment.
 5. **The build is reproducible.** `npm run build` (Vite 8) turns `public/` into `dist/`, the
    same source gives the same bytes (checked on every pull request), and every release ships
    two attested artifacts, the container image and the `dist` tarball, so anyone can rebuild
@@ -52,7 +55,8 @@ Backend dependencies are evaluated case-by-case but must remain minimal. When in
 
 ### Prerequisites
 
-- Node.js 24.12 or newer (the database driver needs Node-API 10; `engines.node` in `package.json` is the single source)
+- Node.js 24.12 or a later 24.x, or 26 and newer (not 25; the database driver needs Node-API 10;
+  `engines.node` in `package.json` is the single source)
 - Git
 
 ### Getting started
@@ -147,9 +151,10 @@ signal is ignored). The steps come
 from the `test` script itself, so a new suite is still registered there
 and nowhere else. Because suites run side by side, a suite takes a free port
 (`listen(0, '127.0.0.1')`) and a temp path of its own (`freshTestDbPath()`, `mkdtemp`), never a
-fixed one. CI runs the same runner with `--jobs 4` in the `Tests` job and uploads the step logs
-as an artifact when a step is red; next to it runs one browser suite, `test:fasting-browser`, as a
-job of its own.
+fixed one. CI runs the same runner with `--jobs 4`, split into parts with
+`--shard 1/2` and `--shard 2/2` (the steps are dealt out in turn; one job per part), and uploads the step logs
+as an artifact when a step is red; the `Tests` job is green only when every part is; next to it run `test:fasting-browser` and the renderer browser suites, each as a job of its own,
+and the page golden master (`test:page-golden`) as another, split into parts that run in parallel.
 
 On Windows, check the repository out with LF line endings: Git for Windows turns them
 into CRLF by default, and the guards that read docs and locale files byte for byte then
@@ -165,9 +170,12 @@ up there, and the `/bin/sh` and process group parts of `test:restore-swap` and
 
 ### Type checking
 
-`npm run typecheck` runs `tsc --build` over three projects (`server/` with `scripts/`,
-`tools/` and `.github/scripts/`, `public/`, `test/`; the solution file is `tsconfig.json`) with `strict`, `checkJs`,
-`erasableSyntaxOnly` and `verbatimModuleSyntax`, and compares the diagnostics with
+`npm run typecheck` runs `tsc --build` over five projects (`server/` with `scripts/`,
+`tools/` and `.github/scripts/`, `public/`, its classic scripts in `public/tsconfig.classic.json`, its service
+worker in `public/tsconfig.sw.json`, `test/`; the solution file is `tsconfig.json`) with `strict`, `checkJs`,
+`erasableSyntaxOnly` and `verbatimModuleSyntax` (the last two not in the two script projects, which
+hold plain JS). `public/tsconfig.json` has `allowJs` off instead of `checkJs`: app code is TypeScript, and
+`test:static-copy-list` lists the eleven `.js` files that stay. The check compares the diagnostics with
 `tsc-baseline.json`, one count per file and error code. The baseline only sinks: a count that
 rises or a new key fails the check, in CI as a required job. A change that fixes types runs
 `node scripts/check-tsc-baseline.ts --update`, which writes back lower counts and nothing else;
@@ -182,45 +190,108 @@ through type stripping, which is why only erasable syntax is allowed.
 1,500 lines and functions up to 200, no `innerHTML`/`outerHTML` assignment, no
 `toISOString().slice(0, 10)` as a day key (the helpers in `server/utils/timezone.js` know the
 household's zone), no catch block that answers 500 itself, no `async` function or `await` in a
-`db.transaction()` body, no manual `BEGIN`/`COMMIT`, and oxlint's `correctness` category. The
-`innerHTML` and transaction rules are hard: they have no baseline and fail at the first finding.
+`withTx()` body, no call of a `transaction` method under `server/` (`TX-DRIVER`: the driver's
+`conn.transaction(fn)` and the old `db.transaction()` facade are gone from the server, every
+transaction is `withTx()`), no manual `BEGIN`/`COMMIT` (`withTx()` from `server/db/tx.ts` writes
+them once, for both drivers), and oxlint's `correctness` category. The `innerHTML` rule,
+`TX-DRIVER` and the two rules on a transaction body are hard: they have no baseline and fail
+at the first finding; a manual `BEGIN`/`COMMIT` (`TX-MANUAL`: `exec` or `prepare`, string or
+template literal) stands only as a listed exception with its reason in
+`lint-baseline-reasons.json` - the implementation, the instance lock and a few test instruments.
+`server/authorize/`, `server/migrations/`, `server/db/` (`backup.ts` and `restore.ts` apart),
+`server/db.js` and the read slices `server/services/*-slices.ts` stay synchronous, without
+`async`, `await` or `for await` (`SYNC-ONLY`, hard): the driver is synchronous, and every `await`
+is a yield point where another request runs between a read and its write. `db.get()` in
+`server/services/` and `server/authorize/` is a debt that only sinks (`DB-SINGLETON`): a new or
+rebuilt module takes the connection as its first parameter (`withTx(db, fn)`,
+`resolvePermissions(db, ...)`), and `db.get()` stays the facade of routes and entry points.
+Templates drawn with lit-html under `public/` have five hard rules
+(`scripts/oxlint-rules/lit-template.mjs`): no unsafe directive, `innerHTML`/`outerHTML`/`srcdoc`
+binding or facade that re-exports lit's tags (`LIT-UNSAFE`); a binding that starts a URL attribute
+goes through `safeUrl()` from `public/utils/safe-url.ts` (`LIT-URL`); no `esc()` inside a binding,
+lit escapes already (`LIT-ESC`); no second writer on an element given to `render()`
+(`LIT-CONTAINER`); and no binding where lit keeps no part (a tag or attribute name, a comment,
+`<template>`/`<textarea>`/contenteditable content), on a repeated attribute or as `value=` on
+`<input>` (`LIT-BINDING`).
 The same script runs dependency-cruiser with the layer rules in `.dependency-cruiser.mjs`: no
-import cycles; `services/`, `utils/`, `middleware/` and `mcp/` never import `routes/`; only four
-named files import `server/services/push.js`, and only that file imports `web-push`; the server
-reads nothing from `public/` but `utils/` and `locales/`; `public/` never imports `server/`.
+import cycles; `services/`, `utils/`, `middleware/`, `mcp/` and `api/` never import `routes/`; only the
+files named in the rule `push-service-importers` import `server/services/push.js`, and only that
+file imports `web-push`; the server
+imports nothing from `public/` but `public/shared/` (it reads `public/locales/` as files);
+`public/` never imports `server/`.
 The rights rules keep the visibility rules and the module verdict in `server/authorize/`:
 outside it no module imports anything but `server/authorize/index.ts`
 (`rights-only-through-authorize`, tests apart), the permission module never reaches
 `server/db.js` (`authorize-not-to-db`), and no file under `server/` outside `server/authorize/`,
-the schema (`server/db.js`, `server/db-schema-test.js`) and the API docs (`server/openapi/`)
+the schema (`server/db.js`, `server/migrations/`) and the API docs (`server/openapi/`)
 compares a module level in dot notation (`x.modules.y`) with `'none'` (`RIGHTS-MODULE`), all
-three hard; a visibility literal in SQL there (`RIGHTS-SQL`) and a visibility level compared
+three hard; a visibility or scope literal in SQL there (`RIGHTS-SQL`) and a visibility level compared
 with a string literal in JavaScript (`RIGHTS-ROW`: `row.visibility === 'all'`, also reversed,
 loose, behind `?.` or `['visibility']`, on a variable named `visibility`, a `case` of a switch on
 it, `['all', ...].includes(it)`, one side of a `||` or `??`) stand only as listed exceptions with their reason, like
 `ERROR-TEXT` below. None of them sees a level under another name, passed through a call first, compared with a
 constant or through a named list, a computed module key, a module level read into a variable first, or SQL
 assembled from pieces; review those.
+Phase 2 turned the server's text guards into pattern rules as well (F16), each hard and with
+its home as the one exception: an RRULE line through `rruleValue()` (`RRULE-LINE`), helpers that
+live once (`CASE-REASONS`, `CAL-COLOR-HOME`, `CALDAV-CLIENT`, `CALDAV-WRAP`, `DRIVER-GATE`), the
+upload limit and the Node versions from one source (`UPLOAD-LIMIT`, `NODE-VERSION`,
+`NOTE-NAME-LIMIT`), `req.authUserId` in routes (`SESSION-USERID`), SQL shapes of budget, health and
+calendar (`BOOKED-ONLY`, `PENDING-LITERAL`, `HEALTH-SCOPE`, `CAL-COLOR-GATE`, `CAL-COLOR-OWN`,
+`CAL-COLOR-READ`, `SERIES-AUTHORED`, `CAL-SELECTION`), wiring (`SYNC-WIRING`, `UPLOAD-CONTENT`,
+`SSRF-BOUND`), a trailing-run regex in document storage (`STORAGE-REDOS`) and a trimmed calendar
+name (`CAL-NAME-TRIM`); `MEMBER-ORDER` (an ORDER BY display_name) and `ACCOUNT-ACTIVE`
+(deactivated_at) stand only as listed exceptions with their reason. The comment above each rule in
+`scripts/generate-oxlint-overrides.mjs` says what it keeps and what it does not see.
+The guards that need more than one node are rules written as code under `scripts/oxlint-rules/`
+(`code: true` in `RULES`, the head of each file says what it keeps and what it does not see):
+work a restore cannot see (`FLOATING-JOB`, `GET-LATE-WRITE`, `GET-AWAIT`, over the call graph
+of `server/`), lists of people past `householdMemberSql()` (`PEOPLE-LIST`, `PEOPLE-LIST-ACTIVE`,
+the latter when the query names `activeAccountSql()`), all five only as listed exceptions with
+their reason; `TASK-STATUS` (a write of `tasks.status` without `syncTaskCompletion()` after it)
+and `CAL-UPLOAD-FLAG` (an UPDATE that makes an event a mirror without `color_modified`), hard;
+and `GERMAN-TEXT` (a German sentence or field name that goes into an API answer), hard as well.
 knip (`knip.json`) adds dead code: files no entry point reaches, exports nobody imports, an export
 under two names, packages imported but not listed and listed but not used. Its entry points are the
 server, the router and pages, the three facades, the classic scripts the HTML pages load, the two
 CLI files, scripts, tools and tests; a new file that is loaded some other way is an entry there, not
 a baseline key. An entry naming a file that no longer exists stops the run. knip skips an export
 whose JSDoc tags it `public`, `beta` or `alias`; such a tag counts like a disable comment
-(`directive/knip-tag`). In the same job zizmor
+(`directive/knip-tag`). The script also counts CSS tombstones (`css/tombstone`, one key per
+file): a comment block under `public/styles/` that only records what used to be there ("removed",
+"Hier stand", and the other words at `TOMBSTONE` in the script). Their number only sinks; say what
+a rule does, not what it replaced. A stylesheet that is split or renamed takes its tombstone keys
+along like any other key (see below): after a split the counts are divided across the files where
+the blocks land, and their sum does not rise. In the same job zizmor
 audits `.github/`; a finding that stays is listed in `.github/zizmor.yml` with its reason, per file
-and audit.
+and audit. actionlint checks the workflow syntax there as well.
+Each pattern rule (a tag such as `TX-DRIVER`, the start of its message) is an oxlint rule of its
+own, `yv/<tag in lower case>`, which `scripts/oxlint-tags.mjs` registers as ESLint's
+`no-restricted-syntax`; the baseline still keys it as `no-restricted-syntax/<TAG>`.
+`.oxlintrc.json` is generated around them: `node scripts/generate-oxlint-overrides.mjs` writes
+the `yv` plugin, the rules that hold everywhere and every override, and `--check` (in
+`test:lint-baseline`) fails when the file is stale. A new tag is three steps in that script and
+one fixture: the selectors with a message that starts with `<TAG>:`; one `RULES` entry with the
+rule name, the tag and where it holds (`on: null` everywhere, `SERVER`, or the patterns of an
+area); the files that may do it as an entry of `exceptions()` that switches the rule `off`; then a
+fixture under `test/fixtures/lint/` with a test in `test/test-lint-baseline.js` that marks the
+lines it must report, and a hard tag in `HARD` of `scripts/check-lint-baseline.ts`. An override
+names only the rules it switches, so a new tag costs its selectors plus a line or two of
+`.oxlintrc.json` per place it is on or off; the generator refuses a rule set twice for one
+pattern, two crossing settings of one rule and an `off` where the rule is not on.
 Everything else works like the type baseline: a count that rises or a new key fails, a change that
 fixes findings runs `node scripts/check-lint-baseline.ts --update`, which only lowers counts. The
 rules themselves are tested on the fixture `test/fixtures/lint/` (`npm run test:lint-baseline`).
 An `eslint-disable` or `oxlint-disable` comment counts as a finding of its own (`directive/disable`),
 so a suppression needs the same review as the finding it hides; one without a rule list or one that
-names `no-restricted-syntax` is a hard finding. A file that is renamed or split takes its keys
-along by hand: move them to the new path in `lint-baseline.json` with the same or lower counts.
+names `no-restricted-syntax` or a pattern rule (`yv/...`) is a hard finding. A file that is renamed takes
+its keys along with `node scripts/check-lint-baseline.ts --rename <old> <new>`, which moves them in
+`lint-baseline.json` and `lint-baseline-reasons.json` and never raises a count; for a file that is
+split, move them by hand to the new paths with the same or lower counts in total.
 
 The `ERROR-TEXT` rule (no text of an exception in a response, see [Backend](#backend)), the
-`RIGHTS-SQL` rule (a write, never a read) and the `RIGHTS-ROW` rule (a write filter or data
-upkeep, never a read rule) keep a list
+`RIGHTS-SQL` rule (a write, never a read), the `RIGHTS-ROW` rule (a write filter or data
+upkeep, never a read rule) and the other rules in `REASONED` of `scripts/check-lint-baseline.ts` keep a list
 of exceptions rather than a debt list: each of its baseline keys needs a reason of at least twenty
 characters under the same key in `lint-baseline-reasons.json` - why the text is our own and behind
 which gate. A reason without a baseline key fails as well, and `--update` drops the reason of a key
@@ -238,6 +309,8 @@ when the variable only goes to the log.
 `dist/sw.js` with the precache list from the build manifest, and
 `dist/THIRD-PARTY-NOTICES.txt`. `public/` stays the source and the place you edit; `dist/` is
 generated and not committed. The server serves `dist/` and refuses to start without it.
+The build stops when `NODE_ENV` is set to anything but `production`: it would leave out the
+service worker.
 
 Three things about the build are rules, each with a guard:
 
@@ -246,8 +319,9 @@ Three things about the build are rules, each with a guard:
   (see [MODULES.md](MODULES.md)); everything else ships under a hashed name and may be imported
   only from inside the app. `npm run test:module-facades` holds the list.
 - **The copy list.** A file under `public/` that no `import` reaches (a classic script in
-  `<head>`, an icon, a locale file, a hand copy under `vendor/`) is named in
-  `scripts/build/static-files.ts`, with whether the service worker precaches it and why.
+  `<head>`, an icon, a locale file) is named in `scripts/build/static-files.ts`,
+  and so is a file the build copies from an npm package (`PACKAGE_COPIES`), with whether the
+  service worker precaches it and why.
   `npm run test:static-copy-list` and `npm run test:sw-precache` fail on a file that is
   neither reached nor listed.
 - **Determinism.** Two builds of the same source give the same bytes, and the build in the
@@ -269,33 +343,53 @@ Understanding where things live helps you find the right place for your changes:
 ```
 server/
   index.js             # Express entry point, middleware chain
-  db.js                # SQLite connection + migration runner (append-only)
-  auth.js              # Session auth + user management
-  routes/              # API route handlers - one file per module
-  services/            # Business logic (calendar sync, recurrence engine)
+  db.js                # SQLite connection, encryption key, get
+  db/                  # Migration runner, baseline, transactions (withTx), backup and restore
+  migrations/          # One file per migration (append-only) plus the schema baseline
+  auth/                # Sessions, requireAuth, tokens and the auth routes (auth.js is the facade)
+  authorize/           # Rights: module verdict and row visibility, one entry index.ts
+  api/                 # validateRequest() and the formats of the schema check
+  openapi/             # The API schema, one operation per route (paths/, schemas/)
+  routes/              # API route handlers - one file per module, a folder for large ones
+  services/            # Business logic (calendar sync, recurrence engine, overview slices)
+  middleware/          # CSRF, idempotency, admin gate, central error handler
+  settings/            # The registry of server settings and their values
+  mcp/                 # The MCP server for AI clients
+  utils/               # Small helpers without business logic (time zone, HTTP client, secrets)
 public/                  # The source of the web app (what you edit)
   index.html           # SPA shell (single entry point)
-  router.js            # Client-side History API router
+  router.ts            # Client-side History API router
   api.js               # Fetch wrapper (auth, CSRF, error handling); a facade, see Build
   styles/
     tokens.css         # Design tokens - all colors, radii, shadows, fonts
+    <name>/            # The parts of a large sheet; <name>.css lists them in cascade order
   components/          # Reusable UI building blocks (modal, pickers, detail views); the Web Components among them use the yuvomi-* prefix
-  pages/               # Page modules - each exports a render() function
+  pages/               # One folder per page - its index.ts exports a render() function
+  shell/               # Navigation, module list and theme, registered by the router
+  shared/              # Code that runs in the browser and on the server (dates, currencies)
+  utils/               # Browser helpers (esc() re-exported from shared/, safeUrl(), toasts, layout)
+  settings/            # The settings leaves
   sw.js                # Service worker source; the build fills in the precache list and the release
   offline.html         # Offline fallback page (served by service worker)
   browser-too-old.html # Notice for a browser below the floor, reached by the ES5 probe browser-floor.js
 vite.config.ts         # The build (Vite 8); helpers in scripts/build/
 dist/                  # Generated by `npm run build`, served by the server, not committed
 test/                  # One test file per module (test-[module].js)
-docs/                  # Product spec, screenshots
+docs/                  # Documentation (index: docs/README.md) and the website yuvomi.cloud
+scripts/               # Build, checks, measurements, seed data and screenshots; not in the image
+tools/                 # The web installer and the Quadlet unit
+deploy/                # Caddy, Portainer, TrueNAS and Umbrel descriptors
+templates/             # The Unraid template
+modules/               # Third-party modules of a running instance, empty in the repository
+types/                 # Shared type declarations
 ```
 
 **Key patterns:**
 
 - Every API route lives in `server/routes/` and answers JSON; an error it does not expect is not caught there but reaches the central error handler (see [Backend](#backend))
-- Every frontend page is an ES module in `public/pages/` that exports `render()`
+- Every frontend page is a folder `public/pages/<name>/` whose entry `index.ts` exports `render()`
 - All design values come from `tokens.css` - never hardcode colors, radii, or shadows
-- Database migrations are appended to the `MIGRATIONS` array in `server/db.js` - never modify existing entries
+- Database migrations are appended as a new file `server/migrations/NNNN.ts` plus its line at the end of `server/migrations/index.ts` - never modify existing entries
 
 ---
 
@@ -389,7 +483,7 @@ own - a fix to an unrelated module, a refactor you needed along the way, a new
 dependency - open that separately and first. It lands in days instead of waiting
 on the review of everything around it.
 
-**On migrations.** Take the next free number in the `MIGRATIONS` array and expect
+**On migrations.** Take the next free number in `server/migrations/` and expect
 it to change. Two open PRs regularly claim the same one. The maintainer renumbers
 yours as it lands, which does not break the append-only rule: that rule protects
 migrations that have shipped, not one that is still in review.
@@ -489,14 +583,14 @@ without this repository's private tooling.
 - ES modules everywhere (`import`/`export`, never `require`)
 - Semicolons: **yes**
 - No `try/catch` around a whole route handler: Express 5 passes a rejected promise on to the central error handler. Catch only to translate an error you know into a 4xx, or to clean up
-- No dynamic code execution. Never write user data directly into an HTML string - use `esc()` from `public/utils/html.js` in template literals, or DOM API (`createElement`, `textContent`). Use `insertAdjacentHTML` to append HTML fragments, `replaceChildren()` to replace content. Direct `innerHTML` and `outerHTML` assignments are rejected by `npm run lint` (see [Linting](#linting)); `npm test` checks the same hard rules through `test:lint-baseline`.
+- No dynamic code execution. Never write user data directly into an HTML string - use `esc()` from `public/utils/html.ts` in template literals, or DOM API (`createElement`, `textContent`). Use `insertAdjacentHTML` to append HTML fragments, `replaceChildren()` to replace content. A lit-html template binds values instead and never takes `esc()` or an unsafe directive ([docs/frontend-templates.md](docs/frontend-templates.md)). Direct `innerHTML` and `outerHTML` assignments are rejected by `npm run lint` (see [Linting](#linting)); `npm test` checks the same hard rules through `test:lint-baseline`.
 - Hyphens, not dashes: write `-`, never `—` or `–`. This holds for text people read rather than execute: the READMEs, the CHANGELOG, commit messages, UI strings and locale values. `npm run test:readme-consistency` enforces it for `README.md` and `README.de.md`; everywhere else it is on you. Existing code comments on `main` are inconsistent about this and are deliberately left alone, so `git grep` is not a reliable guide here.
 
 ### Frontend
 
 - Web Component prefix: `yuvomi-` (one component per file). Not every file in `public/components/` is a Web Component: most are ES modules that export functions, such as `openModal`, `openDetailView` or `renderUserMultiSelect`.
 - All UI text via i18n keys (`t('key')`) - never hardcode text in components. German (`de`) is the reference locale.
-- **Adding a new i18n key:** add it to **all** files in `public/locales/` (27 languages),
+- **Adding a new i18n key:** add it to **all** files in `public/locales/` (28 languages),
   each with a real translation. `npm run test:i18n-translated` counts values that are a
   word-for-word copy of the English text and fails when that number grows, so an English
   placeholder does not pass. The JSON files are 4-space indented
@@ -508,6 +602,8 @@ without this repository's private tooling.
   of this and run in CI - a UI change without complete locales will not pass.
 - Date format: `DD.MM.YYYY` - Time format: `HH:MM` (24h)
 - CSS uses design tokens from `public/styles/tokens.css` - never hardcode values
+- Every stylesheet in `public/styles/` stands in a cascade layer; the order is declared once, as the first rule of `tokens.css`. The sheets of one page (its folder, its section of the settings) stand in `pages`, the shared parts in `components`, and `reset` and `tokens` hold their own sheets; the block comes after the `@import` lines. A rule of `pages` beats every rule of `components` whatever the specificity, so a page that must let a shared state through (hover, press, focus) says `revert-layer`. An unlayered rule would beat every layered one (`npm run test:layer-boundary`)
+- A large sheet is a list of its parts: `public/styles/layout.css` only imports `public/styles/layout/*.css`, and the build joins them into one file. A new rule goes into the part it belongs to, never into the list; a new part gets its line in the list, at its place in the cascade. No CSS file reaches 1,500 lines, and the number of `!important` only sinks (`npm run test:css-parts`)
 - Pages export a `render()` function, no side effects on import
 
 ### Page layout
@@ -517,7 +613,9 @@ contributors could not see them. They are enforced by `npm run test:frontend-aud
 authority - this section describes what those guards check, it does not replace them.
 
 - **One reading measure per page, and it hangs on the page.** A page declares its width role
-  (`page-measure--narrow` and friends), which sets `--page-measure`; carriers like `.list-group`
+  (one composition mode, `app-page--reading` and friends, see
+  [PAGE-COMPOSITION.md](docs/PAGE-COMPOSITION.md)), which sets `--page-measure`; carriers like
+  `.list-group`
   read that variable instead of carrying a width of their own. A carrier that sets its own width
   makes the page's measure a suggestion.
 - **The clearance under fixed shell surfaces belongs to whatever actually scrolls.** The app has two
@@ -546,13 +644,15 @@ stops being one.
 
 ### Backend
 
-- One route file per module in `server/routes/`
+- One router per module in `server/routes/`: a small module is one file, a large one a folder `server/routes/<module>/` whose `index` creates the router and lets one file per resource group register its routes on it, in a fixed order (`registerWorkerRoutes(router)`, ...; `npm run test:router-table` pins the table)
 - API responses: `{ data: ... }` on success, `{ error: string, code: number }` on failure
-- Input is checked by the schema, not by the handler. Every route carries `validateRequest()` from `server/api/validate-request.ts` as its first handler (`router.post('/', validateRequest(), handler)`); it checks path, query and JSON body against the route's operation in the OpenAPI document under `server/openapi/paths/` and answers a mismatch with a 400 before the handler runs: `{ error, code: 400, reason, fields: [{ path, rule, reason? }] }`. A new route therefore gets its operation first, a route without one throws. A rule the schema can express belongs in the schema, with `x-reason` on the node where the client already translates a reason of its own; the helpers in `server/api/formats.ts` are for what a schema cannot say (rules across fields, lookups). `npm run test:validate-request-coverage` reads every router at runtime and has no exception list left.
-- Database migrations: append to the `MIGRATIONS` array in `server/db.js` - **never modify existing entries**
+- Input is checked by the schema, not by the handler. Every route carries `validateRequest()` from `server/api/validate-request.ts` after the gates and before the domain logic: first the limiters and the access checks that need no input (rate limit, setup, auth/admin, CSRF, module right, ownership), then `validateRequest()`, then the handler (`router.post('/', requireAdmin, validateRequest(), handler)`, #3025). A refused caller thus learns nothing about the shape of the input, and a write gate such as `refuseWhileRestoring` answers before a schema error (#3028); it checks path, query and JSON body against the route's operation in the OpenAPI document under `server/openapi/paths/` and answers a mismatch with a 400 before the handler runs: `{ error, code: 400, reason, fields: [{ path, rule, reason? }] }`. A new route therefore gets its operation first, a route without one throws. A rule the schema can express belongs in the schema, with `x-reason` on the node where the client already translates a reason of its own; the helpers in `server/api/formats.ts` are for what a schema cannot say (rules across fields, lookups). A query parameter whose route promises to read an unknown or repeated value as its default documents what a client should send in `schema` (enum, bounds, format) and names what the check takes in `x-accepts` beside it (#3035, `server/openapi/lenient-query.js`); `npm run test:openapi-ajv` holds that `x-accepts` sits only on query parameters, documents less than its `schema` and takes every documented value. `npm run test:validate-request-coverage` reads every router at runtime and has no exception list left.
+- Database migrations: one file per migration, `server/migrations/NNNN.ts` (`export default { version, description, up }`), appended at the end of `server/migrations/index.ts`; helpers a migration calls live frozen in `server/migrations/helpers.ts` - **never modify existing entries** (`npm run test:migrations-append-only` compares them byte for byte with the base)
+- A transaction is `withTx(db, fn)` from `server/db/tx.ts`, the one way for both SQLite drivers: `fn` is synchronous and its return value is the result; a throw rolls back; a call inside an open transaction becomes a savepoint; `{ immediate: true }` takes the write lock at `BEGIN` for a write that must not wait for an upgrade. Nothing that awaits (network, password hash, file, provider) runs inside it: a read, check and write that spans an `await` checks again inside the transaction after the last `await`, or writes conditionally (`WHERE` carries the checked value, `changes` is read). `TX-DRIVER`, `TX-MANUAL`, `TX-ASYNC-FN` and `TX-AWAIT-INSIDE` hold this.
+- A new database does not run the migrations one by one: it starts from `server/migrations/baseline.sql` (schema and default rows of migrations 1 to N, N in `baseline.json`) and then runs the migrations above N. The two files are generated by `node scripts/build-schema-baseline.ts` and never edited; a new migration does not touch them. They are re-cut only with a foundation release. `npm run test:schema-baseline` holds that baseline plus the rest equals every migration from zero, on both SQLite drivers
 - New entity tables: `id INTEGER PRIMARY KEY`, `created_at TEXT`, `updated_at TEXT` (ISO 8601). Key/value and join tables (`sync_config`, `task_tags`, …) deviate deliberately
 - Any server-side fetch of a URL stored from user/admin input (WebDAV targets, ICS feed URLs, subscription logos, recipe provider `base_url`s, ...) goes through `server/utils/ssrf.js` (`isBlockedAddress`/`createGuardedLookup`), not a bare `fetch()`. This is one classifier so DNS-rebinding and private-network edge cases aren't reimplemented per subsystem; `npm run test:ssrf` pins both the classification logic and which known modules actually call it, and runs as part of `npm test`.
-- Errors: a route does not answer an unexpected error itself - it lets the error reach the central error handler (`server/middleware/error-handler.js`), or throws an `HttpError` (`server/utils/http-error.js`) for a 4xx the client may read. The client only ever gets a sentence of our own, in English, plus `reason`, never the `err.message` of a foreign error; the lint rules `ERROR-TEXT` and `LOG-PLUS-500` hold this.
+- Errors: a route does not answer an unexpected error itself - it lets the error reach the central error handler (`server/middleware/error-handler.js`), or throws an `HttpError` (`server/utils/http-error.js`): a 4xx for a refusal the client may read, a 5xx for a failure on this server that has a `reason` of its own (the cause stays in the log). The client only ever gets a sentence of our own, in English, plus `reason`, never the `err.message` of a foreign error; the lint rules `ERROR-TEXT` and `LOG-PLUS-500` hold this.
 
 ### Testing
 
@@ -563,8 +663,11 @@ stops being one.
   [The pre-release handrail](#the-pre-release-handrail)). `npm run test:suite-chain` fails on a file
   without a script and on a script that runs in the wrong chain or in none.
 - Real SQLite, never a mock: an in-memory database or a temp file from `freshTestDbPath()` in
-  `test/tmp-db.js`, with the real migrations (or their test mirror in `server/db-schema-test.js`)
-  applied. Don't stub out migrations.
+  `test/tmp-db.js`, with the real migrations applied. A suite on `node:sqlite` takes its schema
+  from `test/helpers/schema-db.js`: the shipped baseline plus the migrations above it
+  (`openSchemaDb()`), or a legacy state from the real migrations up to version K
+  (`openSchemaDb({ upTo: K })`, then `migrateTo(db, M)`). Don't stub out migrations or hand-copy
+  the schema.
 - Route tests may go over HTTP on loopback: mount the router on a small Express app, set
   `req.authUserId`, `req.authRole` and `req.session` in a stub middleware, `listen(0, '127.0.0.1')`
   and `fetch()` that port. `createHarness()` in `test/test-document-folders.js` shows the pattern.
@@ -607,7 +710,7 @@ So the limit is on the interface, not on the release count:
 
 | Track | What it carries | When it ships |
 |---|---|---|
-| **Interface train** | Anything under `public/pages/`, `public/styles/`, `public/utils/`, `public/components/`, `public/settings/` | **Wednesdays and Sundays only** |
+| **Interface train** | Anything under `public/pages/`, `public/styles/`, `public/utils/`, `public/shared/`, `public/shell/`, `public/components/`, `public/settings/` | **Wednesdays and Sundays only** |
 | **Everything else** | Server, database, docs, tests, deploy descriptors, translations | Any day, **at most one release per calendar day** |
 
 Two fixed days, since 12 September 2026 (until then the train ran on Tuesdays only). A finished interface change waits at most four days for its train instead of a week, and the interface still moves on two known days rather than whenever something happens to be done.
@@ -620,9 +723,9 @@ This is a promise the project can keep because it is not a promise: it is a cond
 
 ### The pre-release handrail
 
-`npm run test:document-guards` is the one suite that is deliberately not in `npm test` and not in CI (only its part `test:fasting-browser` also runs in CI, as a job of its own). It drives a real browser against a seeded server and costs around 80 minutes (82 measured on 2 September 2026), which is not a price worth paying on every push for invariants that only change in bursts. It is a handrail run once before a release instead.
+`npm run test:document-guards` is the one suite that is deliberately not in `npm test` and not in CI (some of its parts also run in CI: `test:fasting-browser` and the renderer browser suites, each as a job of its own, and the page golden master `test:page-golden` as another). It drives a real browser against a seeded server and costs around 80 minutes (82 measured on 2 September 2026), which is not a price worth paying on every push for invariants that only change in bursts. It is a handrail run once before a release instead.
 
-**It is required for any release that carries the interface train**, that is, any release whose diff touches `public/pages`, `public/styles`, `public/utils`, `public/components` or `public/settings`. A release on the other track does not need it: those probes measure the rendered document, and a change that never reaches the document cannot move them.
+**It is required for any release that carries the interface train**, that is, any release whose diff touches `public/pages`, `public/styles`, `public/utils`, `public/shared`, `public/shell`, `public/components` or `public/settings`. A release on the other track does not need it: those probes measure the rendered document, and a change that never reaches the document cannot move them.
 
 Treat the path list as a heuristic rather than a boundary. What the probes see also depends on how full the test instance is, and that comes from `scripts/seed-demo.js` and from the shape of server responses: a fuller instance makes header filters wider. If you change the seed or a response shape substantially, run the handrail even when no interface path is in your diff.
 

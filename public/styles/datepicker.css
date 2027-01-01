@@ -12,6 +12,8 @@
  *         ausgewaehlten Tag in jedem Modul anders (Eine-Stimme-Regel).
  */
 
+@layer components {
+
 yuvomi-datepicker {
   display: block;
 }
@@ -100,18 +102,15 @@ yuvomi-datepicker {
 }
 
 /* Das gesperrte FELD traegt die allgemeine Regel (`.form-input:disabled`,
- * layout.css): `_syncDisabled()` sperrt das innere Feld selbst. Hier stand
- * --color-text-disabled auf --color-surface-2 - der gesetzte Tag war gesperrt
- * nicht mehr zu lesen (1,58:1 hell, 2,24:1 dunkel). Der Knopf bleibt: ein
- * Icon traegt keinen Wert.
+ * layout.css): `_syncDisabled()` sperrt das innere Feld selbst. Der Knopf
+ * braucht eine eigene: ein Icon traegt keinen Wert.
  *
  * Am KNOPF, nicht am Host-Attribut: in einem `fieldset[disabled]`
- * (Schichtplan-Muster ohne Schreibrecht) traegt der Host kein `disabled`,
- * das innere Feld und der Knopf sind es trotzdem - das Feld stand gesperrt
- * da, der Kalenderknopf daneben in voller Farbe samt Hover. `:disabled`
- * deckt beide Wege: am Host setzt `_syncDisabled()` `trigger.disabled`, im
- * gesperrten Fieldset sperrt der Browser den Knopf selbst (im Browser
- * gemessen: `matches(':disabled')` ohne Host-Attribut). */
+ * (Schichtplan-Muster ohne Schreibrecht) traegt der Host kein `disabled`, das
+ * innere Feld und der Knopf sind es trotzdem. `:disabled` deckt beide Wege: am
+ * Host setzt `_syncDisabled()` `trigger.disabled`, im gesperrten Fieldset
+ * sperrt der Browser den Knopf selbst (im Browser gemessen:
+ * `matches(':disabled')` ohne Host-Attribut). */
 .ydp__trigger:disabled {
   color: var(--color-text-disabled);
   pointer-events: none;
@@ -288,7 +287,8 @@ yuvomi-datepicker {
   background: transparent;
 }
 
-.ydp-cal__foot {
+.ydp-cal__foot,
+.ydp-time__foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -309,7 +309,10 @@ yuvomi-datepicker {
   transition: background-color var(--transition-fast);
 }
 
-.ydp-textbtn--today {
+/* "Heute" und "Eintippen" (am Finger der Weg vom Blatt zur Tastatur, Issue
+ * 2671) sind beide eine Handlung des Blatts, nicht seine Zuruecknahme. */
+.ydp-textbtn--today,
+.ydp-textbtn--type {
   color: var(--color-accent);
 }
 
@@ -317,34 +320,77 @@ yuvomi-datepicker {
   color: var(--color-text-tertiary);
 }
 
+/* Unter den Zeit-Spalten steht "Eintippen" allein und mittig. */
+.ydp-time__foot {
+  justify-content: center;
+}
+
+/* "Eintippen" ist am Finger der einzige Weg zur Tastatur und steht frei: er
+ * traegt die Zielgroesse der Geraetewelt in der Hoehe (tokens.css,
+ * --target-base); in kurzen Sprachen (ar, zh) waere er sonst 38x29. */
+.ydp-textbtn--type {
+  min-block-size: var(--target-base);
+  min-inline-size: var(--target-base);
+}
+
 .ydp-textbtn:hover {
   background: var(--color-surface-hover);
 }
 
 /* --------------------------------------------------------
- * Zeit-Liste
+ * Zeit-Spalten: Stunde | Minute (| AM/PM), je eine Liste zum Antippen.
+ * Die Spalten rasten beim Scrollen ein (proximity, nicht mandatory: ein
+ * gesetzter scrollTop wird nicht ueberstimmt). position: relative macht
+ * die Liste zum offsetParent ihrer Zeilen, so mittet _syncTimeColumns die
+ * Markierung ohne die Kopfzeile mitzurechnen.
  * -------------------------------------------------------- */
+.ydp-time {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(4rem, 1fr);
+  gap: var(--space-1);
+}
+
+.ydp-time__col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ydp-time__col + .ydp-time__col {
+  border-inline-start: 1px solid var(--color-border);
+  padding-inline-start: var(--space-1);
+}
+
+.ydp-time__head {
+  padding: 0 0 var(--space-1);
+  font-size: var(--type-caption);
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+
 .ydp-time__list {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-0h);
   max-height: 15rem;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-snap-type: y proximity;
   scrollbar-width: thin;
-  scroll-behavior: smooth;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .ydp-time__list { scroll-behavior: auto; }
 }
 
 .ydp-time__opt {
-  padding: var(--space-2) var(--space-4);
+  flex: none;
+  scroll-snap-align: center;
+  padding: var(--space-2) var(--space-3);
   border: 0;
   background: transparent;
   color: var(--color-text-primary);
   font-size: var(--text-sm);
-  text-align: left;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
   border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background-color var(--transition-fast);
@@ -364,3 +410,4 @@ yuvomi-datepicker {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--color-accent);
 }
+} /* @layer components */

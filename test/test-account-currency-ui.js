@@ -1,7 +1,7 @@
 /**
  * Tests: Betraege eines Kontos in dessen Waehrung - Buchungsdialog und
  * Kontoseite (#2302)
- * Module: public/pages/budget.js
+ * Module: public/pages/budget/
  *
  * ENTSCHEIDUNG (Ulas, 27.10.2026): Ein Betrag auf einem Konto in Fremdwaehrung
  * steht in der Waehrung des Kontos. Der Buchungsdialog zeigt deshalb die
@@ -15,7 +15,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mountedMarkup } from './lit-markup.js';
 
 global.HTMLElement = class HTMLElement {};
 global.customElements = { define() {}, get() { return undefined; } };
@@ -31,8 +31,8 @@ global.document = {
 };
 global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
 
-const { __test: budgetUi } = await import('../public/pages/budget.js');
-const { formatMoney, currencySymbol, amountPlaceholder } = await import('../public/utils/money.js');
+const { budgetDoor: budgetUi } = await import('./budget-door.js');
+const { formatMoney, currencySymbol, amountPlaceholder } = await import('../public/utils/money.ts');
 
 const ACCOUNTS = [
   { id: 1, name: 'Giro', type: 'checking', currency: null, current_balance: 100, starting_balance: 10, archived: 0 },
@@ -59,7 +59,8 @@ function dialog(entry) {
   } finally {
     if (prev === undefined) delete globalThis.__openModal; else globalThis.__openModal = prev;
   }
-  return last.content;
+  // Seit Budget PR 2c zeichnet der Dialog per mount.
+  return mountedMarkup(last ?? {});
 }
 
 /** Ein Panel aus Attrappen fuer genau die Felder, die der Dialog liest. */
@@ -117,8 +118,7 @@ test('Kontoseite: Saldo und Rahmen stehen in der Kontowaehrung; der Startsaldo s
   assert.match(html, /class="row-carrier budget-glance budget-glance--lead budget-glance--everywhere"/);
   assert.doesNotMatch(html, /metric-grid--rail/);
   assert.ok(html.indexOf('budget-glance--everywhere') < html.indexOf('budget-accounts__list'), 'die Zahl steht ueber den Konten');
-  const src = readFileSync(new URL('../public/pages/budget.js', import.meta.url), 'utf8');
-  assert.match(src, /const start = `<div class="budget-list-header__filter">\$\{esc\(t\('budget\.startingBalanceShort'\)\)\}/, 'der Startsaldo steht im Kopf des Kontoauszugs');
+  // Der Startsaldo im Kopf des Kontoauszugs: test:budget-dialogs (Budget PR 3c).
   assert.ok(html.includes(formatMoney(460, 'USD')), 'verfuegbarer Rahmen in Dollar');
   assert.ok(html.includes(formatMoney(100, 'EUR')), 'das Konto ohne eigene Waehrung in der Budget-Waehrung');
   assert.ok(!html.includes(formatMoney(5000, 'EUR')), 'kein Yen-Betrag mit Euro-Zeichen');
@@ -156,12 +156,12 @@ test('Filter: ohne Kontofilter bleibt die Budget-Waehrung, mit Filter gilt die d
 });
 
 test('Filter: Bilanz-Kurzzeile und Umbuchungskarte stehen zusammen in der Kontowaehrung', () => {
-  const glance = withState({ accountFilterId: 3 }, () => budgetUi.balanceGlanceHtml(SUMMARY, { expensesOnly: false, forecast: false, balanceTone: '' }));
+  const glance = withState({ accountFilterId: 3 }, () => budgetUi.balanceGlance(SUMMARY, { expensesOnly: false, forecast: false, balanceTone: '' }));
   for (const n of [600, 1000, 400]) {
     assert.ok(glance.includes(formatMoney(n, 'USD').replace('-', '')) || glance.includes(formatMoney(n, 'USD')), `${n} in USD`);
   }
   assert.ok(!glance.includes(currencySymbol('EUR')), 'kein Euro-Zeichen im Kontofilter');
-  const transfers = withState({ accountFilterId: 3 }, () => budgetUi.transferSummaryHtml(SUMMARY));
+  const transfers = withState({ accountFilterId: 3 }, () => budgetUi.transferSummary(SUMMARY));
   assert.ok(transfers.includes(currencySymbol('USD')), 'Eingang und Ausgang in USD');
   assert.ok(!transfers.includes(currencySymbol('EUR')));
 });
@@ -184,20 +184,105 @@ test('Liste: eine Buchung steht in der Waehrung ihres Kontos', () => {
   assert.ok(rows.includes(currencySymbol('EUR')), 'die Giro-Buchung in Euro');
 });
 
-test('Filter: jede Karte der Bilanz rechnet in der Waehrung der Uebersicht', async () => {
-  // Die Bilanzkarten stehen im Rumpf von renderBody, der ein ganzes DOM
-  // braucht; gemessen wird deshalb der Quelltext: jeder Betrag der Summary
-  // (`s.`) und des Ausstehenden geht mit `viewCurrency()` durch.
-  const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../public/pages/budget.js', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('function renderBody()'), src.indexOf('function categoryFilterLabel()'));
-  const calls = [...body.matchAll(/amountByRole\((s\.\w+|pendingTotal)[^)]*\)/g)].map((m) => m[0]);
-  assert.ok(calls.length >= 5, `Bilanzbetraege gefunden: ${calls.length}`);
-  for (const call of calls) assert.match(call, /currency: viewCurrency\(\)/, call);
-});
+// Jede Karte der Bilanz in der Waehrung des Kontos misst test:budget-dialogs an der
+// gezeichneten Seite (Budget PR 3c).
 
 test('Filter: die Vergleichszeile unter einer Karte steht in derselben Waehrung', () => {
   const trend = withState({ accountFilterId: 3 }, () => budgetUi.renderTrend(1100, 1000, 'Mai'));
   assert.ok(trend.includes(currencySymbol('USD')), trend);
   assert.ok(!trend.includes(currencySymbol('EUR')));
+});
+
+// --------------------------------------------------------------------------
+// Sums over accounts in several currencies (#3785)
+// --------------------------------------------------------------------------
+
+const RATED = ACCOUNTS.map((a) => (a.id === 2 ? { ...a, household_rate: 0.006 } : a.id === 3 ? { ...a, household_rate: null } : a));
+const booking = (/** @type {number} */ id, /** @type {number} */ account_id, /** @type {number} */ amount, extra = {}) => ({
+  id, account_id, amount, title: `B${id}`, category: 'food', subcategory: '', date: '2026-06-03', ...extra,
+});
+
+test('Tage, Unterkategorien, Filterzeile: umgerechnet, ohne Kurs in eigener Waehrung daneben', () => {
+  withState({ accounts: RATED }, () => {
+    const rows = [booking(1, 1, -500), booking(2, 2, -20000)];
+    assert.equal(budgetUi.sumText(rows, 'total'), formatMoney(620, 'EUR'));
+    assert.equal(budgetUi.sumText([...rows, booking(3, 3, -40)], 'total'), `${formatMoney(620, 'EUR')} · ${formatMoney(40, 'USD')}`);
+    assert.equal(budgetUi.sumText([booking(3, 3, -40)], 'total'), formatMoney(40, 'USD'), 'kein 0 € davor');
+    assert.equal(budgetUi.sumText([], 'total'), formatMoney(0, 'EUR'));
+  });
+  withState({ accounts: RATED, accountFilterId: 2 }, () => {
+    assert.equal(budgetUi.sumText([booking(2, 2, -20000)], 'total'), formatMoney(20000, 'JPY'), 'im Kontofilter die Kontowaehrung');
+  });
+});
+
+test('Loeschen rechnet eine Buchung mit dem Betrag heraus, mit dem sie in der Bilanz steht', () => {
+  withState({ accounts: RATED }, () => {
+    const summary = { month: '2026-06', income: 0, expenses: -620, balance: -620, byCategory: [{ category: 'food', income: 0, expenses: -620, total: -620 }] };
+    assert.equal(budgetUi.summaryWith(summary, [booking(2, 2, -20000)], -1).expenses, -500);
+    assert.equal(budgetUi.summaryWith(summary, [booking(3, 3, -40)], -1).expenses, -620, 'ohne Kurs stand sie nie darin');
+    // The accounts did not load: nobody knows in which currency the amount is.
+    const unknown = budgetUi.summaryWith({ ...summary, pending: { count: 1, income: 0, expenses: -5 } }, [booking(9, 99, -20000), { ...booking(10, 99, -20000), is_pending: 1 }], -1);
+    assert.equal(unknown.expenses, -620, 'the total waits for the server');
+    assert.deepEqual([unknown.pending.count, unknown.pending.expenses], [0, -5], 'only the count is certain');
+  });
+});
+
+test('Der Hinweis nennt das Kursdatum und jeden Betrag ohne Kurs', async () => {
+  const { conversionText } = await import('../public/utils/budget-conversion.ts');
+  const { formatSignedAmount } = await import('../public/utils/money.ts');
+  assert.equal(conversionText(undefined), '');
+  assert.match(conversionText({ approx: true, rates_at: '2026-10-01T06:00:00Z', unconverted: [] }), /netWorthApproxNote/);
+  const text = conversionText({ approx: false, rates_at: null, unconverted: [{ currency: 'JPY', income: 0, expenses: -20000, transfers: 0 }] });
+  assert.match(text, /^budget\.missingRateNote/);
+  assert.ok(text.includes(formatSignedAmount(-20000, { role: 'flow', currency: 'JPY' }).text), text);
+});
+
+/** A server with a fresh rate for the yen: totals and accounts both use it. */
+async function withServerRate(/** @type {any[]} */ accounts, /** @type {(asked: string[]) => Promise<void>} */ fn) {
+  const before = { ...budgetUi.state };
+  const g = /** @type {any} */ (globalThis);
+  const api = g.__apiStub;
+  const rows = [booking(1, 1, -500), booking(2, 2, -20000)];
+  const fresh = RATED.map((a) => (a.id === 2 ? { ...a, household_rate: 0.007 } : a));
+  /** @type {string[]} */
+  const asked = [];
+  g.__apiStub = { get: async (/** @type {string} */ url) => {
+    asked.push(url);
+    if (url.startsWith('/budget/accounts')) return { data: { accounts: accounts.some((a) => a.household_rate !== undefined) ? fresh : accounts, net_worth: 0 } };
+    if (url.startsWith('/budget/summary')) return { data: { income: 0, expenses: -640, balance: -640, byCategory: [] } };
+    if (url === '/budget/loans') return { data: { loans: [], summary: {} } };
+    return { data: rows };
+  } };
+  Object.assign(budgetUi.state, {
+    currency: 'EUR', accounts, month: '2026-06', entries: rows, budgetMode: 'shared', accountFilterId: null, ledgerQuery: '',
+    summary: { income: 0, expenses: -620, balance: -620, byCategory: [] },
+  });
+  try { await fn(asked); } finally { Object.assign(budgetUi.state, before); g.__apiStub = api; }
+}
+const pageAndServer = () => [budgetUi.sumText(budgetUi.state.entries, 'total'), formatMoney(-budgetUi.state.summary.expenses, 'EUR')];
+
+test('after new rates, the sums of the page match the totals of the month (#3819)', async () => {
+  for (const known of [RATED, RATED.map((a) => (a.id === 2 ? { ...a, household_rate: null } : a))]) {
+    await withServerRate(known, async () => {
+      await budgetUi.loadMonth('2026-06');
+      assert.deepEqual(pageAndServer(), [formatMoney(640, 'EUR'), formatMoney(640, 'EUR')]);
+    });
+  }
+});
+
+test('accounts read with a new rate bring the month along (#3819)', async () => {
+  await withServerRate(RATED, async (asked) => {
+    assert.equal(await budgetUi.loadAccounts(), true);
+    assert.deepEqual(pageAndServer(), [formatMoney(640, 'EUR'), formatMoney(640, 'EUR')]);
+    asked.length = 0;
+    assert.equal(await budgetUi.loadAccounts(), false, 'the same rate again');
+    assert.deepEqual(asked, ['/budget/accounts?include_archived=1']);
+  });
+});
+
+test('without an account in another currency, a month does not ask for the accounts', async () => {
+  await withServerRate(ACCOUNTS.slice(0, 1), async (asked) => {
+    await budgetUi.loadMonth('2026-06');
+    assert.deepEqual(asked.filter((url) => url.startsWith('/budget/accounts')), []);
+  });
 });

@@ -32,9 +32,15 @@ ihre Werte behalten.
 
 ## Abgleich mit Upstream
 
-Seit dem 2026-09-14 ist der Spiegel mit `ix-dev/community/yuvomi/` byte-identisch
-(`questions.yaml`, `templates/docker-compose.yaml`,
-`templates/test_values/basic-values.yaml`, `item.yaml`). Bis dahin fehlte hier der
+Gemessen am 2026-12-15 ist der Spiegel mit `ix-dev/community/yuvomi/` byte-identisch
+(`item.yaml`, `README.md`, `templates/test_values/basic-values.yaml`), bis auf die
+Änderung, die hier vorausläuft (Abschnitt "Offen gegen Upstream" unten: `questions.yaml`
+und die `SESSION_SECRET`-Zeile in `templates/docker-compose.yaml`). Zwei Upstream-Änderungen
+von TrueNAS selbst sind an dem Tag nachgezogen: `{% do tpl.notes.declare_risk("host_network") %}`
+im Compose-Template (truenas/apps #6649 "attach risks to all apps", 2026-11-24) und der
+Warnblock `<!-- x-readme:warnings:start -->` im `README.md`, den ihr Metadaten-Skript
+aus `app.yaml` (`risks: [host_network]`) erzeugt - laut `CONTRIBUTIONS.md` nicht von Hand
+bearbeiten. Den ersten Gleichstand stellte ein Abgleich am 2026-09-14 her: davor fehlte hier der
 `modules`-Speicher (`/app/modules`) samt zwei Tippfehler-Korrekturen, und
 `questions.yaml` trug lokal eine `description` zur Zeitzonen-Frage, die mit dem
 Release-Commit von v2.34.0 hinzukam und Upstream nie erreicht hat. Sie ist
@@ -64,7 +70,7 @@ niemand mehr setzen muss. Hier geändert am 2026-11-04:
 - `db_encryption_key`: nur die **Beschreibung** neu formuliert. Sie sagt jetzt,
   dass der Server bei einer neuen Installation selbst einen Schlüssel erzeugt,
   dass ein leeres Feld auf einer bereits verschlüsselten Datenbank *keinen*
-  neuen erzeugt (der Start wird abgewiesen, `server/db.js:647-660`), und sie
+  neuen erzeugt (der Start wird abgewiesen, `assertKeyForEncryptedDatabase()` in `server/db.js`), und sie
   verweist für `DB_ENCRYPTION_AUTO_KEY=false` auf *Additional Environment
   Variables* statt auf ein Feld „below", das es im Formular nie gab. Label,
   Name, Pfad und Schema bleiben unverändert.
@@ -74,13 +80,19 @@ wieder eingebaut: ob TrueNAS die Prüfung auf den leeren Default anwendet, läss
 sich von hier aus nicht feststellen, und tut es das, wäre das Feld wieder
 Pflicht - genau das, was dieser Change aufhebt. Damit ist TrueNAS so streng wie
 jeder andere Weg: der Server prüft die Länge nirgends, er weist nur den
-veröffentlichten Platzhalter ab (`server/auth.js:359`). Eine echte Mindestlänge
+veröffentlichten Platzhalter ab (`server/auth/session.ts`). Eine echte Mindestlänge
 gehört serverseitig in einen eigenen Change, nicht in einen Deskriptor.
 
 **Alle drei brauchen einen Upstream-PR, bis dahin zeigt der `diff` genau diese
 Abweichungen.** Eine `app_migrations.yaml` ist nicht nötig: Name und Pfad der Frage
 bleiben, Bestandsinstallationen behalten ihren gesetzten Wert, es entfällt nur die
 Pflichtprüfung des Formulars.
+
+Stand 2026-12-15: eingereicht als Issue truenas/apps#6944, der Weg, den schon #5512 nahm (ein
+Maintainer setzte es per #5544 selbst um). Bis zur Umsetzung lesen TrueNAS-Nutzer in der Beschreibung von
+`db_encryption_key` "Leave empty to store the database unencrypted", obwohl der Server seit
+v2.85.0 bei leerem Feld selbst verschlüsselt. Einen PR erst öffnen, wenn ein Maintainer im Issue
+zustimmt (Abschnitt "Versions-Bumps" unten, Config-Änderungen).
 
 ## Namensraum: `yuvomi`, nicht `oikos`
 

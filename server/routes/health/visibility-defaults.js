@@ -22,6 +22,7 @@
 
 import express from 'express';
 import * as db from '../../db.js';
+import { withTx } from '../../db/tx.ts';
 import { FastingError, requireFastingCapability } from '../../services/fasting.js';
 import { log, viewerId, badRequest } from './helpers.js';
 import { FLAT_SCOPE_KEYS, SCOPE_KEY_PATTERN, VITAL_SCOPE_PREFIX } from '../../services/health-fields.js';
@@ -68,10 +69,9 @@ export function openVisibilityFor(scopeKey) {
 // Vitalwerte tragen ihre Voreinstellung JE METRIK: wer den Blutdruck teilen
 // will, teilt damit nicht die Stimmung. Der Metrikname wird nicht gegen eine
 // Liste geprueft - der Server kennt sie nicht (`VITAL_METRICS` liegt in
-// public/utils/health-vitals.js und importiert Browser-Pfade), und er prueft
-// auch `health_vitals.type` beim Anlegen nicht gegen eine Liste. Ein
-// unbekannter Name ergibt hier eine Zeile, die nie greift, und das ist der
-// harmlose Ausgang.
+// public/utils/health-vitals.ts und importiert Browser-Pfade). Ein
+// unbekannter Name ergibt hier eine Zeile, die nie greift (die Vitalroute
+// nimmt seit #2429 nur bekannte Typen an), und das ist der harmlose Ausgang.
 //
 // Die erlaubten Schluessel stehen EINMAL in server/services/health-fields.js
 // (#2810), dieselbe Quelle wie das Muster im OpenAPI-Dokument. FLAT_SCOPES
@@ -205,12 +205,12 @@ router.put('/visibility-defaults', refuseFastingWithoutCapability, validateReque
       visibility = excluded.visibility,
       updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
   `);
-  database.transaction(() => {
+  withTx(database, () => {
     for (const [key, visibility] of entries) {
       if (visibility === 'family') set.run(viewer, key, visibility);
       else del.run(viewer, key);
     }
-  })();
+  });
   const rows = database.prepare(
     'SELECT scope_key, visibility FROM health_visibility_defaults WHERE user_id = ?'
   ).all(viewer);

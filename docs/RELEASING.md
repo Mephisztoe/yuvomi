@@ -16,7 +16,7 @@ A release is a tag `vX.Y.Z` on this repository. Everything downstream hangs on t
   trigger that fires before the release is public). It packs the tag into
   `yuvomi-X.Y.Z-dist.tar.gz`: the `git archive` tree of the tag plus the built web app `dist/` (with `dist/THIRD-PARTY-NOTICES.txt`), under the one top-level folder
   `yuvomi-X.Y.Z/`. The source stays in the tarball because the server imports shared code from
-  `public/utils/` and reads `public/locales/`. Before packing, the build runs twice more in fresh
+  `public/shared/` and reads `public/locales/`. Before packing, the build runs twice more in fresh
   directories and the results are compared, and the pack itself is reproducible (sorted entries,
   owner 0, the tagged commit's mtime, `gzip -n`). The job then writes `SHA256SUMS`, attests both
   with a build provenance attestation, uploads them and only then publishes the release. YunoHost
@@ -43,14 +43,15 @@ start-up log line `Server running on port`, `GET /health`, `POST /api/v1/auth/se
 asset name `yuvomi-*-dist.tar.gz`. Renaming or moving one of them is a change to those
 repositories too, and nothing in this repository's tests goes red for it.
 
-The in-app changelog reads the GitHub release, not `CHANGELOG.md`, so a release without notes is
+The in-app changelog reads the GitHub release and falls back to the shipped `CHANGELOG.md` only when
+GitHub does not answer, so a release without notes is
 visible to every household on the next start.
 
 ## Two tracks, and the check that decides
 
 Releases run on two tracks, described in [CONTRIBUTING.md](../CONTRIBUTING.md#release-cadence):
-anything under `public/pages`, `public/styles`, `public/utils`, `public/components` or
-`public/settings` ships on Wednesdays and Sundays only; everything else ships any day, at most once
+anything under `public/pages`, `public/styles`, `public/utils`, `public/shared`, `public/shell`,
+`public/components` or `public/settings` ships on Wednesdays and Sundays only; everything else ships any day, at most once
 per calendar day. `npm run check:release-cadence` decides, and it runs **before the tag**, because it compares
 `git describe --tags` with `HEAD` and an already-set tag makes that diff empty. It judges the whole
 release, not the last commit: a server-only fix on a `main` that also carries interface work since
@@ -64,7 +65,8 @@ the last tag is an interface release.
    ordinary pull request cannot file its entry under a release heading of its own.
 2. **Changelog.** Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, add a fresh empty
    `## [Unreleased]` above it, keep every bullet. Only Keep-a-Changelog sections (`Added`,
-   `Changed`, `Fixed`, `Removed`, `Security`), one bullet per user-facing change, in English. Do
+   `Changed`, `Fixed`, `Removed`, `Security`; a foundation release adds `Foundation` in front), one
+   bullet per user-facing change, in English. Do
    not touch the file header; `npm run test:changelog` checks the structure, and that no section
    released earlier differs from its tag.
 3. **Service worker.** Nothing to set by hand any more: `npm run build` writes `APP_RELEASE` from
@@ -97,7 +99,9 @@ the last tag is an interface release.
 6. **Umbrel store notes.** Fill `.github/umbrel-release-notes.md` and move its
    `<!-- version: X.Y.Z -->` marker. The publish workflow takes the text verbatim and aborts if the
    marker does not match the release, which is deliberate: a stale note describes an update a
-   household is not getting. The rules for the text are in the head of the file.
+   household is not getting. Write it for the people in the household:
+   short, plain text, no pull request list. The workflow rejects a text under 40 characters and
+   strips HTML comments.
 7. **Cadence.** `npm run check:release-cadence`. Red is an answer, not an obstacle: wait for the
    next Wednesday or Sunday, take the interface change out, or - for a security or data-loss fix that cannot be
    separated from `main` - pass `--hotfix "<reason>"`; the reason is mandatory and printed. A
@@ -224,7 +228,9 @@ CVE requested through GitHub. The response times this has to fit are in
 - `release-assets.yml` needs no secret: the workflow token uploads the assets, and the
   attestation is signed through GitHub's OIDC token and Sigstore. Attestations are free for public
   repositories only; a private fork has to drop that step.
-- The Claude review workflows need their own API key or can be deleted; they merge nothing.
+- The review workflows need credentials of their own and merge nothing: the two Claude workflows
+  (`claude.yml`, `claude-code-review.yml`) read `CLAUDE_CODE_OAUTH_TOKEN`. Both skip themselves
+  when their secret is not set, so a fork can keep or delete them.
 - The image runs Node 24 (`Dockerfile`, pinned to a digest that Dependabot moves), and CI tests
   Node 24 and 26; `test:docker-publish` keeps the CI matrix and the image's major together.
 - Every action in `.github/workflows/` is pinned to a commit SHA with the version as a comment;

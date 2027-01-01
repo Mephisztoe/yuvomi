@@ -1,9 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
-import { google } from 'googleapis';
-import * as db from '../db.js';
+import { googleApi } from '../utils/google-api.js';
+import { withTx } from '../db/tx.ts';
 import { createLogger } from '../logger.js';
 import { MAX_UPLOAD_BYTES } from '../utils/upload-limit.js';
+import { safeRequest } from '../utils/http.js';
+import { downloadDriveThumbnail } from './google-drive-thumbnail.js';
 
 const log = createLogger('GoogleDriveStorage');
 const CONFIG_PREFIX = 'document_storage_google_drive_';
@@ -14,12 +16,15 @@ const APP_FOLDER_NAME = 'Yuvomi';
 const DOCUMENTS_FOLDER_NAME = 'Documents';
 const DISPLAY_FOLDER_NAME = `${APP_FOLDER_NAME}/${DOCUMENTS_FOLDER_NAME}`;
 const MAX_READ_BYTES = MAX_UPLOAD_BYTES;
+/** One thumbnail in all: link, token and picture. */
+const THUMBNAIL_LIMIT_MS = 10_000;
 
 const defaultGoogleApiFactory = {
   createOAuth2: (clientId, clientSecret, redirectUri) => (
-    new google.auth.OAuth2(clientId, clientSecret, redirectUri)
+    new (googleApi().auth.OAuth2)(clientId, clientSecret, redirectUri)
   ),
-  createDrive: (auth) => google.drive({ version: 'v3', auth }),
+  createDrive: (auth) => googleApi().drive({ version: 'v3', auth }),
+  request: safeRequest,
 };
 let googleApiFactory = defaultGoogleApiFactory;
 
@@ -31,13 +36,15 @@ export class GoogleDriveStorageError extends Error {
   }
 }
 
-function cfgGet(field) {
-  return db.get().prepare('SELECT value FROM sync_config WHERE key = ?')
-    .get(`${CONFIG_PREFIX}${field}`)?.value ?? null;
+/** @param {import('../authorize/index.ts').Database} db */
+function cfgGet(db, field) {
+  return /** @type {{ value: string } | undefined} */ (db.prepare('SELECT value FROM sync_config WHERE key = ?')
+    .get(`${CONFIG_PREFIX}${field}`))?.value ?? null;
 }
 
-function cfgSet(field, value) {
-  db.get().prepare(`
+/** @param {import('../authorize/index.ts').Database} db */
+function cfgSet(db, field, value) {
+  db.prepare(`
     INSERT INTO sync_config (key, value)
     VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET
@@ -46,8 +53,9 @@ function cfgSet(field, value) {
   `).run(`${CONFIG_PREFIX}${field}`, String(value));
 }
 
-function cfgDel(field) {
-  db.get().prepare('DELETE FROM sync_config WHERE key = ?')
+/** @param {import('../authorize/index.ts').Database} db */
+function cfgDel(db, field) {
+  db.prepare('DELETE FROM sync_config WHERE key = ?')
     .run(`${CONFIG_PREFIX}${field}`);
 }
 
@@ -89,15 +97,25 @@ function createClient() {
   );
 }
 
-function attachTokenPersistence(client) {
-  client.on?.('tokens', (tokens) => {
-    if (tokens.access_token) cfgSet('access_token', tokens.access_token);
-    if (tokens.expiry_date) cfgSet('token_expiry', tokens.expiry_date);
+/**
+ * @param {any} db
+ * @param {any} client
+ * @param {string} refreshToken the grant this client was loaded with
+ */
+function attachTokenPersistence(db, client, refreshToken) {
+  client.on?.('tokens', (/** @type {any} */ tokens) => {
+    // A client kept from before another account was connected (the cleanup
+    // of a staged upload, #2946) must not write its access token over the
+    // new account's.
+    if (cfgGet(db, 'refresh_token') !== refreshToken) return;
+    if (tokens.access_token) cfgSet(db, 'access_token', tokens.access_token);
+    if (tokens.expiry_date) cfgSet(db, 'token_expiry', tokens.expiry_date);
   });
 }
 
-function loadAuthorizedClient() {
-  const refreshToken = cfgGet('refresh_token');
+/** @param {import('../authorize/index.ts').Database} db */
+function loadAuthorizedClient(db) {
+  const refreshToken = cfgGet(db, 'refresh_token');
   if (!refreshToken) {
     throw new GoogleDriveStorageError(
       'DOCUMENT_STORAGE_NOT_CONFIGURED',
@@ -106,17 +124,18 @@ function loadAuthorizedClient() {
   }
   const client = createClient();
   client.setCredentials({
-    access_token: cfgGet('access_token') || undefined,
+    access_token: cfgGet(db, 'access_token') || undefined,
     refresh_token: refreshToken,
-    expiry_date: cfgGet('token_expiry')
-      ? Number.parseInt(cfgGet('token_expiry'), 10)
+    expiry_date: cfgGet(db, 'token_expiry')
+      ? Number.parseInt(/** @type {string} */ (cfgGet(db, 'token_expiry')), 10)
       : undefined,
   });
-  attachTokenPersistence(client);
+  attachTokenPersistence(db, client, refreshToken);
   return client;
 }
 
-function createDrive(client = loadAuthorizedClient()) {
+/** @param {import('../authorize/index.ts').Database} db */
+function createDrive(db, client = loadAuthorizedClient(db)) {
   return googleApiFactory.createDrive(client);
 }
 
@@ -153,8 +172,15 @@ async function createFolder(drive, name, parentId = null) {
   return response.data;
 }
 
-async function ensureAppFolder(drive, { persist = true } = {}) {
-  const storedId = cfgGet('folder_id');
+/**
+ * @param {any} db
+ * @param {any} drive
+ * @param {{ persist?: boolean, accountId?: string | null }} [options]
+ *   `accountId`: the account `drive` belongs to; without it the stored one,
+ *   read here before the first await
+ */
+async function ensureAppFolder(db, drive, { persist = true, accountId = cfgGet(db, 'account_id') } = {}) {
+  const storedId = cfgGet(db, 'folder_id');
   if (storedId) {
     try {
       const response = await drive.files.get({
@@ -173,9 +199,12 @@ async function ensureAppFolder(drive, { persist = true } = {}) {
     || await createFolder(drive, APP_FOLDER_NAME);
   const documentsFolder = await findFolder(drive, DOCUMENTS_FOLDER_NAME, appFolder.id)
     || await createFolder(drive, DOCUMENTS_FOLDER_NAME, appFolder.id);
-  if (persist) {
-    cfgSet('folder_id', documentsFolder.id);
-    cfgSet('folder_name', DISPLAY_FOLDER_NAME);
+  // The folder belongs to the account of `drive`. Another account connected
+  // during the awaits above has its own folder; this one is not written over
+  // it (#2946).
+  if (persist && cfgGet(db, 'account_id') === accountId) {
+    cfgSet(db, 'folder_id', documentsFolder.id);
+    cfgSet(db, 'folder_name', DISPLAY_FOLDER_NAME);
   }
   return { id: documentsFolder.id, name: DISPLAY_FOLDER_NAME };
 }
@@ -221,17 +250,19 @@ function safeOriginalName(value) {
   return basename.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 180) || 'document';
 }
 
-function driveDocumentCount() {
-  return db.get().prepare(`
+/** @param {import('../authorize/index.ts').Database} db */
+function driveDocumentCount(db) {
+  return /** @type {{ count: number }} */ (db.prepare(`
     SELECT COUNT(*) AS count
     FROM family_documents
     WHERE storage_backend = 'google_drive'
-  `).get().count;
+  `).get()).count;
 }
 
-function selectedBackend() {
-  return db.get().prepare('SELECT value FROM sync_config WHERE key = ?')
-    .get(SELECTED_BACKEND_KEY)?.value ?? null;
+/** @param {import('../authorize/index.ts').Database} db */
+function selectedBackend(db) {
+  return /** @type {{ value: string } | undefined} */ (db.prepare('SELECT value FROM sync_config WHERE key = ?')
+    .get(SELECTED_BACKEND_KEY))?.value ?? null;
 }
 
 export function getAuthUrl(session) {
@@ -246,7 +277,55 @@ export function getAuthUrl(session) {
   });
 }
 
-export async function handleCallback(code) {
+/** @param {import('../authorize/index.ts').Database} db */
+function firstDriveDocument(db) {
+  return /** @type {{ storage_key: string } | undefined} */ (db.prepare(`
+    SELECT storage_key
+    FROM family_documents
+    WHERE storage_backend = 'google_drive'
+    ORDER BY id
+    LIMIT 1
+  `).get());
+}
+
+// Documents already in Drive belong to the stored account; another account
+// would cut them off.
+/**
+ * @param {any} db
+ * @param {{ permissionId?: string | null }} account
+ */
+function assertStoringAccount(db, account) {
+  const storedAccountId = cfgGet(db, 'account_id');
+  if (!storedAccountId || storedAccountId !== account.permissionId) {
+    throw new GoogleDriveStorageError(
+      'DOCUMENT_STORAGE_CONFIG_PROTECTED',
+      'The connected Google account does not match the account that stores existing documents.'
+    );
+  }
+}
+
+/**
+ * @param {import('../authorize/index.ts').Database} db
+ * The account new uploads go to; no secret (#2946, upload target stamp).
+ */
+export function connectedAccountId(db) {
+  return cfgGet(db, 'account_id');
+}
+
+/**
+ * The connection an upload goes through, opened in one synchronous step: the
+ * authorized client of the stored grant and the account it belongs to
+ * (#2946). The caller keeps it in memory for the request only, to stamp the
+ * upload and to remove the file again through the same account if the write
+ * is refused; it is never stored or logged.
+ * @param {import('../authorize/index.ts').Database} db
+ */
+export function openUploadConnection(db) {
+  return { accountId: cfgGet(db, 'account_id'), drive: createDrive(db) };
+}
+
+/** @param {import('../authorize/index.ts').Database & import('../db/tx.ts').TxDatabase} db */
+export async function handleCallback(db, code) {
   const candidate = createClient();
   const { tokens } = await candidate.getToken(code);
   if (!tokens.refresh_token) {
@@ -256,7 +335,7 @@ export async function handleCallback(code) {
     );
   }
   candidate.setCredentials(tokens);
-  const drive = createDrive(candidate);
+  const drive = createDrive(db, candidate);
   const about = await drive.about.get({
     fields: 'user(displayName,emailAddress,permissionId)',
   });
@@ -268,21 +347,9 @@ export async function handleCallback(code) {
     );
   }
 
-  const existingDocument = db.get().prepare(`
-    SELECT storage_key
-    FROM family_documents
-    WHERE storage_backend = 'google_drive'
-    ORDER BY id
-    LIMIT 1
-  `).get();
+  const existingDocument = firstDriveDocument(db);
   if (existingDocument) {
-    const storedAccountId = cfgGet('account_id');
-    if (!storedAccountId || storedAccountId !== account.permissionId) {
-      throw new GoogleDriveStorageError(
-        'DOCUMENT_STORAGE_CONFIG_PROTECTED',
-        'The connected Google account does not match the account that stores existing documents.'
-      );
-    }
+    assertStoringAccount(db, account);
     try {
       await drive.files.get({ fileId: existingDocument.storage_key, fields: 'id' });
     } catch (error) {
@@ -294,27 +361,32 @@ export async function handleCallback(code) {
     }
   }
 
-  const folder = await ensureAppFolder(drive, { persist: false });
-  db.get().transaction(() => {
-    if (tokens.access_token) cfgSet('access_token', tokens.access_token);
-    else cfgDel('access_token');
-    cfgSet('refresh_token', tokens.refresh_token);
-    if (tokens.expiry_date) cfgSet('token_expiry', tokens.expiry_date);
-    else cfgDel('token_expiry');
-    cfgSet('folder_id', folder.id);
-    cfgSet('folder_name', folder.name);
-    cfgSet('account_id', account.permissionId);
-    if (account.emailAddress) cfgSet('account_email', account.emailAddress);
-    else cfgDel('account_email');
-    if (account.displayName) cfgSet('account_name', account.displayName);
-    else cfgDel('account_name');
-    cfgDel('last_error');
-  })();
+  const folder = await ensureAppFolder(db, drive, { persist: false });
+  withTx(db, () => {
+    // The Drive calls above let other requests run (#2946): a first document
+    // may have been stored meanwhile. The account check is decided again on
+    // the documents as they are at the write.
+    if (firstDriveDocument(db)) assertStoringAccount(db, account);
+    if (tokens.access_token) cfgSet(db, 'access_token', tokens.access_token);
+    else cfgDel(db, 'access_token');
+    cfgSet(db, 'refresh_token', tokens.refresh_token);
+    if (tokens.expiry_date) cfgSet(db, 'token_expiry', tokens.expiry_date);
+    else cfgDel(db, 'token_expiry');
+    cfgSet(db, 'folder_id', folder.id);
+    cfgSet(db, 'folder_name', folder.name);
+    cfgSet(db, 'account_id', account.permissionId);
+    if (account.emailAddress) cfgSet(db, 'account_email', account.emailAddress);
+    else cfgDel(db, 'account_email');
+    if (account.displayName) cfgSet(db, 'account_name', account.displayName);
+    else cfgDel(db, 'account_name');
+    cfgDel(db, 'last_error');
+  });
   log.info('Google Drive OAuth connection saved.');
-  return getStatus();
+  return getStatus(db);
 }
 
-export function getStatus() {
+/** @param {import('../authorize/index.ts').Database} db */
+export function getStatus(db) {
   let config = null;
   let configurationError = null;
   try {
@@ -337,28 +409,34 @@ export function getStatus() {
   );
   const connected = Boolean(
     configured
-    && cfgGet('refresh_token')
-    && cfgGet('account_id')
-    && cfgGet('folder_id')
+    && cfgGet(db, 'refresh_token')
+    && cfgGet(db, 'account_id')
+    && cfgGet(db, 'folder_id')
   );
-  const documentCount = driveDocumentCount();
+  const documentCount = driveDocumentCount(db);
   return {
     configured,
     connected,
-    account_email: cfgGet('account_email'),
-    account_name: cfgGet('account_name'),
-    folder_name: cfgGet('folder_name') || DISPLAY_FOLDER_NAME,
+    account_email: cfgGet(db, 'account_email'),
+    account_name: cfgGet(db, 'account_name'),
+    folder_name: cfgGet(db, 'folder_name') || DISPLAY_FOLDER_NAME,
     document_count: documentCount,
-    last_test: cfgGet('last_test'),
-    last_error: configurationError?.message || cfgGet('last_error'),
-    can_disconnect: documentCount === 0 && selectedBackend() !== 'google_drive',
+    last_test: cfgGet(db, 'last_test'),
+    last_error: configurationError?.message || cfgGet(db, 'last_error'),
+    can_disconnect: documentCount === 0 && selectedBackend(db) !== 'google_drive',
   };
 }
 
-export async function uploadFile({ buffer, mime = 'application/octet-stream', originalName } = {}) {
+/**
+ * @param {any} db
+ * @param {{ buffer?: any, mime?: string, originalName?: string,
+ *   connection?: { drive: any, accountId: string | null } }} [options]
+ *   `connection` from openUploadConnection(); without it the stored grant
+ */
+export async function uploadFile(db, { buffer, mime = 'application/octet-stream', originalName, connection } = {}) {
   const content = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
-  const drive = createDrive();
-  const folder = await ensureAppFolder(drive);
+  const { drive, accountId } = connection ?? openUploadConnection(db);
+  const folder = await ensureAppFolder(db, drive, { accountId });
   try {
     const response = await drive.files.create({
       requestBody: {
@@ -383,8 +461,56 @@ export async function uploadFile({ buffer, mime = 'application/octet-stream', or
   }
 }
 
-export async function readFile(fileId) {
-  const drive = createDrive();
+/**
+ * Drive's own thumbnail of a file, without reading the file (#2061). The link
+ * is asked for per call: it lasts a few hours at most and is never stored.
+ * One try only - a grid draws many cards, and a quota answer must not be
+ * multiplied by the client library's retries. One limit covers the whole call
+ * (#4088): the library renews an expired token on the way and has no limit of
+ * its own for that.
+ * @param {import('../authorize/index.ts').Database} db
+ * @param {string} fileId
+ * @param {{ limitMs?: number }} [options]
+ * @returns {Promise<{ buffer: Buffer, mime: string } | null>} null when Drive
+ *   has no thumbnail that can be passed on, or the file is gone there
+ */
+export async function fetchThumbnail(db, fileId, { limitMs = THUMBNAIL_LIMIT_MS } = {}) {
+  const client = loadAuthorizedClient(db);
+  const signal = AbortSignal.timeout(limitMs);
+  const expired = new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => {
+      // The request is answered then and no longer holds back a restore: a
+      // token that still arrives must not be written (#1551).
+      client.removeAllListeners?.('tokens');
+      reject(Object.assign(new Error('Google Drive did not answer in time.'), { code: 'ETIMEDOUT' }));
+    }, { once: true });
+  });
+  const askDrive = async () => {
+    const { data } = await createDrive(db, client).files.get(
+      { fileId, fields: 'thumbnailLink,trashed' },
+      { retry: false, timeout: limitMs, signal }
+    );
+    if (signal.aborted) return null;
+    if (!data.thumbnailLink || data.trashed === true) return null;
+    const { token } = await client.getAccessToken();
+    return downloadDriveThumbnail(data.thumbnailLink, String(token), { request: googleApiFactory.request, signal });
+  };
+  try {
+    return await Promise.race([askDrive(), expired]);
+  } catch (error) {
+    if (isNotFound(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * @param {any} db
+ * @param {string} fileId
+ * @param {{ connection?: { drive: any } }} [options] the connection to read
+ *   through; without it the stored grant
+ */
+export async function readFile(db, fileId, { connection } = {}) {
+  const drive = connection?.drive ?? createDrive(db);
   try {
     const metadata = await drive.files.get({
       fileId,
@@ -415,8 +541,14 @@ export async function readFile(fileId) {
   }
 }
 
-export async function deleteFile(fileId) {
-  const drive = createDrive();
+/**
+ * @param {any} db
+ * @param {string} fileId
+ * @param {{ connection?: { drive: any } }} [options] the connection the file
+ *   was uploaded through; without it the stored grant
+ */
+export async function deleteFile(db, fileId, { connection } = {}) {
+  const drive = connection?.drive ?? createDrive(db);
   try {
     await drive.files.delete({ fileId });
   } catch (error) {
@@ -429,28 +561,39 @@ export async function deleteFile(fileId) {
   }
 }
 
-export async function testConnection() {
+/** @param {import('../authorize/index.ts').Database} db */
+export async function testConnection(db) {
   const expected = Buffer.from(`yuvomi-google-drive-test:${randomUUID()}`);
   let fileId = null;
+  // The whole roundtrip goes through one account, and its result is written
+  // only while that account is still the connected one: another account
+  // connected during the test has not been tested (#2946).
+  /** @type {{ drive: any, accountId: string | null } | null} */
+  let connection = null;
+  const stillConnected = () => connection !== null && cfgGet(db, 'account_id') === connection.accountId;
   try {
-    fileId = await uploadFile({
+    connection = openUploadConnection(db);
+    fileId = await uploadFile(db, {
       buffer: expected,
       mime: 'application/octet-stream',
       originalName: '.connection-test.bin',
+      connection,
     });
-    const actual = await readFile(fileId);
+    const actual = await readFile(db, fileId, { connection });
     if (!actual.buffer.equals(expected)) {
       throw new Error('Google Drive roundtrip verification failed.');
     }
-    await deleteFile(fileId);
+    await deleteFile(db, fileId, { connection });
     fileId = null;
-    cfgSet('last_test', new Date().toISOString());
-    cfgDel('last_error');
+    if (stillConnected()) {
+      cfgSet(db, 'last_test', new Date().toISOString());
+      cfgDel(db, 'last_error');
+    }
     return { ok: true };
   } catch (error) {
     if (fileId) {
       try {
-        await deleteFile(fileId);
+        await deleteFile(db, fileId, { connection: connection ?? undefined });
       } catch {
         // Preserve the primary test failure.
       }
@@ -464,7 +607,7 @@ export async function testConnection() {
     ) {
       throw error;
     }
-    cfgSet('last_error', 'Google Drive connection test failed.');
+    if (stillConnected()) cfgSet(db, 'last_error', 'Google Drive connection test failed.');
     throw new GoogleDriveStorageError(
       'DOCUMENT_STORAGE_CONNECTION_TEST_FAILED',
       'The Google Drive connection test failed.',
@@ -473,15 +616,16 @@ export async function testConnection() {
   }
 }
 
-export function disconnect() {
-  const count = driveDocumentCount();
+/** @param {import('../authorize/index.ts').Database} db */
+export function disconnect(db) {
+  const count = driveDocumentCount(db);
   if (count > 0) {
     throw new GoogleDriveStorageError(
       'DOCUMENT_STORAGE_CONFIG_PROTECTED',
       'Google Drive cannot be disconnected while Drive-backed documents exist.'
     );
   }
-  if (selectedBackend() === 'google_drive') {
+  if (selectedBackend(db) === 'google_drive') {
     throw new GoogleDriveStorageError(
       'DOCUMENT_STORAGE_CONFIG_PROTECTED',
       'Select another upload destination before disconnecting Google Drive.'
@@ -490,7 +634,7 @@ export function disconnect() {
   // Escape LIKE wildcards in the prefix so each literal underscore stays literal;
   // otherwise the sweep could widen to unrelated document_storage_* keys.
   const escapedPrefix = CONFIG_PREFIX.replace(/[\\%_]/g, '\\$&');
-  db.get().prepare("DELETE FROM sync_config WHERE key LIKE ? ESCAPE '\\'")
+  db.prepare("DELETE FROM sync_config WHERE key LIKE ? ESCAPE '\\'")
     .run(`${escapedPrefix}%`);
   log.info('Google Drive disconnected without revoking shared OAuth credentials.');
 }

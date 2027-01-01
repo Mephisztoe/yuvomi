@@ -20,11 +20,10 @@
 // --------------------------------------------------------
 
 import { createLogger } from '../logger.js';
-import * as outbound from './calendar-outbound.js';
+import * as outbound from './calendar-outbound/index.js';
 import { patchICSEvent } from '../utils/ics-patch.js';
 import { eventDateTimeFields, rruleForDtstart } from '../utils/ics-datetime.js';
 import { householdTimeZone } from '../utils/timezone.js';
-import * as db from '../db.js';
 import { nearestIcalColorName } from '../utils/ical-color.js';
 import { calendarDisplayName } from '../utils/calendar-meta.js';
 import { outboundEvent, outboundRecurrenceRule } from './outbound-dtstart.js';
@@ -32,6 +31,8 @@ import { icsSnapshot } from './outbound-echo.js';
 import { findObjectWithUid } from '../utils/own-uid.js';
 import { upsertExternalCalendar } from './external-calendars.js';
 import { isOriginRefusal, isAccountWideRefusal, sameObjectAddress, collectionUrlOf } from '../utils/caldav-client.js';
+
+/** @typedef {ReturnType<typeof import('../db.js').get>} Connection */
 
 const log = createLogger('CalDAVOutbound');
 
@@ -126,9 +127,9 @@ export class ObjectIndex extends Map {
  * Name und Farbe kommen aus der Kontoauswahl, also dieselben Werte, die der
  * Inbound schreibt: der Helfer überschreibt beide, und ein null hätte die Farbe
  * einer bestehenden Kalenderzeile bis dahin gelöscht.
+ * @param {Connection} conn
  */
-function applyMove(eventId, source, calendarUrl, destCal, objectUrl, accountId = null) {
-  const conn = db.get();
+function applyMove(conn, eventId, source, calendarUrl, destCal, objectUrl, accountId = null) {
   // Zwei Konten können dieselbe Kalender-URL führen, mit eigenem Namen und
   // eigener Farbe: gelesen wird die Auswahl des Kontos, das umgezogen hat.
   const selected = accountId == null
@@ -143,13 +144,15 @@ function applyMove(eventId, source, calendarUrl, destCal, objectUrl, accountId =
   ).get(source, calendarUrl);
 
   const calRefId = upsertExternalCalendar(
-    source, calendarUrl,
+    conn, source, calendarUrl,
     selected?.calendar_name || known?.name || calendarDisplayName(destCal.displayName, calendarUrl),
     selected ? selected.calendar_color : (known?.color ?? null),
   );
-  conn.prepare(
-    'UPDATE calendar_events SET calendar_ref_id = ?, external_object_url = ? WHERE id = ?'
-  ).run(calRefId, objectUrl, eventId);
+  // One object holds the series and its changed occurrences: every row of it moved along (#4059).
+  const event = conn.prepare('SELECT * FROM calendar_events WHERE id = ?').get(eventId);
+  if (!event) return;
+  const move = conn.prepare('UPDATE calendar_events SET calendar_ref_id = ?, external_object_url = ? WHERE id = ?');
+  for (const row of [event, ...outbound.rowsOfSameObject(conn, event)]) move.run(calRefId, objectUrl, row.id);
 }
 
 /**
@@ -167,12 +170,13 @@ function applyMove(eventId, source, calendarUrl, destCal, objectUrl, accountId =
  * `server/utils/sync-lock.js`: ein paralleler Durchgang räumte ihn sonst ab,
  * bevor der Umzug hier ankommt, und die Kopie im Ziel bliebe stehen, bis der
  * nächste Inbound-Lauf den gelöschten Termin von dort neu importiert.
+ * @param {Connection} conn
  */
-function deletedByUser(source, uid, sourceObjectUrl, sourceCalendarUrl, accountId = null) {
+function deletedByUser(conn, source, uid, sourceObjectUrl, sourceCalendarUrl, accountId = null) {
   // Der Tombstone der Route trägt das Konto der gelöschten Zeile; der eines
   // anderen Kontos mit derselben UID meint einen anderen Termin.
   const ofAccount = accountId == null ? '' : ' AND caldav_account_id = ?';
-  return !!db.get().prepare(`
+  return !!conn.prepare(`
     SELECT 1 FROM calendar_pending_deletions
     WHERE source = ? AND event_external_id = ?${ofAccount}
       AND (object_url = ? OR (object_url IS NULL AND calendar_external_id = ?))
@@ -310,10 +314,12 @@ export async function fetchObjectsByUrl(client, wanted) {
  * Löschauftrag für einen anderen bleibt liegen (#1884), siehe
  * `processPendingDeletions`. `stop`: das Stoppsignal des ganzen Versuchs,
  * geteilt mit seinen Uploads (#2565).
+ * @param {Connection} conn
  * @returns {Promise<{deleted:number,updated:number}>}
+ * `skip`: siehe `processPendingDeletions`.
  */
-export async function flushAccount(client, source, {
-  deletions, updates, needsCalendars, accountId = null, isSelected = null, stop = outbound.createRefusalStop(),
+export async function flushAccount(conn, client, source, {
+  deletions, updates, needsCalendars, accountId = null, isSelected = null, stop = outbound.createRefusalStop(), skip = undefined,
 }) {
   const wanted = updates
     .filter((e) => e.external_object_url)
@@ -348,8 +354,8 @@ export async function flushAccount(client, source, {
   // Ein Stoppsignal für Löschen und Ändern (#1863). Der Aufrufer reicht es
   // weiter an die Uploads desselben Versuchs (#2565): eine kontoweite Absage
   // hier hält auch sie zurück.
-  const deleted = deletions.length ? await processPendingDeletions(client, source, objectIndex, null, { accountId, isSelected, stop }) : 0;
-  const updated = objectIndex.size ? await processPendingUpdates(client, source, objectIndex, calendarsByUrl, { accountId, stop }) : 0;
+  const deleted = deletions.length ? await processPendingDeletions(conn, client, source, objectIndex, null, { accountId, isSelected, stop, skip }) : 0;
+  const updated = objectIndex.size ? await processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl, { accountId, stop }) : 0;
   return { deleted, updated };
 }
 
@@ -396,6 +402,7 @@ export async function flushAccount(client, source, {
  * wird. Gefragt wird je Auftrag unmittelbar vor seiner Anfrage: davor liegen
  * die awaits der Aufträge davor, und die Auswahl kann sich in jedem ändern.
  *
+ * @param {Connection} conn
  * @param {object} client       tsdav-Client
  * @param {string} source       'caldav' | 'apple'
  * @param {Map}    objectIndex  UID → { url, etag, data, calendarUrl } aus dem Inbound dieses Laufs
@@ -411,15 +418,18 @@ export async function flushAccount(client, source, {
  * @param {object} [scope.stop] Stoppsignal des Durchgangs (`createRefusalStop`, #1863);
  *   nach einer kontoweiten Absage geht keine weitere Anfrage hinaus, die
  *   Aufträge bleiben ohne Versuch. Der Aufrufer teilt es mit `processPendingUpdates`.
+ * @param {(row: any) => boolean} [scope.skip] Aufträge, die ein anderer Weg erledigt
+ *   (Termine, die iCloud verlassen, icloud-removal.js)
  * @returns {Promise<number>} erledigte Tombstones - auch die, die ohne Anfrage fielen
  */
-export async function processPendingDeletions(client, source, objectIndex, ownCalendarUrls = null, {
-  accountId = null, complete = true, isSelected = null, outcome = null, stop = outbound.createRefusalStop(),
+export async function processPendingDeletions(conn, client, source, objectIndex, ownCalendarUrls = null, {
+  accountId = null, complete = true, isSelected = null, outcome = null, stop = outbound.createRefusalStop(), skip = undefined,
 } = {}) {
-  const rows = outbound.pendingDeletions(source, { accountId });
+  const rows = outbound.pendingDeletions(conn, source, { accountId }).filter((/** @type {any} */ row) => !skip?.(row));
   if (rows.length === 0) return 0;
 
   const index = accountId == null ? null : ObjectIndex.from(objectIndex);
+  const refOfCalendar = conn.prepare('SELECT id FROM external_calendars WHERE source = ? AND external_id = ?');
 
   let done = 0;
   for (const row of rows) {
@@ -429,6 +439,20 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
     if (ownCalendarUrls && row.calendar_external_id && !ownCalendarUrls.has(row.calendar_external_id)) continue;
     // Abgewählt (#1884): dort wird nichts gelöscht, und der Auftrag altert nicht.
     if (isSelected && row.calendar_external_id && !isSelected(row.calendar_external_id)) continue;
+
+    // Ein Auftrag von vor der Sperre in `queueEventDeletion`: er gilt einem
+    // Vorkommen, dessen Objekt noch die Serie trägt. Er fällt, statt sie
+    // mitzunehmen, und der nächste Abruf bringt das Vorkommen zurück.
+    if (outbound.sharedObjectOf(conn, {
+      external_source: source, external_calendar_id: row.event_external_id,
+      external_object_url: row.object_url, caldav_account_id: accountId,
+      calendar_ref_id: refOfCalendar.get(source, row.calendar_external_id)?.id ?? null,
+    })) {
+      log.warn(`[${label(source)}] The pending deletion of ${row.event_external_id} would remove its whole series, dropping it.`);
+      outbound.dropDeletion(conn, row.id);
+      done++;
+      continue;
+    }
 
     let known;
     let url;
@@ -447,7 +471,7 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
       const otherState = seen?.entry?.etag && seen.entry.etag !== row.etag;
       if (otherEvent || otherState) {
         log.info(`[${label(source)}] The entry of event ${row.event_external_id} in its old calendar has changed since its removal was queued, dropping the pending deletion.`);
-        outbound.dropDeletion(row.id);
+        outbound.dropDeletion(conn, row.id);
         done++;
         continue;
       }
@@ -464,7 +488,7 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
         url = row.object_url;
       } else if (row.object_url && ownCalendarUrls) {
         log.info(`[${label(source)}] Another entry now lives at the stored address of event ${row.event_external_id}, dropping the pending deletion.`);
-        outbound.dropDeletion(row.id);
+        outbound.dropDeletion(conn, row.id);
         done++;
         continue;
       } else {
@@ -483,7 +507,7 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
       // dort bereits weg und der Tombstone hat sein Ziel erreicht.
       if (ownCalendarUrls) {
         log.info(`[${label(source)}] Event ${row.event_external_id} is no longer on the server, dropping the pending deletion.`);
-        outbound.dropDeletion(row.id);
+        outbound.dropDeletion(conn, row.id);
         done++;
       }
       continue;
@@ -495,7 +519,7 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
 
     try {
       await client.deleteCalendarObject({ calendarObject: { url, etag: conditional ? row.etag : known?.etag } });
-      outbound.dropDeletion(row.id);
+      outbound.dropDeletion(conn, row.id);
       done++;
       if (outcome) outcome.sent++;
     } catch (err) {
@@ -505,7 +529,7 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
       // die Vorbedingung schützt.
       if (conditional && outbound.outboundErrorStatus(err) === 412) {
         log.info(`[${label(source)}] The entry of event ${row.event_external_id} in its old calendar has changed since its removal was queued, dropping the pending deletion.`);
-        outbound.dropDeletion(row.id);
+        outbound.dropDeletion(conn, row.id);
         done++;
         continue;
       }
@@ -513,14 +537,14 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
         // Nichts wurde gesendet.
         if (ownCalendarUrls) {
           log.warn(`[${label(source)}] The stored address of event ${row.event_external_id} is not on the server of its account and the account does not hold the entry, dropping the pending deletion.`);
-          outbound.dropDeletion(row.id);
+          outbound.dropDeletion(conn, row.id);
           done++;
         } else {
           log.warn(`[${label(source)}] The stored address of event ${row.event_external_id} is not on the server of its account, leaving its deletion to the next sync run.`);
         }
         continue;
       }
-      if (outbound.handleDeletionError(err, row, label(source), {
+      if (outbound.handleDeletionError(conn, err, row, label(source), {
         failureAction: outbound.davFailureAction, onWait: (refusal) => stop.trip(refusal, collectionUrlOf(url)),
       })
           && outbound.classifyOutboundError(err) === 'settled') {
@@ -541,6 +565,7 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
  * gespeicherte Adresse wählt nur aus; weicht sie ab, wird sie nach dem Senden
  * nachgezogen.
  *
+ * @param {Connection} conn
  * @param {Map|null} [calendarsByUrl] Kalender-URL → Collection; `null`, wenn die
  *                                    Auflistung gescheitert ist (Umzüge warten dann)
  * @param {object} [scope]
@@ -549,20 +574,20 @@ export async function processPendingDeletions(client, source, objectIndex, ownCa
  * @param {object} [scope.stop] Stoppsignal des Durchgangs (#1863), siehe `processPendingDeletions`
  * @returns {Promise<number>} erfolgreich verarbeitete Termine
  */
-export async function processPendingUpdates(client, source, objectIndex, calendarsByUrl = null, {
+export async function processPendingUpdates(conn, client, source, objectIndex, calendarsByUrl = null, {
   accountId = null, fullRun = false, stop = outbound.createRefusalStop(),
 } = {}) {
-  const events = outbound.pendingUpdates(source, { accountId });
+  const events = outbound.pendingUpdates(conn, source, { accountId });
   if (events.length === 0) return 0;
 
   const index = accountId == null ? null : ObjectIndex.from(objectIndex);
-  const calendarOfRow = index ? db.get().prepare(
+  const calendarOfRow = index ? conn.prepare(
     'SELECT external_id FROM external_calendars WHERE id = ? AND source = ?'
   ) : null;
 
   // Einmal je Lauf, nicht je Termin: die Zone steht in sync_config und aendert
   // sich waehrend eines Sync-Durchlaufs nicht.
-  const zone = householdTimeZone(db.get());
+  const zone = householdTimeZone(conn);
 
   let done = 0;
   for (const event of events) {
@@ -599,14 +624,16 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
 
     // Frisch nachladen: zwischen der Auswahl und hier liegt ein await, in dem eine
     // weitere Bearbeitung eingetroffen sein kann.
-    const fresh = outbound.reloadEvent(event.id);
+    const fresh = outbound.reloadEvent(conn, event.id);
     if (!fresh) continue; // parallel gelöscht - der Tombstone-Pfad übernimmt
+    // In demselben await kann jemand verlangt haben, dass er iCloud verlässt.
+    if (source === 'apple' && outbound.rowsLeavingIcloud(conn, { refused: true }).has(event.id)) continue;
 
     const { fields, tzid } = icsFieldsForEvent(fresh, zone);
     const patched = patchICSEvent(known.data, event.external_calendar_id, fields, { tzid });
     if (!patched) {
       log.warn(`[${label(source)}] Event ${event.external_calendar_id} has no editable VEVENT in its calendar object, dropping its update.`);
-      outbound.clearOutbound(event.id);
+      outbound.clearOutbound(conn, event.id);
       continue;
     }
 
@@ -617,7 +644,11 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
     });
 
     // ── Wechsel des Zielkalenders: anlegen im Ziel, löschen in der Quelle ──────
-    const moveTo = event.outbound_move_to;
+    // Aus `fresh`, nicht aus der Liste: während der Termine davor kann der Nutzer
+    // ein anderes Ziel gewählt oder den Umzug zurückgenommen haben (#2944).
+    const moveTo = fresh.outbound_move_to;
+    // Nach einem await gilt: es fällt nur die Vormerkung, über die entschieden wurde.
+    const dropMove = (/** @type {number} */ id) => outbound.clearOutboundMove(conn, id, moveTo);
     if (moveTo && moveTo !== known.calendarUrl) {
       // Kalenderliste unbekannt (Auflistung gescheitert): der Umzug bleibt
       // vorgemerkt, der Sync-Lauf entscheidet mit einer echten Liste.
@@ -625,7 +656,7 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
       const destCal = calendarsByUrl.get(moveTo);
       if (!destCal) {
         log.warn(`[${label(source)}] Destination calendar ${moveTo} is not available, keeping event ${event.id} where it is.`);
-        outbound.clearOutboundMove(event.id);
+        dropMove(event.id);
       } else if (stop.blocks(destCal.url)) {
         continue;
       } else {
@@ -674,9 +705,9 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
           //
           // Gelesen VOR der Vormerkung darunter: die legt selbst einen Auftrag
           // für die Quelle an, und an genau dem erkennt deletedByUser den Nutzer.
-          const stillThere    = !!outbound.reloadEvent(event.id);
+          const stillThere    = !!outbound.reloadEvent(conn, event.id);
           const userDeletedIt = !stillThere
-            && deletedByUser(source, event.external_calendar_id, event.external_object_url || url, known.calendarUrl, accountId);
+            && deletedByUser(conn, source, event.external_calendar_id, event.external_object_url || url, known.calendarUrl, accountId);
 
           // Die Quelle hat ihr Löschen abgelehnt (#1861). Die Kopie liegt im
           // Ziel, der Umzug ist also zur Hälfte vollzogen - und galt bisher als
@@ -693,7 +724,7 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
             // kopiert hat (#1883): sein ETag geht mit. Nach einem 412 ist
             // gerade dieser Stand schon überholt - dann bleibt der Auftrag
             // ohne Bedingung, wie vor #1883.
-            const queued = outbound.queueRefusedDeletion({
+            const queued = outbound.queueRefusedDeletion(conn, {
               source, calendarExternalId: known.calendarUrl,
               eventExternalId: event.external_calendar_id, objectUrl: known.url, accountId,
               etag: outbound.outboundErrorStatus(sourceRefusal) === 412 ? null : (known.etag ?? null),
@@ -707,28 +738,28 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
               // wie jeder gescheiterte Umzug wieder (die Kopie im Ziel wird
               // dabei übernommen) - bis die Quelle fort ist oder aufgegeben wird.
               log.warn(`[${label(source)}] Event ${event.id} was copied to ${moveTo} but could not be removed from its old calendar (${sourceRefusal.message}), and another account already has a pending deletion for that entry; the move stays pending.`);
-              outbound.handleUpdateError(sourceRefusal, event, 'move', label(source), outbound.clearOutboundMove, dav(collectionUrlOf(url)));
+              outbound.handleUpdateError(conn, sourceRefusal, event, 'move', label(source), dropMove, dav(collectionUrlOf(url)));
               continue;
             }
           }
 
           if (!stillThere) {
             if (userDeletedIt) {
-              outbound.queueDeletion({
+              outbound.queueDeletion(conn, {
                 source, calendarExternalId: moveTo, eventExternalId: event.external_calendar_id, objectUrl, accountId,
               });
               log.warn(`[${label(source)}] Event ${event.id} was deleted during its move, queued the deletion of its copy in ${moveTo}.`);
             }
             continue;
           }
-          applyMove(event.id, source, moveTo, destCal, objectUrl, accountId);
+          applyMove(conn, event.id, source, moveTo, destCal, objectUrl, accountId);
           // Das Objekt im Ziel ist ab jetzt das gewollte: ein Auftrag aus einem
           // früheren Umzug in die Gegenrichtung darf es nicht mehr treffen.
-          outbound.dropDeletionsIn({
+          outbound.dropDeletionsIn(conn, {
             source, calendarExternalId: moveTo, eventExternalId: event.external_calendar_id, accountId,
           });
           // Mit dem Anlegen ging der Patch hinaus: sein Schnappschuss (#1956).
-          outbound.settleOutbound(fresh, moveTo, fresh, { snapshot: icsSnapshot(fresh, patched, event.external_calendar_id, zone) });
+          outbound.settleOutbound(conn, fresh, moveTo, fresh, { snapshot: icsSnapshot(fresh, patched, event.external_calendar_id, zone) });
           done++;
           continue; // der Patch ist mit dem Anlegen bereits geschrieben
         } catch (err) {
@@ -737,18 +768,18 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
           // im bisherigen Kalender hinaus. handleUpdateError läse es als
           // "erledigt" und nähme die Bearbeitung mit.
           if (outbound.classifyOutboundError(err) !== 'settled') {
-            outbound.handleUpdateError(err, event, 'move', label(source), outbound.clearOutboundMove, dav(destCal.url));
+            outbound.handleUpdateError(conn, err, event, 'move', label(source), dropMove, dav(destCal.url));
             continue;
           }
           log.warn(`[${label(source)}] Destination calendar ${moveTo} no longer accepts event ${event.id} (${err.message}), keeping it where it is.`);
-          outbound.clearOutboundMove(event.id);
+          dropMove(event.id);
         }
       }
     } else if (moveTo) {
-      outbound.clearOutboundMove(event.id);
+      dropMove(event.id);
     }
 
-    if (!event.outbound_dirty) continue;
+    if (!fresh.outbound_dirty) continue;
 
     try {
       await client.updateCalendarObject({
@@ -756,11 +787,11 @@ export async function processPendingUpdates(client, source, objectIndex, calenda
       });
       // Die Adresse kam aus dem Abruf; die Zeile merkt sich die, an der ihr
       // Objekt wirklich liegt.
-      if (index && url !== event.external_object_url) outbound.recordObjectUrl(event.id, url);
-      outbound.settleOutbound(fresh, null, fresh, { snapshot: icsSnapshot(fresh, patched, event.external_calendar_id, zone) });
+      if (index && url !== event.external_object_url) outbound.recordObjectUrl(conn, event.id, url);
+      outbound.settleOutbound(conn, fresh, null, fresh, { snapshot: icsSnapshot(fresh, patched, event.external_calendar_id, zone) });
       done++;
     } catch (err) {
-      outbound.handleUpdateError(err, event, 'update', label(source), outbound.clearOutbound, dav(collectionUrlOf(url)));
+      outbound.handleUpdateError(conn, err, event, 'update', label(source), (/** @type {number} */ id) => outbound.clearOutbound(conn, id), dav(collectionUrlOf(url)));
     }
   }
   return done;

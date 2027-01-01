@@ -2,7 +2,7 @@
  * Modul: Eingabe-Bausteine und Dialogregeln (Critique R24, Schritt 3)
  * Zweck: Die Bausteine, die die Critique vom 26.10. app-weit vereinheitlicht
  *        hat, und dass ihre Aufrufer sie benutzen:
- *          - das Intervall als Satz (utils/interval-sentence.js): "Alle [2]
+ *          - das Intervall als Satz (utils/interval-sentence.ts): "Alle [2]
  *            Wochen" in Entsorgung, Abos und Haushaltshilfe, die Wortstellung
  *            aus dem Locale-Text;
  *          - die Zeitspanne Beginn/Ende in EINER Zeile (`.form-pair`) im
@@ -13,10 +13,20 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
+import { birthdayEditor } from './birthdays-harness.js';
+import { withBudget } from './budget-harness.js';
+import { DESKTOP, PHONE } from './css-cascade.js';
+import { appCss, live, one, within } from './drawn-app.js';
+import { select } from './fake-dom.js';
+import { withHousekeeping } from './housekeeping-harness.js';
+import { markupOf } from './lit-markup.js';
+import { withMeals } from './meals-harness.js';
+import { withStage } from './overview-harness/stage.js';
+import { readFileSync } from './read-source.js';
+import { shiftTypeRow, withSchedule } from './schedule-harness.js';
 
-const read = (f) => readFileSync(new URL(`../public/${f}`, import.meta.url), 'utf8');
-const { intervalSentenceHtml } = await import('../public/utils/interval-sentence.js');
+const { intervalSentenceHtml } = await import('../public/utils/interval-sentence.ts');
 
 // Echte Saetze einer Sprache fuer den Loader-Stub von t() (globalThis.__tDict).
 const localeDict = (locale) => {
@@ -26,7 +36,12 @@ const localeDict = (locale) => {
 const withLocale = (locale, fn) => {
   globalThis.__tDict = localeDict(locale);
   globalThis.__locale = locale;
-  try { return fn(); } finally { delete globalThis.__tDict; delete globalThis.__locale; }
+  const reset = () => { delete globalThis.__tDict; delete globalThis.__locale; };
+  let result;
+  try { result = fn(); } catch (err) { reset(); throw err; }
+  if (typeof result?.then === 'function') return result.finally(reset);
+  reset();
+  return result;
 };
 const words = (html) => [...html.matchAll(/<span class="interval-sentence__word"[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]);
 
@@ -85,81 +100,171 @@ test('Intervall-Satz: jede Sprache hat die vier Saetze mit genau einem {{count}}
   }
 });
 
-test('Intervall-Satz: Entsorgung, Abos und Haushaltshilfe benutzen ihn (Critique R24)', () => {
-  const waste = read('pages/waste.js');
-  assert.match(waste, /intervalSentenceHtml\(\{\s*key: kind === 'weekly' \? 'common\.everyNWeeks' : 'common\.everyNMonths'/);
-  assert.match(waste, /setIntervalSentenceKey\(panel\.querySelector\('\.wsm-interval-sentence'\)/, 'der Satz folgt der Wiederholung');
-  assert.doesNotMatch(waste, /intervalLabelWeekly|intervalLabelMonthly/, 'kein Etikett "Alle N Wochen" mehr');
-  const subs = read('pages/subscriptions.js');
-  assert.match(subs, /intervalSentenceHtml\(\{\s*units: \{ id: 'subscription-cycle', options: state\.meta\.billing_cycles, selected: formCycle \}[\s\S]{0,200}count: subscription\?\.cycle_interval \|\| 1,/);
-  assert.match(subs, /t\(sentence, \{ count: subscription\.cycle_interval \}\)/, 'die Abo-Zeile sagt denselben Satz wie der Dialog');
-  assert.match(waste, /count: schedule\?\.interval \?\? 1,/, 'die Entsorgung nennt ihre Zahl - der Satz waehlt danach');
-  assert.doesNotMatch(subs, /comboboxMarkup\(\{\s*id: 'subscription-cycle'/, 'der Zyklus ist kein Suchfeld mehr');
-  const hk = read('pages/housekeeping.js');
-  assert.equal((hk.match(/intervalSentenceHtml\(\{\s*key: 'common\.everyNDays'/g) ?? []).length, 2, 'Anlegen und Bearbeiten einer Arbeit');
-  assert.equal((hk.match(/labelledBy: 'housekeeping-(?:create|edit)-frequency-label', count: /g) ?? []).length, 2, 'beide nennen ihre Zahl');
-  // Neu gesetzt wird beim Tippen ueber EINEN Listener am Dokument - kein Aufrufer verdrahtet ihn.
-  const util = read('utils/interval-sentence.js');
-  assert.match(util, /document\.addEventListener\('input', onChange\);\s*document\.addEventListener\('change', onChange\);/);
+test('Intervall-Satz: Abos fragen und sagen den Zyklus als Satz (Critique R24)', async () => {
+  // Die Entsorgung misst ihren Satz am gezeichneten Dialog: Schluessel je Wiederholung und
+  // Wechsel in test-waste-ui.js ("Termin-Dialog"), die Zahl der Serie in test-waste-page.js.
+  const abo = { id: 4, name: 'Zeitung', amount: 12, currency: 'EUR', status: 'active', billing_cycle: 'monthly', cycle_interval: 3, next_payment_date: '2026-11-20', monthly_base: 4, category_id: null, payment_method_id: null };
+  const answers = {
+    '/budget/subscriptions': { data: { subscriptions: [abo], summary: { active_count: 1, base_currency: 'EUR', monthly_total: 4, monthly_budget: 0, remaining_budget: null, by_category: [], by_payment_method: [] }, rates: null } },
+    '/budget/subscriptions/meta': { data: { categories: [], payment_methods: [], billing_cycles: ['weekly', 'monthly', 'yearly'], accounts: [] } },
+  };
+  await withBudget({ tab: 'subscriptions', answers }, async (page) => {
+    const { openSubscriptionModal } = await import('../public/pages/subscriptions/dialogs/subscription.ts');
+    const { cycleLabel } = await import('../public/pages/subscriptions/dates.ts');
+    /** @param {any} [subscription] */
+    const sentence = async (subscription) => {
+      openSubscriptionModal(subscription);
+      const panel = await page.dialog();
+      const group = one(panel, '.interval-sentence');
+      assert.equal(panel.querySelectorAll('#subscription-cycle').length, 1, 'ein Feld fuer den Zyklus');
+      const select = one(group, 'select#subscription-cycle');
+      return {
+        named: panel.querySelectorAll(`#${group.getAttribute('aria-labelledby')}`).length,
+        count: one(group, '#subscription-interval').getAttribute('value'),
+        units: select.querySelectorAll('option').map((o) => o.getAttribute('value')),
+        chosen: select.querySelectorAll('option').filter((o) => o.hasAttribute('selected')).map((o) => o.getAttribute('value')),
+        words: words(group.outerHTML).join(' '),
+      };
+    };
+    await withLocale('de', async () => {
+      assert.deepEqual(await sentence(abo), { named: 1, count: '3', units: ['weekly', 'monthly', 'yearly'], chosen: ['monthly'], words: 'Alle' });
+      assert.equal((await sentence()).count, '1', 'ein neues Abo beginnt mit jedem Monat');
+      assert.equal(cycleLabel(/** @type {any} */ (abo)), 'Alle 3 Monate', 'die Zeile sagt denselben Satz');
+    });
+    assert.match(one(page.container, '.subscription-card').textContent, /common\.everyNMonths/, 'und steht so in der Liste');
+  });
+});
+
+test('Intervall-Satz: die Haushaltshilfe fragt beim Anlegen und beim Bearbeiten einer Arbeit im Satz', async () => {
+  await withHousekeeping({}, async (page) => {
+    const { openTaskCreateModal } = await import('../public/pages/housekeeping/dialogs/task-create.ts');
+    const { openTaskEditModal } = await import('../public/pages/housekeeping/dialogs/task-edit.ts');
+    const ways = [
+      { open: () => openTaskCreateModal(/** @type {any} */ (page.container)), count: '7' },
+      { open: () => openTaskEditModal(/** @type {any} */ ({ id: 1, name: 'Fenster', area: 'Bad', frequency_days: 1 }), /** @type {any} */ (page.container)), count: '1' },
+    ];
+    for (const { open, count } of ways) {
+      withLocale('de', () => {
+        open();
+        const { panel } = page.openDialog();
+        const group = one(panel, '.interval-sentence');
+        assert.equal(panel.querySelectorAll(`#${group.getAttribute('aria-labelledby')}`).length, 1, 'die Gruppe traegt ihr Label');
+        const input = one(group, 'input[name="frequency_days"]');
+        assert.equal(String(/** @type {any} */ (input).value || input.getAttribute('value')), count);
+        assert.deepEqual(group.querySelectorAll('.interval-sentence__word').map((w) => w.textContent), ['Alle', count === '1' ? 'Tag' : 'Tage'], 'der Satz kennt seine Zahl');
+      });
+    }
+  });
+});
+
+test('Intervall-Satz: beim Tippen und beim Wechsel der Einheit folgen die Woerter, ohne dass ein Aufrufer etwas verdrahtet', async () => {
+  await withStage({}, async ({ doc }) => {
+    // Eine frische Fassung des Moduls: sein Listener haengt am Dokument, das beim Laden steht.
+    await import(/** @type {any} */ (`../public/utils/interval-sentence.ts?live=${Date.now()}`));
+    withLocale('de', () => {
+      doc.body.insertAdjacentHTML('beforeend', intervalSentenceHtml({ key: 'common.everyNWeeks', count: 2, countHtml: '<input id="n" type="number" value="2">', labelledBy: 'l' }));
+      const group = one(doc.body, '.interval-sentence');
+      const text = () => group.querySelectorAll('.interval-sentence__word').map((w) => w.textContent).join(' ');
+      const input = /** @type {any} */ (one(group, '#n'));
+      for (const [type, value, want] of [['input', '1', 'Alle Woche'], ['change', '3', 'Alle Wochen']]) {
+        input.value = value;
+        input.dispatchEvent({ type, bubbles: true });
+        assert.equal(text(), want, `${type}: ${value}`);
+      }
+    });
+  });
 });
 
 test('Schichtart: Beginn und Ende in EINER Zeile, das Symbol ohne durchgestrichenes Bild', async () => {
-  const { __test: schedule } = await import('../public/pages/schedule.js');
+  const { scheduleDoor: schedule } = await import('./schedule-door.js');
   const html = schedule.shiftFields({});
   assert.match(html, /<div class="form-pair schedule-time-pair"><div class="form-field[^"]*">[^]*?name="start_time"[^]*?<\/div><div class="form-field[^"]*">[^]*?name="end_time"[^]*?<\/div><\/div>$/, 'Beginn und Ende stehen als Paar');
   assert.doesNotMatch(html, /image-off/);
-  assert.match(html, /data-action="pick-shift-icon"><i data-lucide="plus"/, 'ohne Symbol das Plus der Auswahl');
-  assert.match(schedule.shiftFields({ icon: 'moon' }), /data-action="pick-shift-icon"><i data-lucide="moon"/);
-  assert.doesNotMatch(read('pages/schedule.js'), /'image-off'/);
+  assert.match(html, /data-action="pick-shift-icon"><i [^>]*data-lucide="plus"/, 'ohne Symbol das Plus der Auswahl');
+  assert.match(schedule.shiftFields({ icon: 'moon' }), /data-action="pick-shift-icon"><i [^>]*data-lucide="moon"/);
+  // Und so auch, wenn eine Vorlage oder die Auswahl das Symbol am offenen Formular setzt oder wegnimmt,
+  // und in der Liste an einer Schichtart ohne Symbol.
+  await withSchedule({ path: '/schedule/planning', types: [shiftTypeRow()] }, async (page) => {
+    const { setShiftIconButtonIcon } = await import('../public/pages/schedule/presets.ts');
+    const { shiftTypeRow: row } = await import('../public/pages/schedule/views/shift-types.ts');
+    page.container.insertAdjacentHTML('beforeend', `<div id="probe">${html}${markupOf(row(/** @type {any} */ (shiftTypeRow())))}</div>`);
+    const button = one(page.container, '#probe [data-action="pick-shift-icon"]');
+    const icons = () => button.querySelectorAll('svg').map((el) => String(el.getAttribute('class')));
+    setShiftIconButtonIcon(/** @type {any} */ (button), 'moon');
+    assert.deepEqual(icons(), ['lucide lucide-moon']);
+    setShiftIconButtonIcon(/** @type {any} */ (button), null);
+    assert.deepEqual(icons(), ['lucide lucide-plus'], 'weggenommen: wieder das Plus');
+    assert.equal(page.container.querySelectorAll('#probe .schedule-type-row > :is(i, svg)').length, 0, 'die Zeile zeigt kein Ersatzbild');
+    assert.equal(page.container.querySelectorAll('[data-lucide="image-off"], .lucide-image-off').length, 0);
+  });
 });
 
 // R24, Critique G1-Geburtstage-P3-1 (Hinweis-Ort): „Jeder Geburtstag wird
 // automatisch zum Kalender ... hinzugefuegt" stand unter dem Aufklapper ueber
 // dem Fuss - nach dem Ausfuellen. Jetzt ist er der Hinweis des Datumsfelds.
-test('Geburtstag: der Kalender-Hinweis steht am Datum, nicht ueber dem Fuss', () => {
-  const bd = read('pages/birthdays.js');
-  const field = bd.slice(bd.indexOf("id: 'bd-birth-date',"), bd.indexOf('})}', bd.indexOf("id: 'bd-birth-date',")));
-  assert.match(field, /hint: t\('birthdays\.calendarHint'\)/, 'der Hinweis des Datumsfelds');
-  assert.doesNotMatch(bd, /birthday-modal__hint/, 'kein zweiter Ort ueber dem Fuss');
+test('Geburtstag: der Kalender-Hinweis steht am Datum, nicht ueber dem Fuss', async () => {
+  const editor = await birthdayEditor();
+  assert.ok(editor, 'der Editor geht auf');
+  const hints = select(editor.root, '.form-hint').filter((el) => el.textContent.includes('birthdays.calendarHint'));
+  assert.equal(hints.length, 1, 'der Hinweis steht genau einmal');
+  const group = hints[0].closest('.form-group');
+  assert.ok(group && select(group, '#bd-birth-date').length === 1, 'als Hinweis des Datumsfelds');
+  assert.equal(select(editor.root, '.birthday-modal__hint').length, 0, 'kein zweiter Ort ueber dem Fuss');
+  assert.equal(select(editor.root, 'details.form-advanced').filter((el) => el.textContent.includes('birthdays.calendarHint')).length, 0,
+    'nicht unter dem Aufklapper');
 });
 
 test('Bild: das Vorschaubild ist der EINE Knopf, das Abzeichen sagt "aenderbar", Entfernen nur als Text mit Bild', async () => {
-  const { mediaPickerBadgeHtml } = await import('../public/utils/media-picker.js');
+  const { mediaPickerBadgeHtml } = await import('../public/utils/media-picker.ts');
   assert.equal(mediaPickerBadgeHtml(), '<span class="media-picker__badge" aria-hidden="true"><i data-lucide="pencil"></i></span>');
-  const bd = read('pages/birthdays.js');
-  const editor = bd.slice(bd.indexOf('<div class="birthday-modal__photo-wrap">'), bd.indexOf('<div class="birthday-modal__fields">'));
-  assert.match(editor, /<span class="media-picker">\s*<button type="button" class="birthday-avatar-editor" id="birthday-preview"[\s\S]*?<\/button>\s*\$\{mediaPickerBadgeHtml\(\)\}\s*<\/span>/);
-  assert.doesNotMatch(bd, /bd-photo-edit|birthday-modal__photo-action/, 'kein zweiter Knopf mit demselben Stift');
-  assert.match(editor, /class="btn btn--ghost btn--sm media-picker__remove" id="bd-remove-photo"\$\{photoData \? '' : ' hidden'\}>\$\{t\('birthdays\.removePhoto'\)\}<\/button>/);
-  const { eachRule } = await import('./css-rules.js');
-  const layout = [...eachRule(readFileSync(new URL('../public/styles/layout.css', import.meta.url), 'utf8'))].filter((r) => !r.at.length);
-  const badge = layout.find((r) => r.selector.trim() === '.media-picker__badge');
-  assert.match(badge?.body ?? '', /pointer-events:\s*none/, 'das Abzeichen nimmt dem Knopf keinen Tipp');
-  assert.match(badge?.body ?? '', /position:\s*absolute/);
-});
-
-test('Kontakte: "+ Telefonnummer hinzufuegen" ist eine leise Zeilenaktion an der Feldkante, "Jahr unbekannt" ein Schalter', async () => {
-  const src = read('pages/contacts.js');
-  assert.match(src, /class="btn btn--ghost btn--sm contact-mv-add" data-mv-add/);
-  const { eachRule } = await import('./css-rules.js');
-  const add = [...eachRule(readFileSync(new URL('../public/styles/contacts.css', import.meta.url), 'utf8'))].find((r) => r.selector.trim() === '.contact-mv-add');
-  assert.match(add?.body ?? '', /align-self:\s*flex-start/);
-  // Der Geburtstag des Kontakts nimmt den geteilten Baustein, dessen "Jahr
-  // unbekannt" ein Schalter ist (role=switch) - kein Kaestchen.
-  assert.match(src, /birthDateFieldHtml\(\{\s*id: 'cm-birthday'/);
-  assert.match(read('utils/birth-date.js'), /<input type="checkbox" role="switch" id="\$\{esc\(id\)\}-year-unknown"/);
+  /** @param {string | null} photo */
+  const photoWrap = async (photo) => {
+    const opened = await birthdayEditor({ mode: 'edit', birthday: { id: 9, name: 'Oma Erna', birth_date: '1950-04-03', photo_data: photo } });
+    assert.ok(opened, 'der Editor geht auf');
+    const [wrap] = select(opened.root, '.birthday-modal__photo-wrap');
+    assert.ok(wrap, 'der Bildbereich steht');
+    return { root: opened.root, wrap };
+  };
+  const { root, wrap } = await photoWrap(null);
+  const [picker] = select(wrap, '.media-picker');
+  assert.ok(picker, 'Bild und Abzeichen stehen in einem media-picker');
+  const [preview, badgeEl, ...rest] = picker.children;
+  assert.equal(rest.length, 0, 'nichts weiter im media-picker');
+  assert.equal(preview?.tagName, 'BUTTON', 'das Vorschaubild ist der Knopf');
+  assert.equal(preview.getAttribute('id'), 'birthday-preview');
+  assert.equal(preview.getAttribute('type'), 'button');
+  assert.ok(preview.classList.contains('birthday-avatar-editor'));
+  assert.equal(badgeEl?.outerHTML, mediaPickerBadgeHtml(), 'daneben das geteilte Abzeichen');
+  assert.equal(select(root, '#bd-photo-edit, .birthday-modal__photo-action').length, 0, 'kein zweiter Knopf mit demselben Stift');
+  assert.equal(select(root, 'button').filter((b) => select(b, '[data-lucide="pencil"]').length).length, 0,
+    'der Stift ist kein Knopf');
+  const [remove] = select(wrap, '#bd-remove-photo');
+  assert.ok(remove, 'Entfernen steht im Bildbereich');
+  assert.equal(remove.tagName, 'BUTTON');
+  assert.equal(remove.getAttribute('type'), 'button');
+  assert.deepEqual([...remove.classList].sort(), ['btn', 'btn--ghost', 'btn--sm', 'media-picker__remove'], 'ein leiser Textknopf');
+  assert.equal(remove.textContent, 'birthdays.removePhoto', 'nur Text, kein Symbol');
+  assert.ok(remove.hasAttribute('hidden'), 'ohne Bild kein Entfernen');
+  assert.ok(!select((await photoWrap('data:image/png;base64,AAAA')).wrap, '#bd-remove-photo')[0]?.hasAttribute('hidden'), 'mit Bild steht es');
+  const css = appCss('birthdays.css');
+  for (const env of [PHONE, DESKTOP]) {
+    const at = (/** @type {string} */ prop) => css.value(/** @type {any} */ (badgeEl), prop, { env: within(css, env), state: live() });
+    assert.equal(at('pointer-events'), 'none', 'das Abzeichen nimmt dem Knopf keinen Tipp');
+    assert.equal(at('position'), 'absolute');
+  }
 });
 
 test('Dialogregel Erstfokus: dialogInitialFocus - Anlegen das erste Feld, Bearbeiten "edit" (Loader-Stub gleich)', async () => {
-  const src = read('components/modal.js');
-  const body = src.slice(src.indexOf('export function dialogInitialFocus('), src.indexOf('\n}\n', src.indexOf('export function dialogInitialFocus(')));
-  // R24 S11: ein Dialog, dessen erstes Pflichtfeld eine Auswahl ist, nennt sie (Selektor).
-  assert.match(body, /export function dialogInitialFocus\(isEdit, required = 'first-field'\) \{\s*return isEdit \? 'edit' : required;/);
-  const { dialogInitialFocus } = await import('/components/modal.js');
-  assert.equal(dialogInitialFocus(true), 'edit');
-  assert.equal(dialogInitialFocus(false), 'first-field');
-  assert.equal(dialogInitialFocus(false, '#activity-type'), '#activity-type');
-  assert.equal(dialogInitialFocus(true, '#activity-type'), 'edit', 'Bearbeiten bleibt am Finger der Titel');
+  const real = await import('../public/components/modal/focus-trap.ts');
+  const stub = await import('/components/modal/index.ts');
+  assert.notEqual(real.dialogInitialFocus, stub.dialogInitialFocus, 'Reichweite: die echte Fassung und der Stub');
+  for (const { dialogInitialFocus } of [real, stub]) {
+    assert.equal(dialogInitialFocus(true), 'edit');
+    assert.equal(dialogInitialFocus(false), 'first-field');
+    // R24 S11: ein Dialog, dessen erstes Pflichtfeld eine Auswahl ist, nennt sie (Selektor).
+    assert.equal(dialogInitialFocus(false, '#activity-type'), '#activity-type');
+    assert.equal(dialogInitialFocus(true, '#activity-type'), 'edit', 'Bearbeiten bleibt am Finger der Titel');
+  }
 });
 
 // --------------------------------------------------------------------------
@@ -168,8 +273,8 @@ test('Dialogregel Erstfokus: dialogInitialFocus - Anlegen das erste Feld, Bearbe
 // Ein Baustein fuer Rezept (Leseblatt, Detailspalte) und Mahlzeit-Dialog. Er
 // ersetzt das Faktorfeld "Zutaten skalieren" (Schritt 0,1), das nur mit
 // gewaehltem Rezept wirkte und sonst still blieb.
-const stepper = await import('../public/utils/servings-stepper.js');
-const scale = await import('../public/utils/scale-quantity.js');
+const stepper = await import('../public/utils/servings-stepper.ts');
+const scale = await import('../public/utils/scale-quantity.ts');
 
 test('Portionen: der Faktor ist Wahl durch gespeicherte Portionen, ohne Portionen die Wahl selbst', () => {
   assert.equal(scale.servingsFactor(4, 8), 2);
@@ -193,17 +298,27 @@ test('Portionen: der Stepper nennt Portionen oder Menge, steht im Wert und sperr
   assert.match(ohne, /aria-label="recipes\.servingsLess"/);
 });
 
-test('Portionen: Rezept-Leseblatt und Mahlzeit-Dialog tragen den Stepper, das Faktorfeld ist weg', () => {
-  const recipes = read('pages/recipes.js');
-  const meals = read('pages/meals.js');
-  assert.match(recipes, /headExtraHtml: servingsStepperHtml\(\{/, 'der Stepper steht im Kopf der Zutaten');
-  assert.match(recipes, /scaleQuantityText\(ing\.quantity \?\? '', factor\)/, 'die Mengen werden mit der Wahl gezeigt');
-  assert.match(recipes, /body\.quantities = scaledIngredients\(recipe\.ingredients, factor\)/, 'die Einkaufsliste bekommt die umgerechneten Mengen');
-  assert.match(recipes, /mealPayloadFromRecipe\(source, date, mealType\)/, 'das Einplanen ebenso');
-  assert.match(recipes, /id="recipe-servings"[^>]*min="1" max="99"/, 'das Formular fragt die Portionen');
-  assert.match(meals, /servingsStepperHtml\(\{\s*id: 'modal-servings'/);
-  assert.doesNotMatch(meals, /modal-recipe-scale|recipeScaleLabel/, 'kein Faktorfeld mehr');
-  assert.doesNotMatch(meals, /style="display:flex;align-items:flex-end;"/, 'kein Formfeld mit Inline-Stil');
+test('Portionen: der Mahlzeit-Dialog traegt den Stepper, sobald ein Rezept die Zeilen fuellt', async () => {
+  // Stepper, Mengen und Formular der Rezepte: test-recipes-page.js.
+  const recipes = [{ id: 7, title: 'Eintopf', source: 'native', servings: 2, meal_types: ['dinner'], ingredients: [{ name: 'Linsen', quantity: '200 g' }] }];
+  await withMeals({ recipes }, async (page) => {
+    const { mealsHooks } = await import('../public/pages/meals/state.ts');
+    mealsHooks.openMealModal?.(/** @type {any} */ ({ mode: 'create', date: '2026-10-05', mealType: 'dinner' }));
+    const { panel } = page.openDialog();
+    const slot = one(panel, '#modal-servings-slot');
+    assert.deepEqual([slot.hidden, slot.children.length], [true, 0], 'ohne Rezept kein Feld ohne Wirkung');
+    const select = /** @type {any} */ (one(panel, '#modal-recipe-id'));
+    select.value = '7';
+    select.dispatchEvent({ type: 'change', bubbles: true });
+    assert.equal(slot.hidden, false);
+    assert.equal(one(slot, '[data-servings-stepper] output').textContent, '2', 'die Portionen des Rezepts');
+    one(slot, '[data-servings-step="1"]').click();
+    assert.equal(/** @type {any} */ (one(panel, '.ingredient-row__qty')).value || one(panel, '.ingredient-row__qty').getAttribute('value'), '300 g', 'drei statt zwei Portionen');
+    // The duration of the meal (#2676) is the one number field the dialog has.
+    const numbers = panel.querySelectorAll('input[type="number"], input[inputmode="decimal"], #modal-recipe-scale');
+    assert.deepEqual([...numbers].map((/** @type {any} */ field) => field.id), ['modal-duration'], 'kein Faktorfeld daneben');
+    assert.deepEqual(panel.querySelectorAll('.form-group[style], .form-field[style]').map((el) => el.getAttribute('style')).filter((v) => /display|align/.test(String(v))), [], 'kein Formfeld legt sich per Inline-Stil');
+  });
   for (const file of readdirSync(new URL('../public/locales/', import.meta.url))) {
     const { recipes: r, meals: m } = JSON.parse(readFileSync(new URL(`../public/locales/${file}`, import.meta.url), 'utf8'));
     for (const key of ['servingsLabel', 'servingsMultipleLabel', 'servingsTimes', 'servingsFewer', 'servingsMore', 'servingsLess', 'servingsMoreMultiple', 'servingsHint', 'servingsInvalid']) {

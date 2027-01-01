@@ -12,6 +12,7 @@
 
 import express from 'express';
 import * as db from '../../db.js';
+import { withTx } from '../../db/tx.ts';
 import { mayChangeRecord, requestHasCapability, sendNotOwner } from '../../authorize/index.ts';
 import {
   str, oneOf, num, date, id as idParam, collectErrors, MAX_TITLE, MAX_TEXT, MAX_SHORT,
@@ -71,7 +72,7 @@ function syncReminder(item) {
 
   // Bereits vergangene Erinnerungstermine nicht anlegen (Design-Doc §4): sonst
   // nagt ein zurückdatiertes Altgerät sofort nach dem Anlegen. remind_at ist
-  // naiv-UTC (siehe public/utils/reminder-offset.js) - ein 'Z'-Suffix macht den
+  // naiv-UTC (siehe public/utils/reminder-offset.ts) - ein 'Z'-Suffix macht den
   // Vergleich gegen Date.now() korrekt statt einen zweiten Zeitzonen-Offset einzuführen.
   if (new Date(`${remindAt}Z`).getTime() <= Date.now()) return;
 
@@ -111,16 +112,20 @@ function categoryTracksOdometer(key) {
   return db.get().prepare('SELECT tracks_odometer FROM inventory_categories WHERE key = ?').get(key)?.tracks_odometer === 1;
 }
 
+function findLocation(/** @type {number} */ id) {
+  return db.get().prepare('SELECT * FROM inventory_locations WHERE id = ?').get(id);
+}
+
 /**
  * Ortspfad fuer die Anzeige, z. B. "Keller · Regal 2" fuer einen Unterort,
  * "Garage" fuer einen Top-Ebene-Ort. NULL fuer ortlose Gegenstaende.
  */
-function locationPath(locationId) {
+function locationPath(locationId, find = findLocation) {
   if (locationId == null) return null;
-  const loc = db.get().prepare('SELECT * FROM inventory_locations WHERE id = ?').get(locationId);
+  const loc = find(locationId);
   if (!loc) return null;
   if (loc.parent_id == null) return loc.name;
-  const parent = db.get().prepare('SELECT name FROM inventory_locations WHERE id = ?').get(loc.parent_id);
+  const parent = find(loc.parent_id);
   return parent ? `${parent.name} · ${loc.name}` : loc.name;
 }
 
@@ -200,11 +205,13 @@ function loadItems({ category, locationId, status, q } = {}, budget, viewer) {
   const byItem = loadDocumentLinks(db.get(), { ...DOCS, ownerIds: rows.map((r) => r.id), viewer });
   const entriesByItem = loadLinkedEntriesForItems(rows.map((r) => r.id), budget);
   const datesByItem = loadTrackedDatesForItems(rows.map((r) => r.id));
+  const locations = new Map(db.get().prepare('SELECT * FROM inventory_locations').all().map((/** @type {{id: number}} */ l) => [l.id, l]));
+  const findLoaded = (/** @type {number} */ id) => locations.get(id);
   return rows.map((row) => {
     const linkedEntries = entriesByItem.get(row.id) || [];
     return {
       ...row,
-      location_path: locationPath(row.location_id),
+      location_path: locationPath(row.location_id, findLoaded),
       attachments: documentLinksOf(byItem, row.id, viewer),
       linked_entries: linkedEntries,
       linked_entries_total: computeTotal(linkedEntries),
@@ -438,7 +445,7 @@ router.post('/', validateRequest(), (req, res) => {
     // Datumsrechnung nicht parsen kann -, darf der Gegenstand nicht trotzdem
     // geschrieben bleiben, waehrend die Anfrage mit 500 endet.
     assertDocumentLinkTargetsAvailable(db.get(), req.body.attachment_document_ids, documentViewer(req));
-    const result = db.get().transaction(() => {
+    const result = withTx(db.get(), () => {
       const inserted = db.get().prepare(`
         INSERT INTO inventory_items
           (name, brand, model, serial_number, category, location_id, purchase_date,
@@ -463,7 +470,7 @@ router.post('/', validateRequest(), (req, res) => {
       writeTrackedDates(inserted.lastInsertRowid, trackedDateValues, userId);
 
       return inserted;
-    })();
+    });
 
     // Belege sind optional, deshalb erst nach dem Insert - der Gegenstand
     // steht auch ohne sie, ein unbekanntes Dokument darf ihn nicht scheitern lassen.
@@ -517,7 +524,7 @@ router.put('/:id', validateRequest(), (req, res) => {
 
     // Update und Erinnerungs-Sync in einer Transaktion, gleiche Begruendung wie
     // im POST-Handler: kein halb geschriebener Zustand, wenn syncReminder wirft.
-    db.get().transaction(() => {
+    withTx(db.get(), () => {
       db.get().prepare(`
         UPDATE inventory_items
         SET name = ?, brand = ?, model = ?, serial_number = ?, category = ?, location_id = ?,
@@ -543,7 +550,7 @@ router.put('/:id', validateRequest(), (req, res) => {
       if (trackedDateValues !== null) {
         writeTrackedDates(item.id, trackedDateValues, item.created_by);
       }
-    })();
+    });
 
     // Belege nur anfassen, wenn das Feld mitkommt - ein PUT, das nur einen
     // Wert korrigiert, darf angehaengte Belege nicht stillschweigend abraeumen
@@ -721,11 +728,11 @@ router.delete('/:id', validateRequest(), (req, res) => {
   if (!item) return res.status(404).json({ error: 'Item not found.', code: 404, reason: 'inventory_item_not_found' });
   if (refuseForeignItem(req, res, item)) return;
 
-  const deleted = db.get().transaction(() => {
+  const deleted = withTx(db.get(), () => {
     db.get().prepare("DELETE FROM reminders WHERE entity_type = 'inventory_item' AND entity_id = ?").run(vId.value);
     removeTrackedDateReminders(vId.value);
     return db.get().prepare('DELETE FROM inventory_items WHERE id = ?').run(vId.value);
-  })();
+  });
 
   if (deleted.changes === 0) return res.status(404).json({ error: 'Item not found.', code: 404, reason: 'inventory_item_not_found' });
   res.status(204).end();

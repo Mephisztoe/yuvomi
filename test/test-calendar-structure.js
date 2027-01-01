@@ -35,7 +35,7 @@ const { default: appleRouter } = await import('../server/routes/calendar/apple.j
 const { default: subscriptionsRouter } = await import('../server/routes/calendar/subscriptions.js');
 const { default: feedRouter } = await import('../server/routes/calendar/feed.js');
 const { default: localCalendarsRouter } = await import('../server/routes/calendar/local-calendars.js');
-const { default: crudRouter } = await import('../server/routes/calendar/crud.js');
+const { default: crudRouter } = await import('../server/routes/calendar/crud/index.ts');
 const { default: caldavRouter } = await import('../server/routes/calendar/caldav.js');
 const { default: syncTargetsRouter } = await import('../server/routes/calendar/sync-targets.js');
 const { default: outlookRouter } = await import('../server/routes/calendar/outlook.js');
@@ -119,6 +119,11 @@ const EXPECTED = [
   'DELETE /:id',
   'DELETE /:seriesId/occurrences/:recurrenceId',
   'DELETE /:seriesId/occurrences/:recurrenceId/following',
+  // event comments (#3799)
+  'GET /:id/comments',
+  'POST /:id/comments',
+  'PATCH /:id/comments/:commentId',
+  'DELETE /:id/comments/:commentId',
   // caldav (events + reminders)
   'POST /caldav/accounts',
   'GET /caldav/accounts',

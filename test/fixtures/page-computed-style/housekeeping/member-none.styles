@@ -1,0 +1,63 @@
+main#component-root
+  box-sizing: border-box
+  color: rgb(29, 27, 23)
+  font-family: yuvomi-golden-pin
+  line-height: 23.52px
+  color-scheme: light
+  section.app-page.app-page--columns.app-page--dashboard.housekeeping-page
+    display: flex
+    box-sizing: border-box
+    min-height: 100%
+    flex-direction: column
+    flex-grow: 1
+    flex-basis: 0%
+    div.empty-state
+      display: flex
+      box-sizing: border-box
+      min-width: auto
+      min-height: auto
+      padding-top: 48px
+      padding-right: 24px
+      padding-bottom: 48px
+      padding-left: 24px
+      flex-direction: column
+      flex-shrink: 0
+      justify-content: center
+      align-items: center
+      row-gap: 12px
+      column-gap: 12px
+      text-align: center
+      i.empty-state__icon
+        display: block
+        box-sizing: border-box
+        min-width: auto
+        min-height: auto
+        padding-top: 16px
+        padding-right: 16px
+        padding-bottom: 16px
+        padding-left: 16px
+        border-top-left-radius: 9999px
+        border-top-right-radius: 9999px
+        border-bottom-right-radius: 9999px
+        border-bottom-left-radius: 9999px
+        background-color: color(srgb 0.0823529 0.498039 0.239216 / 0.16)
+        color: color(srgb 0.447059 0.643137 0.488235)
+        font-style: italic
+      h2.empty-state__title
+        box-sizing: border-box
+        min-width: auto
+        min-height: auto
+        margin-top: 0px
+        margin-bottom: 0px
+        font-weight: 600
+        line-height: 19.36px
+      p.empty-state__description
+        box-sizing: border-box
+        min-width: auto
+        max-width: 280px
+        min-height: auto
+        margin-top: 0px
+        margin-bottom: 0px
+        color: rgb(99, 97, 91)
+        font-size: 15px
+        line-height: 22.05px

@@ -23,6 +23,8 @@
 
 const NAMED_ENTITIES = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  auml: 'ä', ouml: 'ö', uuml: 'ü', Auml: 'Ä', Ouml: 'Ö', Uuml: 'Ü', szlig: 'ß',
+  eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç',
   ndash: '-', mdash: '-', hellip: '...', deg: '°', frac12: '½', frac14: '¼', frac34: '¾',
   times: '×', middot: '·', laquo: '«', raquo: '»', bdquo: '„', ldquo: '“', rdquo: '”', lsquo: '‘', rsquo: '’',
 };
@@ -34,7 +36,10 @@ function decodeEntities(text) {
       if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return match;
       return code === 0xa0 ? ' ' : String.fromCodePoint(code);
     }
-    const named = NAMED_ENTITIES[body.toLowerCase()];
+    // Own keys only: `&constructor;` is text, not a property of Object. The
+    // exact spelling first, since `&Auml;` and `&auml;` are two letters.
+    const key = Object.hasOwn(NAMED_ENTITIES, body) ? body : body.toLowerCase();
+    const named = Object.hasOwn(NAMED_ENTITIES, key) ? NAMED_ENTITIES[key] : undefined;
     return named ?? match;
   });
 }
@@ -124,6 +129,39 @@ export function markupToText(input) {
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * Zubereitungsschritte einer Quelle als `recipes.preparation` (#1751, vorher in
+ * `notes`, #2363). Klartext: Markdown (etwa fette Titel) bliebe als Sternchen
+ * stehen, HTML als Tag (#2558), deshalb laeuft jeder Text durch markupToText().
+ * Je Schritt "N. Ueberschrift: Text". `title` ist die Abschnittsueberschrift,
+ * `summary` die Schrittueberschrift (#2822): der Abschnitt steht als eigene
+ * Zeile vor seinem Schritt, die Nummern laufen ueber Abschnitte weiter wie in
+ * Mealie, derselbe Abschnitt auf Folgeschritten steht nur einmal. Ein Schritt,
+ * der nur einen Abschnitt traegt, bleibt ein nummerierter Schritt mit diesem
+ * Wort. Leerzeilen INNERHALB eines Schritts fallen weg, damit die Nummern die
+ * einzige Gliederung bleiben. Leere Schritte (auch einer, der nur ein Bild war)
+ * fallen raus und zaehlen nicht mit; ohne Schritt null.
+ * @param {unknown} steps Liste von { title?, summary?, text? }
+ */
+export function numberedSteps(steps) {
+  const lines = [];
+  let number = 0;
+  let lastSection = '';
+  for (const step of Array.isArray(steps) ? steps : []) {
+    const section = markupToText(step?.title).replace(/\s+/g, ' ');
+    const summary = markupToText(step?.summary).replace(/\s+/g, ' ');
+    const text = markupToText(step?.text).replace(/\n{2,}/g, '\n');
+    const body = summary && text ? `${summary}: ${text}` : summary || text;
+    if (!body && !section) continue;
+    // Ein Abschnitt steht einmal, auch wenn die Quelle ihn auf Folgeschritten wiederholt.
+    if (body && section && section !== lastSection) lines.push(section);
+    if (section) lastSection = section;
+    number += 1;
+    lines.push(`${number}. ${body || section}`);
+  }
+  return lines.join('\n') || null;
 }
 
 /**

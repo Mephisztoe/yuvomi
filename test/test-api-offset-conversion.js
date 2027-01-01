@@ -36,8 +36,9 @@ const { storedToInstantMs, storedToInstantMsPrecise } = await import('../server/
 const { createCalendarApp } = await import('./calendar-app.js');
 const { default: remindersRouter } = await import('../server/routes/reminders.js');
 const { default: healthRouter } = await import('../server/routes/health.js');
-const { default: housekeepingRouter } = await import('../server/routes/housekeeping.js');
+const { default: housekeepingRouter } = await import('../server/routes/housekeeping/index.ts');
 const { callTool } = await import('../server/mcp/tools.js');
+const { handleMcpRequest } = await import('../server/mcp/protocol.js');
 const { processDueNotifications } = await import('../server/services/notifications.js');
 const {
   applyDefaultAssigneesToExisting,
@@ -338,6 +339,37 @@ test('MCP create_event laeuft durch denselben Weg wie POST', async () => {
   assert.equal(allDay.start_datetime, '2026-09-21');
 });
 
+test('MCP create_event rejects end_datetime before start_datetime with isError (#4021)', async () => {
+  const actor = { kind: 'session', userId: ADMIN, role: 'admin' };
+  /** @param {Record<string, unknown>} args @returns {Promise<any>} */
+  const callMcp = (args) => handleMcpRequest(
+    db, actor,
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_event', arguments: args } },
+    () => {},
+  );
+  const timed = await callMcp({
+    title: 'EBS MCP timed', start_datetime: '2027-03-11T15:00', end_datetime: '2027-03-11T14:00',
+  });
+  assert.equal(timed.result.isError, true);
+  assert.match(timed.result.content[0].text, /end_datetime/i);
+  assert.match(timed.result.content[0].text, /calendar_end_before_start/);
+
+  const allDay = await callMcp({
+    title: 'EBS MCP all-day', start_datetime: '2027-03-12', end_datetime: '2027-03-11', all_day: true,
+  });
+  assert.equal(allDay.result.isError, true);
+  assert.match(allDay.result.content[0].text, /end_datetime/i);
+  assert.match(allDay.result.content[0].text, /calendar_end_before_start/);
+
+  assert.equal(db.prepare("SELECT COUNT(*) AS c FROM calendar_events WHERE title LIKE 'EBS MCP%'").get().c, 0);
+
+  const equal = await callMcp({
+    title: 'EBS MCP equal', start_datetime: '2027-03-11T15:00', end_datetime: '2027-03-11T15:00',
+  });
+  assert.equal(equal.result.isError, false, equal.result.content?.[0]?.text);
+  db.prepare("DELETE FROM calendar_events WHERE title LIKE 'EBS MCP%'").run();
+});
+
 /** Die Vorkommen einer Serie im Fenster als Wanduhrzeit der Haushaltszone. */
 async function seriesWallTimes(id) {
   const res = await call('GET', '/api/v1/calendar?from=2026-10-19&to=2026-11-04');
@@ -497,8 +529,8 @@ test('der Push-Lauf haelt remind_at als Zeitpunkt, nicht als Text', async () => 
   `);
   const due = insert.run(eventId, '2026-09-22T18:00:00+02:00', ADMIN).lastInsertRowid;        // 16:00Z
   const early = insert.run(eventId, '2026-09-22T13:00:00-04:00', ADMIN).lastInsertRowid;      // 17:00Z
-  await processDueNotifications({
-    database: db, now, pushService: { sendPushToUser: async () => 0 }, providers: {},
+  await processDueNotifications(db, {
+    now, pushService: { sendPushToUser: async () => 0 }, providers: {},
   });
   const pushed = (id) => db.prepare('SELECT pushed_at FROM reminders WHERE id = ?').get(id).pushed_at;
   assert.ok(pushed(due), 'faellig seit 30 Minuten: zugestellt');

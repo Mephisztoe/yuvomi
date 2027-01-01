@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 
 import { createInstallerServer, negotiateEncoding, SECURITY_HEADERS } from '../tools/installer/install-server.js';
+import { token } from './css-cascade.js';
+import { stripComments } from './css-rules.js';
+import { readFileSync } from './read-source.js';
 
 // Repo-Root = Verzeichnis dieser Testdatei. Die statischen Routen liefern aus
 // public/ relativ zu PROJECT_ROOT, daher zeigt OIKOS_INSTALLER_ROOT dorthin.
@@ -33,8 +35,9 @@ test('GET /tokens.css liefert 200 + text/css aus public/styles', async () => {
     const r = await fetch(`${base}/tokens.css`);
     assert.equal(r.status, 200);
     assert.match(r.headers.get('content-type'), /text\/css/);
-    const body = await r.text();
-    assert.match(body, /--color-accent/, 'tokens.css enthält die App-Akzent-Variable nicht');
+    assert.match(await r.text(), /^@import url\('\/styles\/tokens\/colors\.css'\);$/m, 'tokens.css bindet die Farben der App nicht ein');
+    const colors = await (await fetch(`${base}/styles/tokens/colors.css`)).text();
+    assert.match(colors, /--color-accent/, 'die Farben enthalten die App-Akzent-Variable nicht');
   });
 });
 
@@ -68,9 +71,19 @@ test('der Installer serviert keine Schriften mehr - auch nicht die der App', asy
   // zurueckkommen. `public/` fuehrt seit dem Redesign kein @font-face - faellt
   // diese Zusicherung, steht wieder eine Schrift im Spiel, fuer die es keine
   // Auslieferung gibt.
-  const tokens = readFileSync(new URL('../public/styles/tokens.css', import.meta.url), 'utf8');
-  assert.doesNotMatch(tokens, /@font-face/, 'tokens.css deklariert wieder eine Schrift');
-  assert.doesNotMatch(tokens, /Plus Jakarta/i, 'tokens.css nennt wieder Plus Jakarta Sans');
+  // Gelesen wird, was der Installer ausliefert, samt der @import-Kette.
+  await withServer(async (/** @type {string} */ base) => {
+    const seen = [];
+    const todo = ['/tokens.css'];
+    for (const path of todo) {
+      const css = stripComments(await (await fetch(`${base}${path}`)).text());
+      seen.push(path);
+      for (const [, next] of css.matchAll(/@import url\('([^']+)'\)/g)) if (!todo.includes(next)) todo.push(next);
+      assert.doesNotMatch(css, /@font-face/i, `${path} deklariert wieder eine Schrift`);
+    }
+    assert.ok(seen.length >= 3, `nur ${seen.join(', ')} gelesen - die @import-Kette der Token greift nicht`);
+  });
+  assert.doesNotMatch(token('--font-sans'), /jakarta/i, 'die App nennt wieder Plus Jakarta Sans');
 });
 
 // ── Token-Parität: install.html nutzt App-Tokens, keine eigenen Hardcodes ─────
@@ -95,13 +108,13 @@ test('install.html enthält keine alten Hardcode-Tokens mehr', () => {
 // #1489 ein Blatt und ist seither ein Alt-Pfad, den die App ins Budget-Blatt
 // weiterleitet - wer nach der Installation Module waehlen wollte, landete bei
 // den Budget-Optionen. Nichts hat es bemerkt: die Adresse lebte als Text in
-// install.html, die Wahrheit in public/settings/registry.js, ohne Naht.
+// install.html, die Wahrheit in public/settings/registry.ts, ohne Naht.
 //
 // Die Allowlist kommt aus der Registry selbst (SETTINGS_LEAVES), die Sperrliste
 // aus ihren Weiterleitungen (RENAMED_SETTINGS_SOURCE_PATHS). Ein kuenftiger
 // Umbau der Einstellungen macht diesen Guard rot, nicht die Nutzer ratlos.
 test('die Ziele der naechsten Schritte sind echte Einstellungsblaetter, keine Weiterleitungen', async () => {
-  const { SETTINGS_LEAVES, RENAMED_SETTINGS_SOURCE_PATHS } = await import('../public/settings/registry.js');
+  const { SETTINGS_LEAVES, RENAMED_SETTINGS_SOURCE_PATHS } = await import('../public/settings/registry.ts');
   const src = readFileSync(new URL('../tools/installer/install.html', import.meta.url), 'utf8');
 
   const leaves = new Set(SETTINGS_LEAVES.map(leaf => leaf.path));
@@ -144,7 +157,7 @@ test('die Ziele der naechsten Schritte sind echte Einstellungsblaetter, keine We
 // Blatt aus dem falschen Bereich oder eine Ebene zu tief faellt auf. Nach dem
 // Blatt wird nichts verlangt: im Koreanischen haengt die Partikel direkt dran.
 test('Einstellungs-Pfade in Hinweisen, Fallbacks und README gibt es in der App', async () => {
-  const { SETTINGS_DOMAINS, SETTINGS_LEAVES } = await import('../public/settings/registry.js');
+  const { SETTINGS_DOMAINS, SETTINGS_LEAVES } = await import('../public/settings/registry.ts');
   const { SUPPORTED_LOCALES } = await import('../tools/installer/i18n-mini.js');
   const readJson = rel => JSON.parse(readFileSync(new URL(rel, import.meta.url), 'utf8'));
   const lookup = (obj, key) => key.split('.').reduce((o, k) => o?.[k], obj);
@@ -163,6 +176,7 @@ test('Einstellungs-Pfade in Hinweisen, Fallbacks und README gibt es in der App',
         const rest = text.slice(at + head.length);
         const hit = SETTINGS_LEAVES.some((leaf) => {
           const domain = SETTINGS_DOMAINS.find((d) => d.id === leaf.domainId);
+          assert.ok(domain, leaf.domainId);
           const tail = `${lookup(app, domain.labelKey)} ${arrow} ${lookup(app, leaf.labelKey)}`;
           return rest.startsWith(tail) && !rest.slice(tail.length).startsWith(` ${arrow}`);
         });
@@ -282,6 +296,24 @@ test('jede Antwort traegt die Sicherheits-Header, aber keine Skript-CSP', async 
   });
   assert.doesNotMatch(SECURITY_HEADERS['Content-Security-Policy'], /script-src|default-src/,
     'eine Skript-CSP braeche das Inline-Skript von install.html');
+});
+
+// tokens.css ist in der Quelle die Liste ihrer Teile. Fehlt dem Installer die Route
+// auf ein Teil, faellt der Wizard still auf seine Ersatzwerte zurueck.
+test('GET /tokens.css: jedes Teil, das die Liste einbindet, kommt an, und sonst nichts aus public/styles', async () => {
+  await withServer(async (/** @type {string} */ base) => {
+    const list = await (await fetch(`${base}/tokens.css`)).text();
+    const parts = [...list.matchAll(/@import url\('([^']+)'\);/g)].map((m) => m[1]);
+    assert.ok(parts.length >= 4, `nur ${parts.length} Teile in tokens.css`);
+    for (const path of parts) {
+      const r = await rawGet(`${base}${path}`);
+      assert.equal(r.status, 200, path);
+      assert.match(String(r.headers['content-type']), /^text\/css/, path);
+    }
+    for (const path of ['/styles/layout.css', '/styles/tokens/', '/styles/tokens/..%2flayout.css', '/styles/tokens/fehlt.css']) {
+      assert.equal((await rawGet(`${base}${path}`)).status, 404, path);
+    }
+  });
 });
 
 test('GET /favicon.ico liefert das App-Icon, und die Seite verweist darauf', async () => {

@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createPasskey, usePasskey, decodeBase64url, encodeBase64url, passkeysSupported } from '../public/utils/passkeys.ts';
+import { stage } from './overview-harness/stage.js';
+import { litDocument, mountedMarkup } from './lit-markup.js';
+
+// These tests deliberately install partial browser and modal doubles at this boundary.
+/** @type {Record<string, any>} */
+const browser = /** @type {any} */ (globalThis);
+
+const bytes = new Uint8Array([0, 255, 250, 1, 2, 3]);
+const encoded = 'AP_6AQID';
+browser.window = { isSecureContext: true };
+browser.PublicKeyCredential = class {};
+/** @type {any} */
+let received;
+/** @type {any} Partial native credential returned by the browser double. */
+const credential = {
+  id: encoded, rawId: bytes.buffer, type: 'public-key',
+  response: { clientDataJSON: bytes.buffer, attestationObject: bytes.buffer, getTransports: () => ['internal'] },
+  getClientExtensionResults: () => ({}),
+};
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+  credentials: { create: async (/** @type {any} */ value) => { received = value; return credential; }, get: async (/** @type {any} */ value) => { received = value; return credential; } },
+} });
+/** @type {{credentials:{create:(options?:any)=>Promise<any>,get:(options?:any)=>Promise<any>}}} */
+const testNavigator = navigator;
+
+
+test('base64url bytes round-trip without losing zero or high bytes', () => {
+  assert.equal(encodeBase64url(bytes), encoded);
+  assert.deepEqual(decodeBase64url(encoded), bytes);
+});
+test('registration converts challenge, handle and exclusion IDs and serializes the result', async () => {
+  const response = await createPasskey({ rp:{name:'Test household'}, pubKeyCredParams:[{type:'public-key',alg:-7}], challenge: encoded, user: { id: encoded, name: 'name', displayName:'Member' }, excludeCredentials: [{ id: encoded, type: 'public-key' }] });
+  assert.deepEqual(received.publicKey.challenge, bytes);
+  assert.deepEqual(received.publicKey.user.id, bytes);
+  assert.deepEqual(received.publicKey.excludeCredentials[0].id, bytes);
+  assert.equal(response.response.clientDataJSON, encoded);
+  assert.deepEqual(response.response.transports, ['internal']);
+});
+test('sign-in keeps discoverable credentials and serializes nullable handles', async () => {
+  credential.response = { clientDataJSON: bytes.buffer, authenticatorData: bytes.buffer, signature: bytes.buffer, userHandle: bytes.buffer };
+  const response = await usePasskey({ challenge: encoded, userVerification: 'required' });
+  assert.deepEqual(received.publicKey.allowCredentials, []);
+  assert.equal(received.publicKey.userVerification, 'required');
+  assert.equal(response.response.signature, encoded);
+  assert.equal(response.response.userHandle, encoded);
+});
+test('insecure or unsupported browsers do not advertise passkey support', () => {
+  assert.equal(passkeysSupported(), true);
+  window.isSecureContext = false; assert.equal(passkeysSupported(), false);
+  window.isSecureContext = true; delete browser.PublicKeyCredential;
+  assert.equal(passkeysSupported(), false);
+});
+
+// Exercise the real account-card handlers and dialog with controlled DOM/API
+// boundaries. No authenticator is created when confirmation is cancelled.
+/** @param {Record<string,any>} [extra]
+ * @returns {Record<string,any>}
+ */
+function node(extra = {}) {
+  return { disabled:false, value:'', handlers:{}, focus() {}, addEventListener(/** @type {string} */ type, /** @type {any} */ fn) { this.handlers[type] = fn; }, ...extra };
+}
+async function inlineFixture() {
+  browser.HTMLElement ??= class {};
+  browser.customElements ??= { define() {}, get() {} };
+  browser.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
+  const { installMiniDom } = await import('./mini-dom.js'); installMiniDom();
+  window.isSecureContext = true; browser.PublicKeyCredential = class {};
+  const { renderPasskeyCard } = await import('../public/settings/passkeys.ts');
+  const name = node({ value:'My Bitwarden key' }); const button = node(); const status = node();
+  const form = node({ querySelector: /** @param {string} selector */ selector => selector === 'button' ? button : name });
+  const container = { ownerDocument: litDocument, replaceChildren() {}, querySelectorAll: () => [],
+    querySelector: /** @param {string} selector */ selector => selector === '#passkey-add-form' ? form : status };
+  /** @type {any} */
+  let modal;
+  browser.__openModal = /** @param {any} options */ options => {
+    const password = node({ required:true }); const code = mountedMarkup(options).includes('id="passkey-reauth-code"') ? node({ required:true }) : null; const modalStatus = node();
+    const modalForm = node(); const confirm = node(); const passkey = node();
+    /** @type {Record<string,any>} */ const fields = { '#passkey-reauth-form':modalForm, '#passkey-reauth-password':password,
+      '#passkey-reauth-code':code, '#passkey-reauth-status':modalStatus, '#passkey-reauth-use':passkey };
+    modal = { ...options, password, code, status:modalStatus, form:modalForm, passkey };
+    options.onSave({ querySelector: /** @param {string} key */ key => fields[key], querySelectorAll: () => [confirm, passkey] });
+  };
+  browser.__closeModal = () => modal.onClose();
+  await renderPasskeyCard(/** @type {HTMLElement} */ (/** @type {unknown} */ (container)));
+  const submit = () => form.handlers.submit({ preventDefault() {}, currentTarget:form });
+  const settle = async () => { for (let n=0; n<10; n++) await new Promise(resolve => setImmediate(resolve)); };
+  return { name, button, status, submit, settle, get modal() { return modal; } };
+}
+const stale = () => Object.assign(new Error('stale'), { data:{reason:'passkey_reauth_required'}, status:403 });
+const ownState = { enabled:true, enrollment_allowed:true, passkeys:[], second_factor_required:false };
+
+test('inline password confirmation retains the name and resumes registration once', async () => {
+  let confirmed = false; const requests = /** @type {any[]} */ ([]); let creations = 0;
+  testNavigator.credentials.create = async () => { creations++; return credential; };
+  browser.__apiStub = {
+    get: async () => ({ data:ownState }),
+    post: async (/** @type {string} */ path, /** @type {any} */ body) => {
+      requests.push({ path, body });
+      if (path.endsWith('/reauth/verify')) { assert.equal(body.password, 'test-only'); confirmed = true; return {data:{ok:true}}; }
+      if (path.endsWith('/register/options')) { if (!confirmed) throw stale(); return {data:{challenge:encoded, user:{id:encoded}}}; }
+      return {data:{ok:true}};
+    },
+  };
+  const ui = await inlineFixture(); const pending = ui.submit(); await ui.settle();
+  assert.equal(ui.modal.title, 'passkeys.reauthTitle'); assert.equal(creations, 0);
+  assert.equal(ui.name.value, 'My Bitwarden key');
+  ui.modal.password.value = 'test-only'; ui.modal.form.handlers.submit({preventDefault(){}});
+  await pending;
+  assert.equal(creations, 1);
+  assert.equal(requests.find(r => r.path.endsWith('/register/verify')).body.name, 'My Bitwarden key');
+  assert.equal(ui.modal.password.value, '', 'entered password is cleared');
+});
+
+test('cancelling inline confirmation keeps input and never creates a credential', async () => {
+  let creations = 0; testNavigator.credentials.create = async () => { creations++; return credential; };
+  /** @type {string[]} */ const paths = /** @type {any[]} */ ([]);
+  browser.__apiStub = { get:async () => ({data:ownState}), post:async (/** @type {string} */ path) => { paths.push(path); throw stale(); } };
+  const ui = await inlineFixture(); const pending = ui.submit(); await ui.settle();
+  ui.modal.onClose(); await pending;
+  assert.equal(creations, 0); assert.equal(paths.length, 1);
+  assert.equal(ui.name.value, 'My Bitwarden key'); assert.equal(ui.button.disabled, false);
+});
+
+test('wrong confirmation stays in the dialog; closing during verification does not resume the change', async () => {
+  /** @type {(value:any)=>void} */
+  let resolveProof = (/** @type {any} */ _value) => { throw new Error('Proof request has not started'); }; let creations = 0;
+  testNavigator.credentials.create = async () => { creations++; return credential; };
+  browser.__apiStub = {
+    get:async () => ({data:ownState}),
+    post:async (/** @type {string} */ path) => {
+      if (path.endsWith('/reauth/verify')) throw Object.assign(new Error(), {data:{reason:'passkey_failed'},status:400});
+      throw stale();
+    },
+  };
+  const ui = await inlineFixture(); const pending = ui.submit(); await ui.settle();
+  ui.modal.password.value = 'wrong'; ui.modal.form.handlers.submit({preventDefault(){}}); await ui.settle();
+  assert.equal(ui.modal.status.textContent, 'passkeys.reauthFailed'); assert.equal(creations, 0);
+  browser.__apiStub.post = async () => new Promise(resolve => { resolveProof = resolve; });
+  ui.modal.password.value = 'correct'; ui.modal.form.handlers.submit({preventDefault(){}}); await ui.settle();
+  ui.modal.onClose(); resolveProof({data:{ok:true}}); await pending; await ui.settle();
+  assert.equal(creations, 0); assert.equal(ui.name.value, 'My Bitwarden key');
+});
+
+test('passkey confirmation submits a second-factor code when enabled', async () => {
+  let confirmed = false; /** @type {any} */ let assertionProof = /** @type {any} */ (undefined); let creations = 0;
+  testNavigator.credentials.create = async () => { creations++; return credential; };
+  testNavigator.credentials.get = async () => credential;
+  browser.__apiStub = {
+    get:async () => ({data:{...ownState, passkeys:[{id:7,name:'Existing key'}], second_factor_required:true}}),
+    post:async (/** @type {string} */ path, /** @type {any} */ body) => {
+      if (path.endsWith('/reauth/options')) return {data:{challenge:encoded,allowCredentials:[{id:encoded}]}};
+      if (path.endsWith('/reauth/verify')) { assertionProof = body; confirmed = true; return {data:{ok:true}}; }
+      if (path.endsWith('/register/options')) { if (!confirmed) throw stale(); return {data:{challenge:encoded,user:{id:encoded}}}; }
+      return {data:{ok:true}};
+    },
+  };
+  const ui = await inlineFixture(); const pending = ui.submit(); await ui.settle();
+  assert.match(mountedMarkup(ui.modal), /passkeys.confirmWithPasskey/);
+  ui.modal.code.value = '123456';
+  browser.__constraintErrors = /** @param {any} form */ form => {
+    if (form === ui.modal.form) {
+      assert.equal(ui.modal.code.required, true, 'passkey confirmation still requires the code');
+      assert.equal(ui.modal.password.required, false);
+    }
+    return [];
+  };
+  try { ui.modal.passkey.handlers.click(); await pending; }
+  finally { delete browser.__constraintErrors; }
+  assert.equal(assertionProof.method, 'passkey'); assert.equal(assertionProof.code, '123456');
+  assert.equal(assertionProof.credential.id, encoded); assert.equal(assertionProof.password, undefined);
+  assert.equal(creations, 1);
+});
+
+
+/** @typedef {import('./fake-dom.js').FakeElement} FakeElement */
+
+/**
+ * The drawn node for `selector`; a missing one is a finding, not a double.
+ * @param {FakeElement} root
+ * @param {string} selector
+ */
+function found(root, selector) {
+  const el = root.querySelector(selector);
+  assert.ok(el, `${selector} is drawn`);
+  return el;
+}
+
+test('password submission works while passkey config is pending and the late button stays after the form', async () => {
+  const { render } = await import('../public/pages/login/index.ts');
+  // The login page draws with lit-html (Phase 4 R4): it runs on the tree DOM of
+  // test/fake-dom.js, on the stage of test/overview-harness/stage.js, instead of
+  // the element doubles that only knew the ids the page looked up.
+  let navigated = false;
+  const s = stage({
+    yuvomi: { navigate: async () => { navigated = true; } },
+    globals: { fetch: async () => ({ json: async () => ({ enabled: false }) }), PublicKeyCredential: class {} },
+  });
+  /** @type {any} */ (s.window).isSecureContext = true;
+  s.window.location.pathname = '/login';
+  /** @type {(value:any)=>void} */ let resolveConfig = (/** @type {any} */ _value) => { throw new Error('Configuration request has not started'); };
+  /** @type {unknown[]} */
+  let loginArgs = [];
+  browser.__apiStub = {
+    get:()=>new Promise(resolve=>{resolveConfig=resolve;}),
+    /** @param {...any} args */
+    login:async (...args)=>{loginArgs=args; return {user:{id:1}};},
+  };
+  try {
+    const container = s.doc.createElement('div');
+    s.doc.body.append(container);
+    /** @type {ReturnType<typeof setTimeout>|undefined} */ let timer;
+    try {
+      await Promise.race([render(/** @type {HTMLElement} */ (/** @type {unknown} */ (container))), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('render waited for passkey config')), 500); })]);
+    } finally { clearTimeout(timer); }
+    const form = found(container, '#auth-form');
+    assert.equal((form.listeners.get('submit') ?? []).length, 1, 'the handler is attached without waiting for config');
+    found(container, '#username').value = 'member';
+    found(container, '#password').value = 'private-password';
+    /** @type {any} */ const submit = { type: 'submit', bubbles: true, cancelable: true };
+    form.dispatchEvent(submit);
+    await Promise.all(form.lastDispatch ?? []);
+    assert.equal(submit.defaultPrevented, true);
+    assert.deepEqual(loginArgs, ['member','private-password']);
+    assert.equal(navigated, true);
+    resolveConfig({data:{enabled:true, login_enabled:true}});
+    await new Promise(resolve=>setImmediate(resolve));
+    const slot = found(container, '#passkey-login-slot');
+    const card = found(container, '.auth-card');
+    assert.ok(card.children.indexOf(slot) > card.children.indexOf(form), 'the reserved slot starts after the password form');
+    assert.equal(slot.classList.contains('auth-passkeys--pending'), false);
+    const button = found(container, '#passkey-login');
+    assert.equal(button.disabled, false);
+    assert.equal((button.listeners.get('click') ?? []).length, 1);
+  } finally {
+    delete browser.__apiStub;
+    s.restore();
+  }
+});
+
+
+async function removalFixture(confirm = true) {
+  browser.HTMLElement ??= class {};
+  browser.customElements ??= {define(){},get(){}};
+  const {installMiniDom}=await import('./mini-dom.js');installMiniDom();
+  const {renderPasskeyCard}=await import('../public/settings/passkeys.ts');
+  /** @type {{id:number,name:string}[]} */ let keys=[{id:7,name:'Lost phone'}]; const requests = /** @type {any[]} */ ([]); const events = /** @type {CustomEvent[]} */ ([]); const status=node(); const button=node({dataset:{removePasskey:'7'}});
+  const container={ownerDocument:litDocument,replaceChildren(){},dispatchEvent(/** @type {any} */ event){events.push(event);},
+    querySelector:/** @param {string} selector */ selector =>selector==='#passkey-status'?status:null,
+    querySelectorAll:()=>keys.length?[button]:[]};
+  browser.__confirmModal=async(/** @type {any} */ message,/** @type {any} */ options)=>{
+    assert.equal(message,'passkeys.remove');
+    assert.equal(options.detail,'passkeys.removeConfirm');
+    assert.equal(options.danger,true);
+    return confirm;
+  };
+  browser.__apiStub={get:async()=>({data:{enabled:true,enrollment_allowed:false,passkeys:keys}}),
+    delete:async (/** @type {string} */ path)=>{requests.push(path);keys=[];return {data:{ok:true,ended:3}};}};
+  await renderPasskeyCard(/** @type {HTMLElement} */ (/** @type {unknown} */ (container)));
+  await button.handlers.click();
+  return {requests,events,status};
+}
+
+test('passkey removal shows the ended count and notifies the surrounding device cards', async () => {
+  const ui=await removalFixture();
+  assert.deepEqual(ui.requests,['/auth/passkeys/7']);
+  assert.equal(ui.events.length,1);
+  assert.equal(ui.events[0].type,'other-sessions-ended');
+  assert.equal(ui.events[0].bubbles,true);
+  assert.match(ui.status.textContent,/passkeys.removed/);
+  assert.match(ui.status.textContent,/settings.otherSessionsEnded.*"count":3/);
+});
+
+test('cancelling passkey removal does not delete or notify other device cards', async () => {
+  const ui=await removalFixture(false);
+  assert.equal(ui.requests.length,0);assert.equal(ui.events.length,0);
+});

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 
 import { SUPPORTED_LOCALES } from '../tools/installer/i18n-mini.js';
+import { readFileSync } from './read-source.js';
+import { DESKTOP, elementOf, sheet } from './css-cascade.js';
+import { rootBody } from './css-rules.js';
 
 const HTML_PATH = new URL('../tools/installer/install.html', import.meta.url);
 const LOCALES_DIR = new URL('../tools/installer/locales/', import.meta.url);
@@ -538,6 +541,7 @@ test('die Akkordeon-Koepfe sichern ihre Zielgroesse ausdruecklich', () => {
 // Inline-Fallback in install.html und tokens.css, das ihn überschreibt.
 
 const tokensCss = readFileSync(new URL('../public/styles/tokens.css', import.meta.url), 'utf8');
+const APP_ROOT = elementOf('<html></html>', 'html');
 
 function srgbToLinear(channel) {
   const v = channel / 255;
@@ -555,6 +559,19 @@ function contrastRatio(fg, bg) {
   const [hi, lo] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
   return (hi + 0.05) / (lo + 0.05);
 }
+
+/** Was ein Farb-Token der App ergibt, hell und dunkel (tokens.css als Kaskade, var()-Kette aufgeloest). @param {string} name */
+const appColor = (name) => ['light', 'dark'].map((scheme) => {
+  const value = String(sheet('tokens.css').value(APP_ROOT, name, { env: { ...DESKTOP, media: { ...DESKTOP.media, 'prefers-color-scheme': scheme } } }));
+  assert.match(value, /^#[0-9a-f]{3,8}$/i, `tokens.css ${scheme}: ${name} = ${value}`);
+  return value;
+});
+
+/** Vordergrund auf Grund, hell und dunkel, als Zeilen der Kontrastpaare. @param {string} fg @param {string} bg */
+const appPairs = (fg, bg) => {
+  const [front, back] = [appColor(fg), appColor(bg)];
+  return ['hell', 'dunkel'].map((scheme, i) => [`tokens.css ${scheme}`, front[i], back[i]]);
+};
 
 /** Erster Hex-Wert von `name` ab Position `from`. */
 function cssVar(css, name, from = 0) {
@@ -585,14 +602,11 @@ test('Platzhaltertext erfüllt AA auf dem Feldgrund, in beiden Themes', () => {
     'Firefox setzt ::placeholder sonst auf opacity < 1 und senkt den Kontrast erneut');
 
   const htmlDark = html.indexOf('@media (prefers-color-scheme: dark)');
-  const tokensDark = tokensCss.indexOf('@media (prefers-color-scheme: dark)');
 
   const paare = [
     ['Inline-Fallback hell', cssVar(html, '--color-text-placeholder'), cssVar(html, '--color-surface')],
     ['Inline-Fallback dunkel', cssVar(html, '--color-text-placeholder', htmlDark), cssVar(html, '--color-surface', htmlDark)],
-    // tokens.css leitet --color-text-placeholder aus --color-text-tertiary ab.
-    ['tokens.css hell', cssVar(tokensCss, '--_color-text-tertiary'), cssVar(tokensCss, '--_color-surface')],
-    ['tokens.css dunkel', cssVar(tokensCss, '--_color-text-tertiary', tokensDark), cssVar(tokensCss, '--_color-surface', tokensDark)],
+    ...appPairs('--color-text-placeholder', '--color-surface'),
   ];
 
   for (const [label, fg, bg] of paare) {
@@ -607,15 +621,10 @@ test('Primäraktionen des Installers erfüllen AA auf Akzentgrund, in beiden The
   const htmlDark = html.indexOf('@media (prefers-color-scheme: dark)');
   assert.ok(htmlDark > 0, 'Dark-Block im Inline-Fallback nicht gefunden');
 
-  // tokens.css setzt die Basiswerte auf --_-Variablen; --color-* verweist darauf.
-  const tokensDark = tokensCss.indexOf('@media (prefers-color-scheme: dark)');
-  assert.ok(tokensDark > 0, 'Dark-Block in tokens.css nicht gefunden');
-
   const paare = [
     ['Inline-Fallback, Light', cssVar(html, '--color-ink-on-vivid'), cssVar(html, '--color-accent')],
     ['Inline-Fallback, Dark', cssVar(html, '--color-ink-on-vivid', htmlDark), cssVar(html, '--color-accent', htmlDark)],
-    ['tokens.css, Light', cssVar(tokensCss, '--_color-ink-on-vivid'), cssVar(tokensCss, '--_color-accent')],
-    ['tokens.css, Dark', cssVar(tokensCss, '--_color-ink-on-vivid', tokensDark), cssVar(tokensCss, '--_color-accent', tokensDark)],
+    ...appPairs('--color-ink-on-vivid', '--color-accent'),
   ];
 
   for (const [quelle, ink, accent] of paare) {
@@ -641,7 +650,7 @@ test('die ausgeschaltete Schalterbahn des Installers haelt 3:1, in beiden Themes
   const paare = [];
   for (const [theme, from] of [['hell', 0], ['dunkel', htmlDark]]) {
     const track = cssVar(html, '--color-switch-off', from);
-    // Karte (--color-surface) und Buehne (--color-bg); der Knopf traegt --color-surface.
+    // Karte (--color-surface) und Buehne (--color-bg).
     for (const ground of ['--color-surface', '--color-bg']) paare.push([theme, track, ground, cssVar(html, ground, from)]);
   }
   for (const [theme, track, ground, bg] of paare) {
@@ -649,6 +658,105 @@ test('die ausgeschaltete Schalterbahn des Installers haelt 3:1, in beiden Themes
     assert.ok(ratio >= 3,
       `Inline-Fallback ${theme}: Schalterbahn ${track} auf ${ground} (${bg}) erreicht nur ${ratio.toFixed(2)}:1, WCAG 1.4.11 verlangt 3:1`);
   }
+});
+
+/* Der Schalterknopf bleibt im Dark Mode hell - aus und an (#2989, nach #1794).
+ *
+ * .toggle__track::after trug --color-surface (#2B2825 im Dark Mode) und stand
+ * damit als dunkler Punkt auf einer helleren Bahn; die An-Bahn trug den
+ * Text-Akzent --color-accent (#A78BFA), der gegen einen weissen Knopf nur auf
+ * 2,72:1 kaeme. Abgeleitet aus den deklarierten Regeln, geprueft gegen beide
+ * Quellen (Inline-Fallback und tokens.css) in beiden Themes: der Knopf ist
+ * heller als seine Bahn und haelt 3:1 (WCAG 1.4.11) - im Aus- und An-Zustand. */
+test('der Schalterknopf des Installers ist in beiden Themes heller als seine Bahn und haelt 3:1', () => {
+  /** @param {string | null} m */
+  const base = (m) => m === null;
+  /** @param {string} sel */
+  const tokenOf = (sel) => {
+    /** @param {string} s */
+    const matchSel = (s) => s === sel;
+    const raw = declared(matchSel, 'background', base) ?? declared(matchSel, 'background-color', base);
+    const token = raw?.match(/^var\(\s*(--[\w-]+)\s*\)$/)?.[1] ?? null;
+    assert.ok(token, `${sel} setzt keinen Token-Hintergrund (${raw})`);
+    return token;
+  };
+  const knobToken = tokenOf('.toggle__track::after');
+  const tracks = {
+    aus: tokenOf('.toggle__track'),
+    an: tokenOf('.toggle input:checked + .toggle__track'),
+  };
+
+  /** @param {string} css */
+  const strip = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '');
+  /**
+   * @param {string} src
+   * @param {string} head
+   * @param {number} [from]
+   */
+  const block = (src, head, from = 0) => {
+    const at = src.indexOf(head, from);
+    if (at === -1) return null;
+    let depth = 0;
+    for (let k = src.indexOf('{', at); k < src.length; k++) {
+      if (src[k] === '{') depth++;
+      else if (src[k] === '}' && --depth === 0) return src.slice(src.indexOf('{', at) + 1, k);
+    }
+    return null;
+  };
+  /**
+   * @param {string} body
+   * @returns {Record<string, string>}
+   */
+  const decls = (body) => {
+    const flat = body.includes('{') ? body.replace(/[^{}]*\{[^{}]*\}/g, '') : body;
+    return Object.fromEntries([...flat.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+  };
+  /**
+   * @param {string} name
+   * @param {Record<string, string>} env
+   * @param {number} [depth]
+   * @returns {string}
+   */
+  const resolve = (name, env, depth = 0) => {
+    assert.ok(depth < 20, `var()-Kette zu tief: ${name}`);
+    const val = env[name];
+    assert.ok(val !== undefined, `${name} fehlt in den Tokens`);
+    return val.replace(/var\(\s*(--[\w-]+)\s*\)/g, (_, /** @type {string} */ ref) => resolve(ref, env, depth + 1)).trim();
+  };
+
+  const fbCss = strip(html.slice(html.indexOf('<style>'), html.indexOf('</style>')));
+  const fbLight = decls(block(fbCss, ':root') ?? '');
+  const fbDark = { ...fbLight, ...decls(block(block(fbCss, '@media (prefers-color-scheme: dark)') ?? '', ':root') ?? '') };
+
+  const tkCss = strip(tokensCss);
+  const tkLight = decls(rootBody(tkCss));
+  const tkDark = { ...tkLight, ...decls(block(tkCss, ':root:not([data-theme="light"]) {') ?? '') };
+
+  /** @type {string[]} */
+  const findings = [];
+  /** @type {Array<[string, Record<string, string>]>} */
+  const sources = [
+    ['Inline-Fallback hell', fbLight],
+    ['Inline-Fallback dunkel', fbDark],
+    ['tokens.css hell', tkLight],
+    ['tokens.css dunkel', tkDark],
+  ];
+  for (const [quelle, env] of sources) {
+    const knobHex = resolve(knobToken, env);
+    assert.match(knobHex, /^#[0-9a-f]{6}$/i, `${quelle}: ${knobToken} ist keine Hex-Farbe (${knobHex})`);
+    for (const [state, trackToken] of Object.entries(tracks)) {
+      const trackHex = resolve(trackToken, env);
+      assert.match(trackHex, /^#[0-9a-f]{6}$/i, `${quelle}: ${trackToken} ist keine Hex-Farbe (${trackHex})`);
+      if (luminance(knobHex) <= luminance(trackHex)) {
+        findings.push(`${quelle}, ${state}: Knopf ${knobToken} (${knobHex}) ist nicht heller als Bahn ${trackToken} (${trackHex})`);
+      }
+      const ratio = contrastRatio(knobHex, trackHex);
+      if (ratio < 3) {
+        findings.push(`${quelle}, ${state}: Knopf ${knobHex} auf Bahn ${trackHex} erreicht nur ${ratio.toFixed(2)}:1, WCAG 1.4.11 verlangt 3:1`);
+      }
+    }
+  }
+  assert.deepEqual(findings, []);
 });
 
 test('der Installer nutzt kein --color-text-on-accent (folgt dem Theme nicht)', () => {
@@ -695,7 +803,7 @@ test('der Inline-Fallback stimmt Wert fuer Wert mit tokens.css ueberein', () => 
   };
   /** Deklarationen der OBERSTEN Ebene eines Blocks (verschachtelte Regeln fallen weg). */
   const decls = body => {
-    const flat = body.replace(/[^{}]*\{[^{}]*\}/g, '');
+    const flat = body.includes('{') ? body.replace(/[^{}]*\{[^{}]*\}/g, '') : body;
     return Object.fromEntries([...flat.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map(m => [m[1], m[2].trim()]));
   };
   const resolve = (value, env, depth = 0) => {
@@ -715,7 +823,7 @@ test('der Inline-Fallback stimmt Wert fuer Wert mit tokens.css ueberein', () => 
   const fbLinear = decls(block(block(fbCss, linear) ?? '', ':root') ?? '');
   const fbDark = decls(block(block(fbCss, '@media (prefers-color-scheme: dark)') ?? '', ':root') ?? '');
   assert.ok(Object.keys(fbDark).length > 0, 'Dark-Block im Inline-Fallback nicht gefunden');
-  const tkBase = decls(block(tkCss, ':root {'));
+  const tkBase = decls(rootBody(tkCss));
   const tkLinear = decls(block(block(tkCss, linear), ':root'));
   const tkDark = decls(block(tkCss, ':root:not([data-theme="light"]) {'));
   assert.ok(Object.keys(tkDark).length > 0, 'Dark-Block in tokens.css nicht gefunden');
@@ -842,18 +950,13 @@ test('Formularfelder tragen im Ruhezustand die 3:1-Kante --color-border-control'
   assert.deepEqual(offenders, [],
     `Feldkanten unter 3:1 (Kartenkante statt --color-border-control): ${offenders.join(' | ')}`);
 
-  // Das Token zeigt in beiden Quellen auf dieselbe Rampenstufe ...
+  // Das Token haelt 3:1 auf der Feldflaeche, hell und dunkel; im Fallback steht es auf der Rampenstufe.
   assert.match(html, /--color-border-control:\s*var\(--neutral-500\)/, 'Fallback: --color-border-control fehlt');
-  assert.match(tokensCss, /--color-border-control:\s*var\(--neutral-500\)/, 'tokens.css: --color-border-control zeigt nicht mehr auf --neutral-500');
-
-  // ... und diese Stufe haelt 3:1 auf der Feldflaeche, hell und dunkel.
   const htmlDark = html.indexOf('@media (prefers-color-scheme: dark)');
-  const tokensDark = tokensCss.indexOf('@media (prefers-color-scheme: dark)');
   const paare = [
     ['Inline-Fallback hell', cssVar(html, '--neutral-500'), cssVar(html, '--color-surface')],
     ['Inline-Fallback dunkel', cssVar(html, '--neutral-500', htmlDark), cssVar(html, '--color-surface', htmlDark)],
-    ['tokens.css hell', cssVar(tokensCss, '--_neutral-500'), cssVar(tokensCss, '--_color-surface')],
-    ['tokens.css dunkel', cssVar(tokensCss, '--_neutral-500', tokensDark), cssVar(tokensCss, '--_color-surface', tokensDark)],
+    ...appPairs('--color-border-control', '--color-surface'),
   ];
   for (const [label, edge, field] of paare) {
     const ratio = contrastRatio(edge, field);
@@ -1321,6 +1424,12 @@ test('die Pruefseite hat Gruppen mit Aendern-Link und keine Strich-Zeile', () =>
     assert.notEqual(c.textContent, 'T:review.notSetUp', `${id} meldet "Nicht eingerichtet", obwohl alles eingerichtet ist`);
     assert.equal(c.parentElement.classes.has('rv-row--unset'), false, `${id} bleibt gedaempft`);
   }
+
+  // Anmeldung mit Home Assistant statt OIDC: dieselbe Zeile, mit der Adresse
+  // als Wert (wie die WebDAV-Zeilen) statt "Nicht eingerichtet".
+  run({ host: 'nas.local', port: '3000', tz: 'Europe/Berlin', HOMEASSISTANT_URL: 'https://ha.example.test' });
+  assert.equal(cells.get('rv-oidc').textContent, 'https://ha.example.test');
+  assert.equal(cells.get('rv-oidc').parentElement.classes.has('rv-row--unset'), false);
 });
 
 /* Die Akkordeon-Abzeichen standen fuer immer auf "Optional" - gcal-badge und
@@ -1332,7 +1441,7 @@ test('die Akkordeon-Abzeichen zeigen "Eingerichtet", sobald ihre Felder stehen',
   for (const c of cards) {
     const setup = c[1].match(/data-setup="([^"]+)"/)?.[1];
     assert.ok(setup, `Akkordeon ohne data-setup: ${c[0]}`);
-    for (const id of setup.split(/\s+/)) assert.match(html, new RegExp(`id="${id}"`), `data-setup nennt unbekanntes Feld ${id}`);
+    for (const id of setup.split(/[\s|]+/).filter(Boolean)) assert.match(html, new RegExp(`id="${id}"`), `data-setup nennt unbekanntes Feld ${id}`);
   }
   // Ein data-i18n am Abzeichen setzte es bei jedem Sprachwechsel auf "Optional" zurueck.
   assert.doesNotMatch(html, /class="toggle-badge"[^>]*data-i18n=/, 'ein Abzeichen traegt data-i18n und verliert beim Sprachwechsel seinen Zustand');
@@ -1363,6 +1472,18 @@ test('die Akkordeon-Abzeichen zeigen "Eingerichtet", sobald ihre Felder stehen',
   assert.equal(gcal.b.textContent, 'common.setUp');
   assert.equal(gcal.b.dataset.state, 'set');
   assert.equal(backup.b.textContent, 'common.setUp', 'ein angehakter Schalter richtet seine Karte nicht ein');
+
+  // Zwei Wege in einer Karte ("a b | c", SSO): einer genuegt.
+  /** @type {Record<string, { type: string, value: string }>} */
+  const ssoFields = { 'oidc-issuer': { type: 'url', value: '' }, 'ha-url': { type: 'url', value: '' } };
+  const sso = mk('oidc-issuer | ha-url');
+  const refreshSso = new Function('document', '$', 't', `${fnSource('refreshBadges')}; return refreshBadges;`)(
+    { querySelectorAll: () => [sso.card] }, (/** @type {string} */ id) => ssoFields[id], (/** @type {string} */ key) => key);
+  refreshSso();
+  assert.equal(sso.b.textContent, 'common.optional');
+  ssoFields['ha-url'].value = 'https://ha.example.test';
+  refreshSso();
+  assert.equal(sso.b.textContent, 'common.setUp', 'Home Assistant allein richtet die SSO-Karte nicht ein');
 });
 
 /* Einstellungen als Inset-Gruppen wie in der App: kein Feld und kein Akkordeon
@@ -2318,10 +2439,10 @@ test('jede Boolean-Einstellung ist ein Schalter der App, keine nackte Checkbox',
   assert.equal(val('.toggle input:checked + .toggle__track::after', 'transform'), 'translateX(18px)');
   assert.equal(val('html[dir="rtl"] .toggle input:checked + .toggle__track::after', 'transform'), 'translateX(-18px)',
     'in RTL laeuft der Knopf aus der Bahn');
-  // Farben aus Tokens: aus = --color-switch-off (#1572), an = Akzent, Knopf = Flaeche.
+  // Farben aus Tokens: aus = --color-switch-off (#1572), an = --color-btn-primary, Knopf = --color-switch-knob (#1794, #2989).
   assert.equal(val('.toggle__track', 'background-color'), 'var(--color-switch-off)');
-  assert.equal(val('.toggle input:checked + .toggle__track', 'background-color'), 'var(--color-accent)');
-  assert.equal(val('.toggle__track::after', 'background'), 'var(--color-surface)');
+  assert.equal(val('.toggle input:checked + .toggle__track', 'background-color'), 'var(--color-btn-primary)');
+  assert.equal(val('.toggle__track::after', 'background'), 'var(--color-switch-knob)');
   // Bewegung wie die App: aus ruhig, an federnd.
   assert.equal(val('.toggle__track::after', 'transition'), 'transform var(--duration-sm) var(--ease-out)');
   assert.equal(val('.toggle input:checked + .toggle__track::after', 'transition'), 'transform var(--duration-xl) var(--ease-glass)');
@@ -2329,12 +2450,15 @@ test('jede Boolean-Einstellung ist ein Schalter der App, keine nackte Checkbox',
   assert.match(val('label.toggle-row:has(input:focus-visible)', 'box-shadow') ?? '', /var\(--color-accent\)/,
     'der Schalter zeigt keinen Tastaturfokus');
   assert.ok(Number(val('.toggle input:disabled + .toggle__track', 'opacity')) < 1, 'ein gesperrter Schalter sieht aus wie ein freier');
-  // Jedes neue Token steht im Fallback, --color-switch-off in beiden Themes.
-  for (const name of ['--color-switch-off', '--ease-glass', '--glass-inset-thumb']) {
+  // Jedes neue Token steht im Fallback, --color-switch-off und --color-btn-primary in beiden Themes;
+  // --color-switch-knob bleibt absichtlich ohne Dark-Zwilling hell.
+  for (const name of ['--color-switch-off', '--color-switch-knob', '--color-btn-primary', '--ease-glass', '--glass-inset-thumb']) {
     assert.ok(ROOT_VARS.has(name), `${name} fehlt im Inline-Fallback`);
   }
   const dark = html.slice(html.indexOf('@media (prefers-color-scheme: dark)'), html.indexOf('</style>'));
   assert.match(dark, /--color-switch-off:\s*#/, '--color-switch-off fehlt im Dunkel-Fallback');
+  assert.match(dark, /--color-btn-primary:\s*#/, '--color-btn-primary fehlt im Dunkel-Fallback');
+  assert.doesNotMatch(dark, /--color-switch-knob\s*:/, '--color-switch-knob darf im Dunkel-Fallback nicht umkippen');
 });
 
 /* Der Docker-Schritt hatte in der Liste keinen Eintrag: waehrend des laengsten
@@ -2594,16 +2718,15 @@ test('die Schluesselspalte der Pruefseite trennt lange Woerter, statt in die Wer
 
 /* Feldkante und Primaerknopf wie in der App: 1px-Kante (.form-input,
  * layout.css) statt 1,5px; Tiefe plus Glanzkante wie .btn--primary
- * (glass.css). Gelesen wird die App-Quelle, nicht eine Zahl hier. */
+ * (glass.css). Gemessen wird, was die Kaskade der App ergibt, nicht eine Zahl hier. */
 test('Feldkante und Primaerknopf folgen der App', () => {
-  const layoutCss = readFileSync(new URL('../public/styles/layout.css', import.meta.url), 'utf8');
-  const glassCss = readFileSync(new URL('../public/styles/glass.css', import.meta.url), 'utf8');
-  const appBorder = layoutCss.match(/\.form-input\s*\{[^}]*?\bborder:\s*([^;]+);/)?.[1].trim();
+  const resolved = (/** @type {string | undefined} */ value) => sheet('tokens.css').resolve(String(value));
+  const appBorder = sheet('layout.css').value(elementOf('<input type="text" class="form-input">', 'input'), 'border', { env: DESKTOP });
   assert.ok(appBorder, 'Feldkante der App nicht gefunden');
-  assert.equal(declared(s => s === 'input[type=text]', 'border'), appBorder, 'die Feldkante weicht von .form-input der App ab');
-  const appShadow = glassCss.match(/\.btn--primary\s*\{\s*box-shadow:\s*([^;]+);/)?.[1].replace(/\s+/g, ' ').trim();
-  assert.ok(appShadow, 'Schatten von .btn--primary nicht gefunden');
-  assert.equal(declared(s => s === '.btn-primary:not(:disabled)', 'box-shadow')?.replace(/\s+/g, ' '), appShadow,
+  assert.equal(resolved(declared(s => s === 'input[type=text]', 'border')), appBorder, 'die Feldkante weicht von .form-input der App ab');
+  const appShadow = sheet('glass.css').value(elementOf('<button class="btn btn--primary"></button>', 'button'), 'box-shadow', { env: DESKTOP });
+  assert.ok(appShadow && appShadow !== 'none', 'Schatten von .btn--primary nicht gefunden');
+  assert.equal(resolved(declared(s => s === '.btn-primary:not(:disabled)', 'box-shadow')), appShadow,
     'der Primaerknopf traegt nicht die Tiefe der App');
   for (const name of ['--glass-inset-medium', '--glass-inset-soft']) {
     assert.ok(ROOT_VARS.has(name), `${name} fehlt im Inline-Fallback`);

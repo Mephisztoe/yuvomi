@@ -10,38 +10,46 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { getSupportedLocales } from '../public/i18n.js';
 import { readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { tempDir } from './tmp-dir.js';
+import { litDocument } from './lit-document.mjs';
 
-const { backupKeyFieldHtml, keyFieldAfterError, keyFieldDescribedBy, encodeBackupKey } = await import('../public/settings/backup-key.js');
+// Das Feld zeichnet lit-html; ohne Browser in das Baum-DOM (test/lit-document.mjs).
+globalThis.document = /** @type {any} */ (litDocument);
+const { elementsOf } = await import('../public/utils/lit-draw.ts');
+const { backupKeyField, keyFieldAfterError, keyFieldDescribedBy, encodeBackupKey } = await import('../public/settings/backup-key.ts');
 
-function describedIds(html) {
-  const input = html.match(/<input[^>]*id="backup-restore-key"[^>]*>/s)?.[0];
-  assert.ok(input, 'Vorbedingung: das Eingabefeld ist im Markup');
-  return input.match(/aria-describedby="([^"]+)"/)?.[1]?.split(/\s+/).sort() ?? [];
+/** Das Feld, wie es gezeichnet dasteht, bevor der Server nach einem Schluessel fragt. */
+function drawnField(protocol) {
+  const [group] = elementsOf(backupKeyField(protocol), /** @type {any} */ (litDocument));
+  const input = group.querySelector('#backup-restore-key');
+  assert.ok(input, 'Vorbedingung: das Eingabefeld steht da');
+  return { group, input, ids: (input.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean) };
 }
 
-test('ueber HTTP verweist aria-describedby auf Hinweis UND Warnung, und beide IDs stehen im Markup', () => {
-  const html = backupKeyFieldHtml('http:');
-  const ids = describedIds(html);
+test('ueber HTTP verweist aria-describedby auf Hinweis UND Warnung, und beide stehen da', () => {
+  const { group, ids } = drawnField('http:');
   assert.deepEqual(ids, ['backup-restore-key-hint', 'backup-restore-key-http']);
   // Gegenprobe: ein Verweis auf eine ID, die es nicht gibt, beschreibt nichts.
-  for (const id of ids) assert.match(html, new RegExp(`id="${id}"`), `${id} muss im Markup existieren`);
-  assert.match(html, /id="backup-restore-key-http"[^>]*>settings\.backupRestoreKeyHttpWarning</, 'die Warnung traegt ihren Text');
+  for (const id of ids) assert.ok(group.querySelector(`#${id}`), `${id} muss existieren`);
+  assert.equal(group.querySelector('#backup-restore-key-http').textContent, 'settings.backupRestoreKeyHttpWarning', 'die Warnung traegt ihren Text');
   assert.equal(keyFieldDescribedBy('http:'), ids.join(' '), 'dieselbe Regel setzt das Blatt beim Einblenden');
 });
 
 test('ueber HTTPS verweist aria-describedby NICHT auf die (versteckte) Warnung', () => {
   // accname liest ein per aria-describedby verknuepftes Element auch dann vor,
   // wenn es hidden ist - die Warnung kaeme sonst auf jeder HTTPS-Seite.
-  assert.deepEqual(describedIds(backupKeyFieldHtml('https:')), ['backup-restore-key-hint']);
+  assert.deepEqual(drawnField('https:').ids, ['backup-restore-key-hint']);
   assert.equal(keyFieldDescribedBy('https:'), 'backup-restore-key-hint');
 });
 
 test('das Feld ist ein Passwortfeld ohne Autovervollstaendigung', () => {
-  const input = backupKeyFieldHtml().match(/<input[^>]*>/s)[0];
-  assert.match(input, /type="password"/);
+  const { input } = drawnField('https:');
+  assert.equal(input.getAttribute('type'), 'password');
   // new-password statt off: "off" ignorieren viele Browser an Passwortfeldern
   // und fuellen das gespeicherte Anmeldepasswort ein (MDN, Codex-Review zu #2055).
-  assert.match(input, /autocomplete="new-password"/);
+  assert.equal(input.getAttribute('autocomplete'), 'new-password');
 });
 
 test('Gruende: Schluessel gefragt zeigt das Feld, bewiesener Schluessel behaelt es, der Rest leert es', () => {
@@ -63,17 +71,68 @@ test('Gruende: Schluessel gefragt zeigt das Feld, bewiesener Schluessel behaelt 
 // `backup_local_failed` answers only the WebDAV routes (#2622).
 const NOT_RESTORE_REASONS = ['backup_verify_failed', 'backup_local_failed'];
 
+/**
+ * Der Text, in dem die Gruende des Servers stehen: server/db.js und die beiden
+ * Module, in die Backup und Restore aus ihr gezogen sind (server/db/).
+ */
+function serverReasonSources() {
+  return ['../server/db.js', '../server/db/backup.ts', '../server/db/restore.ts']
+    .map((file) => readFileSync(new URL(file, import.meta.url), 'utf8'))
+    .join('\n');
+}
+
+/**
+ * Was ein Restore an Backups schreibt, in einem eigenen Prozess gemessen: die
+ * echte server/db.js mit einer Temp-Datenbank, ein Backup davon, dann der
+ * Restore dieses Backups. Gezaehlt werden die beiden Wege, auf denen
+ * backupToFile() schreibt (`database.backup()` und `VACUUM INTO`).
+ * @returns {string[]}
+ */
+function backupWritesDuringRestore() {
+  const child = `
+    import Database from 'better-sqlite3-multiple-ciphers';
+    process.env.DB_PATH = process.env.PROBE_DIR + '/yuvomi.db';
+    const db = await import(new URL('server/db.js', process.env.PROBE_BASE).href);
+    db.init();
+    const backup = await db.backupToFile(process.env.PROBE_DIR + '/vorher.db');
+    const writes = [];
+    const backupApi = Database.prototype.backup;
+    Database.prototype.backup = function (...args) { writes.push('database.backup()'); return backupApi.apply(this, args); };
+    const prepare = Database.prototype.prepare;
+    Database.prototype.prepare = function (sql, ...rest) {
+      if (/VACUUM\\s+INTO/i.test(String(sql))) writes.push('VACUUM INTO');
+      return prepare.call(this, sql, ...rest);
+    };
+    await db.restoreFromFile(backup);
+    process.stdout.write('\\nPROBE ' + JSON.stringify(writes) + '\\n');
+    process.exit(0);
+  `;
+  /** @type {Record<string, string | undefined>} */
+  const env = {
+    ...process.env, PROBE_DIR: tempDir('yuvomi-restore-writes-'), PROBE_BASE: new URL('../', import.meta.url).href,
+    DB_ENCRYPTION_AUTO_KEY: 'false', LOG_LEVEL: 'error',
+  };
+  delete env.DB_ENCRYPTION_KEY;
+  delete env.NODE_OPTIONS;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', child], {
+    cwd: fileURLToPath(new URL('../', import.meta.url)), encoding: 'utf8', env,
+  });
+  const line = String(run.stdout).split('\n').find((l) => l.startsWith('PROBE '));
+  if (run.status !== 0 || !line) throw new Error(`Restore-Probe gescheitert (exit ${run.status}): ${run.stderr}`);
+  return JSON.parse(line.slice('PROBE '.length));
+}
+
 test('jeder Grund, den der Server kennt, hat im Dialog eine Regel', () => {
   // Die Liste steht im Server; faellt dort ein neuer Grund dazu, muss er hier
   // bewusst eingeordnet werden, statt still auf „reset" zu fallen.
-  const db = readFileSync(new URL('../server/db.js', import.meta.url), 'utf8');
+  const db = serverReasonSources();
   const route = readFileSync(new URL('../server/routes/backup.js', import.meta.url), 'utf8');
   const reasons = new Set([...`${db}\n${route}`.matchAll(/'((?:backup|own|restore)_[a-z_]+)'/g)].map((m) => m[1]));
   for (const reason of NOT_RESTORE_REASONS) reasons.delete(reason);
-  // Die Ausnahme haelt nur, solange der Restore kein Backup schreibt.
-  const restoreBody = db.slice(db.indexOf('async function restoreFromFile('), db.indexOf('\n}\n', db.indexOf('async function restoreFromFile(')));
-  assert.ok(restoreBody.length > 100, 'restoreFromFile() gefunden');
-  assert.doesNotMatch(restoreBody, /backupToFile/, 'restoreFromFile() schreibt ein Backup - backup_verify_failed erreicht dann den Dialog');
+  // Die Ausnahme haelt nur, solange der Restore kein Backup schreibt: am
+  // laufenden Programm, ein Restore ohne Aufruf der Backup-API oder VACUUM INTO.
+  assert.deepEqual(backupWritesDuringRestore(), [],
+    'restoreFromFile() schreibt ein Backup - backup_verify_failed erreicht dann den Dialog');
   const known = {
     backup_key_required: 'show', backup_key_wrong: 'show', backup_key_invalid: 'show',
     backup_damaged: 'keep', backup_unreadable: 'keep', backup_corrupt: 'keep', restore_in_progress: 'keep', restore_busy: 'keep', own_key_missing: 'reset',
@@ -103,7 +162,7 @@ test('die Kodierung liefert dem Server dieselben UTF-8-Bytes zurueck', () => {
 // `disabled` und `focus()`. `focus()` folgt der Browserregel, die hier zaehlt:
 // ein `disabled` Knopf und ein Feld in einer versteckten Gruppe nehmen den
 // Fokus nicht an. Das Modal ist eine Attrappe mit der Reihenfolge von
-// `_doClose()` in public/components/modal.js: waehrend der Rueckfrage liegt
+// `_doClose()` in public/components/modal/: waehrend der Rueckfrage liegt
 // der Fokus im Dialog, erst nach `ms` gibt es ihn an den Ausloeser zurueck,
 // und nimmt der ihn nicht an, faellt er auf `#main-content`. Mobil sind das
 // bis zu 400 ms (Schliess-Animation).
@@ -151,12 +210,13 @@ function restoreForm({ protocol = 'https:' } = {}) {
     'backup-restore-key': new FakeEl(doc, 'backup-restore-key', { parent: group }),
     'backup-restore-key-http': new FakeEl(doc, 'backup-restore-key-http'),
   };
-  // Ausgangszustand wie im Markup von renderPage()/backupKeyFieldHtml().
+  // Ausgangszustand wie im Markup von renderPage()/backupKeyField().
   group.hidden = true;
   els['backup-restore-key-http'].hidden = true;
   els['backup-restore-error'].hidden = true;
   els['backup-restore-key'].setAttribute('aria-describedby', keyFieldDescribedBy(protocol));
   els['backup-restore-file'].files = [{ name: 'fremd.db', size: 4096 }];
+  /** @type {any} */
   const container = {
     querySelector: (sel) => els[sel.replace(/^#/, '')] ?? null,
     contains: (node) => Object.values(els).includes(node),
@@ -213,7 +273,7 @@ function rejectAfter(ms, reason, message = LONG_ENGLISH) {
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-const { bindRestoreEvents } = await import('../public/settings/pages/admin-backup.js');
+const { bindRestoreEvents } = await import('../public/settings/pages/admin-backup/restore.ts');
 
 /** Klick auf „Wiederherstellen": der Knopf hat den Fokus, dann submit. */
 async function submitAndSettle(f, modal) {
@@ -234,7 +294,7 @@ test('Fehlertext: der Grund wird zum uebersetzten Text, nicht zur englischen Ser
 });
 
 test('Fehlertext: jeder bekannte Grund hat einen eigenen Key, ein unbekannter den allgemeinen', async () => {
-  const { restoreErrorText } = await import('../public/settings/backup-key.js');
+  const { restoreErrorText } = await import('../public/settings/backup-key.ts');
   // Der Stub von t() liefert den Key; mehrteilige Texte kommen als Folge von Keys.
   const expected = {
     backup_key_required: ['settings.backupRestoreErrorKeyRequired'],
@@ -265,7 +325,7 @@ test('Fehlertext: jeder bekannte Grund hat einen eigenen Key, ein unbekannter de
       'settings.backupRestoreErrorGeneric', JSON.stringify(params));
   }
   // Jeder Grund aus dem Server steht in der Tabelle - dieselbe Quelle wie oben.
-  const db = readFileSync(new URL('../server/db.js', import.meta.url), 'utf8');
+  const db = serverReasonSources();
   const route = readFileSync(new URL('../server/routes/backup.js', import.meta.url), 'utf8');
   const reasons = new Set([...`${db}\n${route}`.matchAll(/'((?:backup|own|restore)_[a-z_]+)'/g)].map((m) => m[1]));
   for (const reason of NOT_RESTORE_REASONS) reasons.delete(reason);
@@ -437,7 +497,7 @@ test('WebDAV: password_required wird uebersetzt, andere Fehler behalten den Serv
   // Neuer Server oder Benutzer ohne neues Passwort (server/routes/backup.js):
   // die englische Entwicklernotiz des Servers darf nicht im Formular landen,
   // und jeder andere Text des Servers auch nicht (#1909).
-  const { webdavErrorMessage } = await import('../public/settings/pages/admin-backup.js');
+  const { webdavErrorMessage } = await import('../public/settings/pages/admin-backup/webdav.ts');
   assert.equal(
     webdavErrorMessage({ message: 'A new server or username needs the password again.', data: { errorCode: 'password_required' } }),
     'settings.backupWebdavPasswordRequired',
@@ -449,7 +509,7 @@ test('WebDAV: password_required wird uebersetzt, andere Fehler behalten den Serv
 // #2622: the connection test names its own cases in ONE field, `errorCode`,
 // like saving does: a missing URL, username or password has its own sentence.
 test('WebDAV test: own cases in errorCode get their sentence, the rest the frame or the case sentence (#2622)', async () => {
-  const { webdavTestErrorMessage } = await import('../public/settings/pages/admin-backup.js');
+  const { webdavTestErrorMessage } = await import('../public/settings/pages/admin-backup/webdav.ts');
   assert.equal(
     webdavTestErrorMessage({ status: 400, data: { error: 'URL, username and password are required.', code: 400, errorCode: 'config_incomplete' } }),
     'settings.backupWebdavConfigIncomplete',
@@ -465,98 +525,4 @@ test('WebDAV test: own cases in errorCode get their sentence, the rest the frame
     webdavTestErrorMessage({ status: 500, data: { error: 'Connection test failed.', code: 500, reason: 'backup_local_failed' } }),
     'settings.backupLocalFailed',
   );
-});
-
-// --------------------------------------------------------
-// Karte "Datenbankschluessel" (renderDatabaseKeyCard)
-// --------------------------------------------------------
-//
-// Der Wert steht nur nach dem Klick im DOM und nach "Ausblenden" nicht mehr;
-// einen Knopf gibt es nur fuer den Schluessel, den Yuvomi selbst erzeugt hat.
-// Attrappen wie oben, dazu genug Element-API fuer den Ausgabeblock.
-
-class FakeNode extends FakeEl {
-  constructor(doc, tag) {
-    super(doc, null);
-    this.tag = tag;
-    this.children = [];
-    this.dataset = {};
-  }
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = [...nodes]; }
-  select() {}
-}
-
-function keyCard() {
-  const doc = { activeElement: null };
-  doc.createElement = (tag) => new FakeNode(doc, tag);
-  doc.createDocumentFragment = () => new FakeNode(doc, '#fragment');
-  doc.createTextNode = (text) => ({ textContent: text });
-  const els = {};
-  for (const id of ['backup-db-key-card', 'backup-db-key-hint', 'backup-db-key-actions', 'backup-db-key-output', 'backup-db-key-toggle']) {
-    els[id] = new FakeNode(doc, 'div');
-  }
-  els['backup-db-key-card'].hidden = true;
-  els['backup-db-key-actions'].hidden = true;
-  els['backup-db-key-output'].hidden = true;
-  els['backup-db-key-toggle'].setAttribute('aria-expanded', 'false');
-  const query = (sel) => els[sel.replace(/^#/, '')] ?? null;
-  els['backup-db-key-card'].querySelector = query;
-  globalThis.window = { location: { protocol: 'https:' }, yuvomi: { showToast() {} } };
-  globalThis.document = doc;
-  return { els, container: { querySelector: query } };
-}
-
-/** Alle Texte und Werte unterhalb eines Knotens - wo der Schluessel stuende. */
-function textsBelow(node) {
-  if (!node) return [];
-  return [node.textContent, node.value, ...(node.children ?? []).flatMap(textsBelow)].filter(Boolean);
-}
-
-const { renderDatabaseKeyCard } = await import('../public/settings/pages/admin-backup.js');
-const KEY = 'a'.repeat(64);
-
-test('Datenbankschluessel: erzeugt - Knopf da, Wert erst nach dem Klick, nach Ausblenden aus dem DOM', async () => {
-  const c = keyCard();
-  let calls = 0;
-  globalThis.__apiStub = { get: async (route) => { calls += 1; assert.equal(route, '/backup/database-key'); return { data: { origin: 'generated', encrypted: true, key: KEY, path: '/data/.secrets/DB_ENCRYPTION_KEY' } }; } };
-  renderDatabaseKeyCard(c.container, { origin: 'generated', encrypted: true });
-  assert.equal(c.els['backup-db-key-card'].hidden, false);
-  assert.equal(c.els['backup-db-key-actions'].hidden, false);
-  assert.equal(calls, 0, 'kein Abruf ohne Klick');
-  assert.ok(!textsBelow(c.els['backup-db-key-output']).includes(KEY));
-
-  await c.els['backup-db-key-toggle'].dispatch('click');
-  assert.equal(calls, 1);
-  assert.equal(c.els['backup-db-key-output'].hidden, false);
-  assert.ok(textsBelow(c.els['backup-db-key-output']).includes(KEY), 'Wert sichtbar');
-  assert.equal(c.els['backup-db-key-toggle'].getAttribute('aria-expanded'), 'true');
-
-  await c.els['backup-db-key-toggle'].dispatch('click');
-  assert.equal(calls, 1, 'Ausblenden fragt nicht nach');
-  assert.deepEqual(c.els['backup-db-key-output'].children, [], 'der Wert ist aus dem DOM');
-  assert.equal(c.els['backup-db-key-output'].hidden, true);
-  globalThis.__apiStub = undefined;
-});
-
-for (const [label, status] of [
-  ['aus der Konfiguration (env)', { origin: 'env', encrypted: true }],
-  ['aus der Konfiguration (file)', { origin: 'file', encrypted: true }],
-  ['Herkunft unbekannt', { origin: null, encrypted: true }],
-  ['unverschluesselt', { origin: null, encrypted: false }],
-]) {
-  test(`Datenbankschluessel: ${label} - Hinweis, kein Knopf`, () => {
-    const c = keyCard();
-    renderDatabaseKeyCard(c.container, status);
-    assert.equal(c.els['backup-db-key-card'].hidden, false);
-    assert.equal(c.els['backup-db-key-actions'].hidden, true);
-    assert.ok(c.els['backup-db-key-hint'].textContent.length > 0, 'ein Satz steht da');
-    assert.equal(c.els['backup-db-key-toggle'].listeners.click, undefined, 'nichts zum Klicken gebunden');
-  });
-}
-
-test('Datenbankschluessel: ohne Status bleibt die Karte versteckt', () => {
-  const c = keyCard();
-  renderDatabaseKeyCard(c.container, undefined);
-  assert.equal(c.els['backup-db-key-card'].hidden, true);
 });

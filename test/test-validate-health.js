@@ -8,7 +8,7 @@
  *          (express.json, defaultEmptyBody, the router, the central error
  *          handler; test/health-app.js):
  *            - THE OWN CALLERS: the requests public/pages/health.js,
- *              health-fasting.js, components/fasting-controls.js and the
+ *              health-fasting.js, components/fasting-controls.ts and the
  *              settings pages (personal-health, modules-health, admin-family,
  *              personal-feeds) send pass, ids as numbers and as legacy digit
  *              text; the cycle day log with `""` for a choice not pressed
@@ -49,16 +49,17 @@ process.env.MODULES_DIR = tempDir('yuvomi-validate-health-');
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { createHealthApp } from './health-app.js';
 import { assertArrayLimit } from './array-limit-cases.js';
 import { MAX_LAB_RESULTS } from '../server/openapi/array-limits.js';
+import { healthSource } from './page-files.js';
+import { VITAL_UNITS } from '../public/shared/vital-units.ts';
 
 const dbmod = await import('../server/db.js');
 const { buildOpenApiSpec } = await import('../server/openapi.js');
 const fields = await import('../server/services/health-fields.js');
-const cycleLists = await import('../public/utils/health-cycle.js');
-const nutrition = await import('../public/utils/health-nutrition.js');
+const cycleLists = await import('../public/shared/health-cycle/vocabulary.ts');
+const nutrition = await import('../public/utils/health-nutrition.ts');
 const { validateBasalTemp } = await import('../server/routes/health/cycle.js');
 const { default: healthRouter } = await import('../server/routes/health.js');
 const db = dbmod.get();
@@ -185,7 +186,7 @@ test('fixture: one row of each kind exists', () => {
   }
 });
 
-test('every route of the health router carries validateRequest(): 85', () => {
+test('every route of the health router carries validateRequest(): 88', () => {
   let routes = 0;
   let checked = 0;
   for (const layer of /** @type {any} */ (healthRouter).stack) {
@@ -195,8 +196,8 @@ test('every route of the health router carries validateRequest(): 85', () => {
       if (inner.route.stack.some((/** @type {any} */ l) => l.name === 'validateRequestMiddleware')) checked++;
     }
   }
-  assert.equal(routes, 85);
-  assert.equal(checked, 85);
+  assert.equal(routes, 88);
+  assert.equal(checked, 88);
 });
 
 // ---------------------------------------------------------------------------
@@ -209,7 +210,7 @@ test('own callers: the lists and their queries', async () => {
     '/medications?active=1', '/labs', '/activities', '/prevention/types', '/prevention/records', '/prevention/due', `/prevention/due?user_id=${ADMIN}`,
     '/nutrition/entries', '/nutrition/summary', `/nutrition/summary?user_id=${ADMIN}`, '/cycle/periods', '/cycle/logs', '/cycle/settings',
     '/cycle/feed', '/caregivers/me', '/caregivers', '/visibility-defaults', '/fasting/state', '/fasting/stats', '/fasting/history?from=2025-01-01&to=2025-12-31',
-    '/fasting/settings', `/medications/${med.id}/schedules`, `/medications/${med.id}/logs?from=2026-09-01&to=2026-09-01T23:59`, `/labs/${report.id}`,
+    '/fasting/settings', '/logs', `/logs?user_id=${ADMIN}&limit=20&before=2026-09-01T08:00_1`, `/medications/${med.id}/schedules`, `/medications/${med.id}/logs?from=2026-09-01&to=2026-09-01T23:59`, `/labs/${report.id}`,
     `/export/vitals?user_id=${ADMIN}&from=2026-08-01&to=2026-09-30`, '/export/activities', '/export/labs', '/export/meds-logs', '/export/nutrition',
     '/export/cycle?from=2026-01-01', '/export/fasting?from=2025-01-01&to=2025-12-31', '/vitals?from=2027-07-01T00:00&to=2027-07-31T23:59',
   ]) accepted(await call('GET', route), `GET ${route}`);
@@ -470,7 +471,10 @@ test('one source: every list of the schemas is the constant the handler reads', 
   const strip = (/** @type {unknown[]} */ list) => list.filter((v) => v !== null && v !== '');
   const vitals = bodyOf('/api/v1/health/vitals', 'post').properties;
   assert.deepEqual(strip(vitals.visibility.enum), [...fields.VISIBILITIES]);
-  assert.equal(vitals.type.maxLength, fields.MAX_TYPE);
+  // Creating takes a type of the list (#2429); a PATCH leaves the type to the route, an older row keeps its own.
+  assert.deepEqual(vitals.type.enum, Object.keys(VITAL_UNITS));
+  const vitalsPatch = bodyOf('/api/v1/health/vitals/{id}', 'patch').properties;
+  assert.deepEqual([vitalsPatch.type.enum, vitalsPatch.type.maxLength], [undefined, fields.MAX_TYPE]);
   assert.equal(vitals.unit.maxLength, fields.MAX_UNIT);
   assert.deepEqual(strip(bodyOf('/api/v1/health/medications/{id}/logs', 'post').properties.status.enum), [...fields.LOG_STATUS]);
   const meds = bodyOf('/api/v1/health/medications', 'post').properties;
@@ -816,7 +820,7 @@ test('the own callers: the four replace calls of the health page send every requ
   const spec = /** @type {any} */ (buildOpenApiSpec(null, '0.0.0-test'));
   const requiredOf = (/** @type {string} */ path, /** @type {string} */ method) => /** @type {string[]} */ (
     spec.paths[`/api/v1/health${path}`][method].requestBody.content['application/json'].schema.required);
-  const source = readFileSync(new URL('../public/pages/health.js', import.meta.url), 'utf8');
+  const source = healthSource();
   /** @param {string} callee e.g. `api.put` */
   const callsOf = (callee) => {
     const found = [];

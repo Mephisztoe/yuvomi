@@ -23,7 +23,7 @@ const { default: recipesRouter } = await import('../server/routes/recipes.js');
 // Der Einkaufs-Router hängt mit drin, weil die Rücknahme eines Transfers über
 // ihn läuft (POST /shopping/items/undo-transfer) - ohne ihn wäre nur die halbe
 // Handlung getestet.
-const { default: shoppingRouter } = await import('../server/routes/shopping.js');
+const { default: shoppingRouter } = await import('../server/routes/shopping/index.ts');
 // Der Planer traegt die Bildversion des Rezepts mit (#2048) - gemessen am echten
 // Meals-Router, nicht an seinem SQL-Text.
 const { default: mealsRouter } = await import('../server/routes/meals.js');
@@ -147,6 +147,40 @@ test('POST /: zu lange Notizen → 400 (kein Rezept angelegt)', async () => {
   assert.equal(r.status, 400);
   const after = db.prepare('SELECT COUNT(*) AS n FROM recipes').get().n;
   assert.equal(after, before);
+});
+
+// --------------------------------------------------------------------------
+// preparation (#1751): eine Klartextspalte, ein Schritt je Zeile
+// --------------------------------------------------------------------------
+const preparationOf = async (/** @type {number} */ id) => (await call('GET', '/')).body.data
+  .find((/** @type {{ id: number }} */ r) => r.id === id).preparation;
+
+test('preparation: gespeichert und gelesen; fehlt das Feld beim PUT, bleibt es; null oder leer loescht (#1751)', async () => {
+  const created = await call('POST', '/', { title: 'Zubereitet', preparation: '  Zwiebeln hacken.\nAnbraten.  ' });
+  assert.equal(created.status, 201);
+  const id = created.body.data.id;
+  assert.equal(created.body.data.preparation, 'Zwiebeln hacken.\nAnbraten.');
+  assert.equal(await preparationOf(id), 'Zwiebeln hacken.\nAnbraten.');
+
+  // Ein Client, der das Feld noch nicht kennt, darf es nicht abraeumen.
+  assert.equal((await call('PUT', `/${id}`, { title: 'Zubereitet' })).body.data.preparation, 'Zwiebeln hacken.\nAnbraten.');
+  assert.equal((await call('PUT', `/${id}`, { title: 'Zubereitet', preparation: 'Kochen.' })).body.data.preparation, 'Kochen.');
+  for (const empty of [null, '   ']) {
+    await call('PUT', `/${id}`, { title: 'Zubereitet', preparation: 'x' });
+    assert.equal((await call('PUT', `/${id}`, { title: 'Zubereitet', preparation: empty })).body.data.preparation, null);
+  }
+  db.prepare('DELETE FROM recipes WHERE id = ?').run(id);
+});
+
+test('preparation: ueber 20000 Zeichen ist 400 und schreibt nichts (#1751)', async () => {
+  const ok = await call('POST', '/', { title: 'Lang', preparation: 'a'.repeat(20000) });
+  assert.equal(ok.status, 201);
+  const id = ok.body.data.id;
+  const before = db.prepare('SELECT COUNT(*) AS n FROM recipes').get().n;
+  assert.equal((await call('POST', '/', { title: 'X', preparation: 'a'.repeat(20001) })).status, 400);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM recipes').get().n, before);
+  assert.equal((await call('PUT', `/${id}`, { title: 'Lang', preparation: 'a'.repeat(20001) })).status, 400);
+  db.prepare('DELETE FROM recipes WHERE id = ?').run(id);
 });
 
 // --------------------------------------------------------------------------
@@ -391,6 +425,29 @@ test('POST /:id/to-shopping-list: Rezept ohne Zutaten → 0/0 statt Fehler', asy
   assert.deepEqual(r.body.data, { transferred: 0, skipped: 0, added_ids: [] });
 });
 
+test('#3792 part 2: single recipe transfer skips ingredients marked usually at home', async () => {
+  const listId = newList('Transfer Usual');
+  const mark = db.prepare("INSERT INTO shopping_usual_ingredients (ingredient_key, name) VALUES ('pfeffer', 'Pfeffer')").run().lastInsertRowid;
+  try {
+    const mixed = await call('POST', '/', {
+      title: 'Pasta', ingredients: [{ name: 'Nudeln', quantity: '500 g' }, { name: '  pfeffer ' }],
+    });
+    const r1 = await call('POST', `/${mixed.body.data.id}/to-shopping-list`, { listId });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.body.data.transferred, 1);
+    assert.equal(r1.body.data.skipped, 0);
+    assert.equal(r1.body.data.usual_skipped, 1);
+    assert.deepEqual(shoppingItems(listId).map((/** @type {any} */ i) => i.name), ['Nudeln']);
+
+    const allUsual = await call('POST', '/', { title: 'Nur Pfeffer', ingredients: [{ name: 'PFEFFER' }, { name: 'Pfeffer', quantity: '1 TL' }] });
+    const r2 = await call('POST', `/${allUsual.body.data.id}/to-shopping-list`, { listId });
+    assert.equal(r2.status, 200);
+    assert.deepEqual(r2.body.data, { transferred: 0, skipped: 0, added_ids: [], usual_skipped: 1 });
+  } finally {
+    db.prepare('DELETE FROM shopping_usual_ingredients WHERE id = ?').run(mark);
+  }
+});
+
 test('POST /:id/to-shopping-list: fehlende oder unbekannte Liste → 400/404', async () => {
   const created = await call('POST', '/', { title: 'Ziel', ingredients: [{ name: 'X' }] });
   const id = created.body.data.id;
@@ -447,6 +504,19 @@ test('POST /:id/to-shopping-list: added_ids erlauben ein exaktes Zuruecknehmen',
   assert.equal(again.body.data.transferred, 2);
 });
 
+test('undo-transfer: scheitert ein Artikel, bleibt die ganze Uebergabe stehen', async () => {
+  const listId = newList('Halbe Ruecknahme');
+  const created = await call('POST', '/', { title: 'Ganz oder gar nicht', ingredients: [{ name: 'Lauch' }, { name: 'Fenchel' }] });
+  const { added_ids: ids } = (await call('POST', `/${created.body.data.id}/to-shopping-list`, { listId })).body.data;
+  db.exec("CREATE TRIGGER undo_fails BEFORE DELETE ON shopping_items WHEN old.name = 'Fenchel' BEGIN SELECT RAISE(ABORT, 'x'); END");
+  try {
+    assert.equal((await call('POST', '/shopping/items/undo-transfer', { ids })).status, 500);
+  } finally {
+    db.exec('DROP TRIGGER undo_fails');
+  }
+  assert.deepEqual(shoppingItems(listId).map((/** @type {any} */ i) => i.name).sort(), ['Fenchel', 'Lauch']);
+});
+
 // --------------------------------------------------------------------------
 // Recipe-Provider-Mirror: source-Feld, PUT/DELETE-Gate für gespiegelte Rezepte,
 // GET /:id/provider-thumbnail. Läuft einmal je unterstütztem Provider (mealie,
@@ -481,6 +551,18 @@ function mirroredRecipe(title, providerRecipeId, provider = 'mealie') {
 }
 
 test.after(() => recipeProviders._setAdapterFactory(null));
+
+test('GET /: die Gruppe einer Zutat kommt mit; ein eigenes Rezept nimmt sie nicht an (#2822)', async () => {
+  const { recipeId } = mirroredRecipe('Apfelkuchen', 'mirror-groups');
+  const add = db.prepare('INSERT INTO recipe_ingredients (recipe_id, name, group_title) VALUES (?, ?, ?)');
+  for (const [name, title] of [['Mehl', 'Teig'], ['Wasser', null], ['Äpfel', 'Füllung']]) add.run(recipeId, name, title);
+  const own = await call('POST', '/', { title: 'Eigenes', ingredients: [{ name: 'Mehl', group_title: 'Teig' }] });
+  assert.equal(own.status, 201);
+  const rows = (await call('GET', '/')).body.data;
+  const groups = (/** @type {any} */ id) => rows.find((/** @type {any} */ x) => x.id === id).ingredients.map((/** @type {any} */ i) => i.group_title);
+  assert.deepEqual(groups(recipeId), ['Teig', null, 'Füllung']);
+  assert.deepEqual(groups(own.body.data.id), [null]);
+});
 
 test('GET /:id/provider-thumbnail: natives Rezept → 404', async () => {
   const native = await call('POST', '/', { title: 'Kein Provider' });

@@ -13,7 +13,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { pageSource } from './page-files.js';
+import { readFileSync } from './read-source.js';
 
 const HREF = '/styles/icon-picker.css';
 
@@ -52,11 +54,11 @@ async function setup() {
     location: { pathname: '/settings/modules/health' },
     lucide: { icons: { Syringe: [], Pill: [] } },
   };
-  const mod = await import(`../public/components/icon-picker.js?t=${Date.now()}-${Math.random()}`);
+  const mod = await import(`../public/components/icon-picker.ts?t=${Date.now()}-${Math.random()}`);
   const shown = [];
-  mod.__test.setPresenter((current, resolve) => {
+  mod.__test.setPresenter((/** @type {any} */ current, /** @type {any} */ resolve, /** @type {any} */ suggestions) => {
     const dialog = { isConnected: true };
-    shown.push({ current, resolve, dialog });
+    shown.push({ current, resolve, dialog, suggestions });
     return dialog;
   });
   const owner = () => ({ isConnected: true });
@@ -129,17 +131,33 @@ test('eine veraltete Anforderung blockiert die naechste nicht', async () => {
   assert.equal(await within(fresh), 'pill');
 });
 
+test('jeder Name der Vorschlagsreihe ist ein Symbol des gebuendelten Lucide (#873)', async () => {
+  // Ein Name, den ein Lucide-Update fallen laesst, verschwindet still aus dem
+  // Raster (searchIcons siebt); gemessen wird deshalb die Reihe davor.
+  const { icons } = createRequire(import.meta.url)('lucide');
+  const { doc, mod, shown, owner } = await setup();
+  mod.openIconPicker(null, { owner: owner() });
+  doc.styleLink().fire('load');
+  await settle();
+  /** @type {string[]} */
+  const names = shown[0].suggestions;
+  assert.ok(names.length >= 40, `nur ${names.length} Vorschlaege`);
+  const pascal = (/** @type {string} */ name) => name.split('-').map((part) => part[0].toUpperCase() + part.slice(1)).join('');
+  assert.deepEqual(names.filter((name) => !(pascal(name) in icons)), []);
+});
+
 test('jeder Aufrufer nennt seinen Ausloeser', () => {
   // Ohne `owner` faellt die Pruefung auf die Seite zurueck - ein Formular,
   // das auf derselben Seite schliesst, bekaeme den Dialog trotzdem.
+  // The quick-links form is held by behaviour since Phase 3, P1 (test:quick-links-browser,
+  // "icon picker: a symbol list that is ready only after the form closed opens nothing"),
+  // the waste type dialog since waste PR 3 (test:waste-page, "die Symbolauswahl kommt nur, ...").
   const callers = [
-    '../public/settings/pages/modules-health.js',
-    '../public/components/quick-links-manager.js',
+    '../public/settings/pages/modules-health.ts',
     '../public/pages/schedule.js',
-    '../public/pages/waste.js',
   ];
   for (const file of callers) {
-    const src = readFileSync(new URL(file, import.meta.url), 'utf8');
+    const src = file === '../public/pages/schedule.js' ? pageSource('schedule') : readFileSync(new URL(file, import.meta.url), 'utf8');
     const calls = src.match(/openIconPicker\([^;]*\);/g) ?? [];
     assert.ok(calls.length >= 1, `${file}: kein Aufruf gefunden - der Guard misst nichts`);
     for (const call of calls) assert.match(call, /owner:/, `${file}: ${call} ohne owner`);

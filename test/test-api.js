@@ -4,6 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { routerSource } from './page-files.js';
 
 // Browser-Globals für Node-Kontext simulieren
 global.CustomEvent = class CustomEvent {
@@ -34,6 +35,22 @@ function mockResponse(status, body = {}, headers = {}) {
 
 const { api, auth, ApiError, isAbortError } = await import('../public/api.js');
 const { buildOpenApiSpec } = await import('../server/openapi.js');
+
+test('Paperless API documents personal credentials and all three folder audiences', () => {
+  const root = '/api/v1/documents/dms/paperless';
+  const { paths } = buildOpenApiSpec();
+  const folder = paths[`${root}/folders`].post.requestBody.content['application/json'].schema;
+  assert.deepEqual(folder.properties.visibility.enum, ['private', 'restricted', 'family']);
+  assert.ok(folder.properties.allowed_member_ids);
+  for (const [path, methods] of [
+    ['/live-settings', ['get']], ['/live-settings/{id}', ['put']],
+    ['/live-settings/{id}/tags', ['get']], ['/live-settings/{id}/token', ['put', 'delete']],
+  ]) for (const method of methods) assert.ok(paths[root + path]?.[method], `${method} ${path}`);
+  const credential = paths[`${root}/live-settings/{id}/token`].put;
+  assert.equal(credential.requestBody.content['application/json'].schema.properties.api_token.writeOnly, true);
+  assert.match(credential.description, /Documents readers using a session/);
+  assert.ok(paths[`${root}/tags`].get.parameters.some((/** @type {{name: string}} */ p) => p.name === 'folder_id'));
+});
 
 function setup() {
   dispatchedEvents = [];
@@ -355,7 +372,7 @@ test('auth.updateUser holt danach /auth/me, damit othersCanRead in derselben Sit
 // ECHTEN Helfer: was `initials()` nach dem Aufruf liefert.
 
 test('auth.me, login und verifyTwoFactor reichen initialsRoster an den Initialen-Helfer; logout nimmt ihn zurueck', async () => {
-  const { initials, clearInitialsRoster } = await import('../public/utils/initials.js');
+  const { initials, clearInitialsRoster } = await import('../public/utils/initials.ts');
   for (const [name, run] of [
     ['me', () => auth.me()],
     ['login', () => auth.login('linda', 'pw')],
@@ -386,7 +403,7 @@ test('auth.me, login und verifyTwoFactor reichen initialsRoster an den Initialen
 });
 
 test('auth.updateProfile holt danach /auth/me: der eigene neue Name steht sofort im Haushalt', async () => {
-  const { initials, clearInitialsRoster } = await import('../public/utils/initials.js');
+  const { initials, clearInitialsRoster } = await import('../public/utils/initials.ts');
   setup();
   clearInitialsRoster();
   const calls = [];
@@ -522,7 +539,7 @@ test('403 mit einem Grund, der nichts mit dem Token zu tun hat: genau EINE Anfra
         setup();
         const seen = countingFetch(() => mockResponse(403, { error: serverText, code: 403, reason }, headers));
         await assert.rejects(
-          () => (verb === 'delete' ? api.delete('/tasks/1') : api[verb]('/tasks/1', { title: 'x' })),
+          () => (verb === 'delete' ? api.delete('/tasks/1') : /** @type {any} */ (api)[verb]('/tasks/1', { title: 'x' })),
           (err) => err.status === 403 && err.data.reason === reason,
         );
         assert.deepEqual(
@@ -677,19 +694,15 @@ test('403 ohne reason bei einem Schreibzugriff: derselbe Satz, nach dem CSRF-Wie
 
 // Wer einen Grund nennt, sagt mehr als "das darfst du nicht" - und eine Seite
 // liest ihn (Anmeldung, Zwei-Faktor, Kalender-Anhang, Ordner loeschen) oder
-// der Satz selbst ist die Auskunft (Display-Konto, Recht in einem zweiten
-// Modul). Der allgemeine Satz wuerde sie verschlucken. Welche das sind, haelt
-// die Liste REASONS_WITHOUT_SENTENCE weiter unten.
+// der Satz selbst ist die Auskunft (Display-Konto). Der allgemeine Satz wuerde
+// sie verschlucken. Welche das sind, haelt die Liste REASONS_WITHOUT_SENTENCE weiter unten.
 test('403 mit einem anderen reason: Servertext und Rumpf bleiben, wie sie sind', async () => {
   for (const [reason, serverText] of [
-    ['cross_module_access', 'Write access to the shopping list is required.'],
     ['display_account', 'A paired display cannot use the account routes.'],
     ['password_login_disabled', 'Password login is disabled.'],
     ['required', 'Two-factor authentication is required for this household.'],
     ['FOLDER_DOCUMENTS_NOT_MANAGEABLE', 'Not authorized to delete every document in this folder.'],
     ['ATTACHMENT_CHANGE_REFUSED', 'Changing an attachment requires write access to documents.'],
-    ['FASTING_SUBJECT_FORBIDDEN', 'This person does not permit fasting access.'],
-    ['not_authorized', 'Not authorized.'],
     ['some_future_reason', 'A sentence this client has never seen.'],
   ]) {
     setup();
@@ -704,6 +717,21 @@ test('403 mit einem anderen reason: Servertext und Rumpf bleiben, wie sie sind',
         return true;
       },
     );
+  }
+});
+
+test('#1669: ein Grund ohne eigene Auskunft traegt den Satz der App statt des englischen', async () => {
+  for (const [reason, key] of [
+    ...['not_authorized', 'family_member_contact', 'rewards_reopen_not_allowed',
+      'FASTING_CAPABILITY_REQUIRED', 'FASTING_SUBJECT_FORBIDDEN', 'FASTING_ACK_FORBIDDEN', 'FASTING_SETTINGS_FORBIDDEN']
+      .map((name) => [name, 'common.errorNoPermission']),
+    // Das Recht fehlt in einem der beteiligten Module.
+    ['cross_module_access', 'common.errorCrossModuleAccess'],
+  ]) {
+    setup();
+    _mockFetch = () => mockResponse(403, { error: 'Server sentence.', code: 403, reason });
+    await assert.rejects(() => api.get('/tasks/1'), (/** @type {any} */ err) => err.message === key
+      && err.data.error === key && err.data.reason === reason, reason);
   }
 });
 
@@ -767,43 +795,44 @@ const { readFileSync, readdirSync, statSync } = await import('node:fs');
 const serverRoot = new URL('../server/', import.meta.url);
 const serverSource = (rel) => readFileSync(new URL(rel, serverRoot), 'utf8');
 
-const EXPLAINED_REFUSALS = [
-  // [Datei, Satzanfang, Grund] - der Grund steht hoechstens 160 Zeichen dahinter.
+const EXPLAINED_REFUSALS = /** @type {Array<[string | string[], string, string]>} */ ([
+  // [Datei oder Dateien, Satzanfang, Grund] - der Grund steht hoechstens 160 Zeichen dahinter.
   ['middleware/csrf.js', 'Invalid CSRF token.', 'csrf_invalid'],
-  ['auth.js', 'A paired display cannot use the account routes.', 'display_account'],
-  ['auth.js', 'This account cannot sign in.', 'account_cannot_sign_in'],
-  ['auth.js', 'Password login is disabled.', 'password_login_disabled'],
-  ['auth.js', 'Only a signed-in browser session can sign out other sessions.', 'browser_session_required'],
-  ['auth.js', 'Setup has already been completed.', 'setup_completed'],
-  ['auth.js', 'Two-factor authentication is required for this household.', 'required'],
+  ['auth/require-auth.ts', 'A paired display cannot use the account routes.', 'display_account'],
+  ['auth/routes/passkeys.ts', 'This account cannot sign in.', 'account_cannot_sign_in'],
+  ['auth/routes/two-factor.ts', 'This account cannot sign in.', 'account_cannot_sign_in'],
+  ['auth/routes/login.ts', 'Password login is disabled.', 'password_login_disabled'],
+  ['auth/require-auth.ts', 'Only a signed-in browser session can sign out other sessions.', 'browser_session_required'],
+  ['auth/require-auth.ts', 'Setup has already been completed.', 'setup_completed'],
+  ['auth/routes/two-factor.ts', 'Two-factor authentication is required for this household.', 'required'],
   ['index.js', 'This account can only access Shared expenses.', 'split_guest_scope'],
-  ['routes/tasks.js', 'This task is locked; only its creator and administrators can change it.', 'task_locked'],
-  ['routes/tasks.js', 'A paired display can only tick a task off.', 'display_action'],
-  ['routes/tasks.js', 'Write access to tasks is required.', 'cross_module_access'],
-  ['routes/tasks.js', 'Reading linked documents requires access to documents.', 'cross_module_access'],
+  ['routes/tasks/core.ts', 'This task is locked; only its creator and administrators can change it.', 'task_locked'],
+  ['routes/tasks/status.ts', 'A paired display can only tick a task off.', 'display_action'],
+  ['routes/tasks/meta.ts', 'Write access to tasks is required.', 'cross_module_access'],
+  ['routes/tasks/documents.ts', 'Reading linked documents requires access to documents.', 'cross_module_access'],
   ['services/display-acting.js', 'The selected person does not have access to this module.', 'acting_person_no_access'],
   ['routes/displays.js', 'This route is for paired displays.', 'display_only'],
   ['routes/recipes.js', 'Mirrored recipes are managed by their source provider and cannot be edited here.', 'recipe_mirrored'],
   ['routes/recipes.js', 'Mirrored recipes are managed by their source provider and cannot be deleted here.', 'recipe_mirrored'],
   ['routes/recipes.js', 'Write access to the shopping list is required.', 'cross_module_access'],
   ['routes/recipes.js', 'Write access to the pantry is required.', 'cross_module_access'],
-  ['routes/shopping.js', 'Write access to the meal plan is required.', 'cross_module_access'],
-  ['routes/shopping.js', 'Read access to the pantry is required.', 'cross_module_access'],
+  [['routes/shopping/handover.ts', 'routes/shopping/items.ts'], 'Write access to the meal plan is required.', 'cross_module_access'],
+  ['routes/shopping/handover.ts', 'Read access to the pantry is required.', 'cross_module_access'],
   ['routes/meals.js', 'Write access to the shopping list is required.', 'cross_module_access'],
   ['routes/pantry.js', 'Read access to the shopping list is required.', 'cross_module_access'],
-  ['routes/housekeeping.js', 'Write access to the shopping list is required.', 'cross_module_access'],
+  ['routes/housekeeping/supplies.ts', 'Write access to the shopping list is required.', 'cross_module_access'],
   ['routes/birthdays.js', 'Contact access is required to import birthdays.', 'cross_module_access'],
-  ['routes/split-expenses.js', 'Write access to contacts is required to add a contact without an account.', 'cross_module_access'],
+  ['routes/split-expenses/groups.ts', 'Write access to contacts is required to add a contact without an account.', 'cross_module_access'],
   ['routes/calendar/sync-targets.js', 'Write access to the calendar is required.', 'cross_module_access'],
   // Der Satz steht in der Fehlerklasse; die Antwort baut `sendDocumentLinkRefusal`.
   ['services/document-links.js', 'err.message, code: 403', 'cross_module_access'],
   ['routes/contacts.js', 'A household member cannot be deleted from the contact list.', 'family_member_contact'],
   ['routes/contacts.js', 'can change the email addresses of a household member.', 'contact_email_protected'],
-  ['routes/documents.js', 'Not authorized to delete every document in this folder.', 'FOLDER_DOCUMENTS_NOT_MANAGEABLE'],
-];
+  ['routes/documents/folders.ts', 'Not authorized to delete every document in this folder.', 'FOLDER_DOCUMENTS_NOT_MANAGEABLE'],
+]);
 
 test('jede 403 mit eigener Auskunft traegt ihren reason', () => {
-  for (const [file, text, reason] of EXPLAINED_REFUSALS) {
+  for (const [files, text, reason] of EXPLAINED_REFUSALS) for (const file of [files].flat()) {
     const src = serverSource(file);
     let from = 0;
     let seen = 0;
@@ -828,46 +857,45 @@ test('jede 403 mit eigener Auskunft traegt ihren reason', () => {
 // ─── #1640: jeder Grund einer Absage ist eingeordnet ────────────────────────
 // Ein `reason` an einer 403 nimmt der Antwort den allgemeinen Satz (oben). Was
 // der Nutzer stattdessen liest, entscheidet sich an genau einer von drei Stellen:
-//   1. REFUSAL_MESSAGES (utils/friendly-error.js): der Satz der App,
+//   1. REFUSAL_MESSAGES (utils/friendly-error.ts): der Satz der App,
 //   2. eine Seite liest den Grund selbst und hat ihren eigenen Satz,
 //   3. noch nichts - der englische Satz des Servers kommt durch.
 // Die dritte Liste ist die offene Rechnung, nicht der Normalfall: ein neuer
 // Grund am Server macht diesen Test rot, bis er in einer der drei steht.
 
-const { REFUSAL_MESSAGES } = await import('../public/utils/friendly-error.js');
+const { REFUSAL_MESSAGES } = await import('../public/utils/friendly-error.ts');
 const publicSource = (rel) => readFileSync(new URL(`../public/${rel}`, import.meta.url), 'utf8');
 
 // Grund -> Datei unter public/, die ihn liest.
 const REASONS_READ_BY_A_PAGE = new Map([
-  ['ATTACHMENT_CHANGE_REFUSED', 'pages/calendar.js'],
-  ['ATTACHMENT_UPLOAD_REFUSED', 'pages/calendar.js'],
+  ['paperless_personal_token_required', 'components/paperless-folders.ts'],
+  ['paperless_dms_forbidden', 'components/paperless-folders.ts'],
+  ['ATTACHMENT_CHANGE_REFUSED', 'pages/calendar/series-scope.ts'],
+  ['ATTACHMENT_UPLOAD_REFUSED', 'pages/calendar/series-scope.ts'],
   // Ein Mitglied loescht einen Kalender, den ein Admin exportiert (#1909): das
   // Mitglied sieht den Abo-Link nicht, die Verwaltung sagt es ihm.
-  ['calendar_feed_admin_only', 'pages/calendar.js'],
-  ['FOLDER_DOCUMENTS_NOT_MANAGEABLE', 'utils/document-folder-delete.js'],
+  ['calendar_feed_admin_only', 'pages/calendar/local-calendars.ts'],
+  ['FOLDER_DOCUMENTS_NOT_MANAGEABLE', 'utils/document-folder-delete.ts'],
   // Die Anmeldeseite zeichnet sich neu, statt ein Formular zu zeigen, das der
   // Server abweist (#847); bis #1909 las sie dafuer den englischen Text.
-  ['password_login_disabled', 'pages/login.js'],
+  ['password_login_disabled', 'pages/login/index.ts'],
   // Gravatar-Import (#1791): GRAVATAR_REASON_KEYS auf der Kontoseite. Einen
   // Gast erreicht der Knopf gar nicht (gravatarAvailable), der Satz steht fuer
   // einen Aufruf, der an der Oberflaeche vorbei kommt.
-  ['not_a_household_member', 'settings/pages/personal-account.js'],
+  ['not_a_household_member', 'settings/pages/personal-account/profile.ts'],
   // Installieren, Loeschen und Einschalten eines Moduls mit einem API-Token:
   // beide Blaetter (Eigenes Modul hinzufuegen, Aktive Module) nehmen den Satz
   // aus dieser Datei.
-  ['module_session_required', 'settings/module-install-errors.js'],
+  ['module_session_required', 'settings/module-install-errors.ts'],
   // Der Betreiber hat MODULES_ALLOW_WEB_INSTALL nicht gesetzt (DECISIONS.md 12):
   // das Blatt zeigt dann den Weg von Hand, mit demselben Satzvorrat.
-  ['module_web_install_disabled', 'settings/module-install-errors.js'],
+  ['module_web_install_disabled', 'settings/module-install-errors.ts'],
 ]);
 
 const REASONS_WITHOUT_SENTENCE = new Set([
-  // Je Aufruf ein anderes Modul und ein anderes Recht - ein Satz fuer alle
-  // braeuchte den Modulnamen aus der Antwort.
-  'cross_module_access',
   // Anmeldung und Einrichtung: die Seiten sagen ihren eigenen Satz nach dem Status.
   'account_cannot_sign_in', 'setup_completed', 'required',
-  'browser_session_required',
+  'browser_session_required', 'json_required',
   // Angemeldete Geraete: der native Client liest den Grund selbst, die Web-App
   // sieht ihn nie, weil sie mit einer Sitzung arbeitet.
   'device_credential', 'device_credential_required', 'session_required',
@@ -875,16 +903,6 @@ const REASONS_WITHOUT_SENTENCE = new Set([
   'display_account', 'display_only', 'display_action', 'acting_person_no_access', 'split_guest_scope',
   // Taschengeld am Wandtablett (#1734): die Seite fragt dort gar nicht erst nach Geld.
   'money_not_on_display',
-  // Rueckgaengig einer Entscheidung (R23, D6): der Toast bietet es nur dem an,
-  // der eben entschieden hat; der Fall (fremde oder Auto-Erfuellung) ist aus der
-  // Oberflaeche nicht erreichbar, der Fehlerweg sagt "keine Berechtigung".
-  'rewards_reopen_not_allowed',
-  // Die Oberflaeche bietet das Loeschen dort nicht an; der Servertext ist deutsch.
-  'family_member_contact',
-  'FASTING_CAPABILITY_REQUIRED', 'FASTING_SUBJECT_FORBIDDEN', 'FASTING_ACK_FORBIDDEN', 'FASTING_SETTINGS_FORBIDDEN',
-  // Fremde Terminserie (Einzelausnahme): der Grund reist als `reason: error.code`
-  // durch eine Variable und fehlte dem Leser bis #1669. Der Servertext ist deutsch.
-  'not_authorized',
 ]);
 
 // ─── #1669: ein Grund, der durch eine Variable gereicht wird ────────────────
@@ -897,34 +915,39 @@ const REASONS_WITHOUT_SENTENCE = new Set([
 // Wiederholung oder eine verschwundene macht den Test rot. Was er NICHT prueft:
 // dass `at403` vollstaendig ist - das ist die Zusage dessen, der die Zeile schreibt.
 const REASONS_PASSED_THROUGH = new Map([
-  ['routes/calendar/crud.js: error.code', { sites: 1, at403: [['not_authorized', 'services/calendar-occurrence-overrides.js']],
+  ['auth/limits.ts: what', { sites: 1, at403: [], why: 'log line of the limit per account only; the answer is a fixed 429 without a reason' }],
+  ['auth/routes/passkeys.ts: error.reason', { sites: 1, at403: [], why: 'Passkey audit metadata only; HTTP proof failures return literal passkey_failed at 400, never this log reason' }],
+  ['routes/calendar/crud/core.ts: error.code', { sites: 1, at403: [['not_authorized', 'services/calendar-occurrence-overrides/read.js']],
     why: 'sendCalendarOccurrenceError: 403 nur bei not_authorized, sonst 400/404/409' }],
-  ['routes/calendar/crud.js: eligibility.reason', { sites: 1, at403: [], why: 'feste 400' }],
+  ['routes/calendar/crud/series.ts: eligibility.reason', { sites: 1, at403: [], why: 'feste 400' }],
   // Personen einer Sync-Quelle (#1897, #1221, #1940): validateAssigneeIds
   // (services/default-assignees.js) liefert den Grund, die Routen senden ihn an
   // einer festen 400.
   ['routes/calendar/google.js: checked.reason', { sites: 1, at403: [], why: 'feste 400 (calendar_assignee_*)' }],
   ['routes/calendar/caldav.js: checked.reason', { sites: 1, at403: [], why: 'feste 400 (calendar_assignee_*)' }],
   ['routes/calendar/subscriptions.js: assignees.reason', { sites: 3, at403: [], why: 'feste 400 (calendar_assignee_*)' }],
-  ['services/calendar-occurrence-overrides.js: eligible ? null : \'ineligible_series\'', { sites: 1, at403: [],
+  // Dieselben Pruefungen nach dem Laden des Feeds (#2947, ImportRefusedAfterFeed
+  // in services/ics-subscription.js): dieselbe feste 400.
+  ['routes/calendar/subscriptions.js: err.answer.reason', { sites: 1, at403: [], why: 'feste 400 (calendar_assignee_*, calendar_selected_calendar_not_found)' }],
+  ['services/calendar-occurrence-overrides/read.js: eligible ? null : \'ineligible_series\'', { sites: 1, at403: [],
     why: 'keine Antwort; wird zu error.code und reist mit 400' }],
   // authorize() (phase 2 B2): the Verdict type and the allowed verdict. No response:
   // in B2 every caller reads `allowed` only, no route sends the reason.
   ['authorize/modules.ts: string | null', { sites: 1, at403: [], why: 'keine Antwort; Typ des Verdict von authorize()' }],
   ['authorize/modules.ts: null', { sites: 1, at403: [], why: 'keine Antwort; das erlaubte Verdict von authorize()' }],
-  ['routes/tasks.js: actor.reason', { sites: 1, at403: [['acting_person_no_access', 'services/display-acting.js']],
+  // server/db/backup.ts (phase 2 F3): the type of restoreError()'s parameter, no response.
+  ['db/backup.ts: string', { sites: 1, at403: [], why: 'keine Antwort; Typ des Parameters von restoreError()' }],
+  ['routes/tasks/status.ts: actor.reason', { sites: 1, at403: [['acting_person_no_access', 'services/display-acting.js']],
     why: 'displayActingPerson: 400 ohne Grund oder 403 mit diesem' }],
-  ['routes/rewards.js: actor.reason', { sites: 1, at403: [['acting_person_no_access', 'services/display-acting.js']],
-    why: 'displayActingPerson, wie in tasks.js' }],
+  ['routes/rewards.js: actor.reason', { sites: 1, at403: [['acting_person_no_access', 'services/display-acting.js']], why: 'displayActingPerson, wie in tasks/status.ts' }],
   ['routes/health/fasting.js: error.reason', { sites: 1, at403: [
     ['FASTING_CAPABILITY_REQUIRED', 'services/fasting.js'], ['FASTING_SUBJECT_FORBIDDEN', 'services/fasting.js'],
     ['FASTING_ACK_FORBIDDEN', 'services/fasting.js'], ['FASTING_SETTINGS_FORBIDDEN', 'services/fasting.js'],
   ], why: 'FastingError: jeder Grund aus fail(403, ...)' }],
   ['routes/health/visibility-defaults.js: error.reason', { sites: 1, at403: [['FASTING_CAPABILITY_REQUIRED', 'services/fasting.js']],
     why: 'requireFastingCapability wirft nur diesen' }],
-  ['routes/split-expenses.js: err.reason', { sites: 1, at403: [],
+  ['routes/split-expenses/core.ts: err.reason', { sites: 1, at403: [],
     why: 'Refusal: ein Grund nur an 409 (email_in_use, group_archived); die 403 dort tragen keinen' }],
-  ['auth.js: err.code', { sites: 1, at403: [], why: 'feste 409 (2FA)' }],
   ['routes/system.js: backup?.lastError?.reason ?? null', { sites: 1, at403: [],
     why: 'Diagnose (Phase 1b F): Feld `backup.reason` einer festen 200, der Grund des letzten Backup-Fehlschlags aus der geschlossenen Menge' }],
   // Gravatar-Import: GravatarError traegt seinen Grund, die Route schlaegt den
@@ -933,7 +956,7 @@ const REASONS_PASSED_THROUGH = new Map([
   // und 409 (gravatar_stale) stehen als Literal an der Stelle, die des
   // Wandtabletts kommt mit Literal vom Riegel.
   // Die zweite Stelle ist die Logzeile daneben, keine Antwort.
-  ['auth.js: err.reason', { sites: 2, at403: [], why: 'Gravatar-Import: 400/404/413/415/502 oder 500, nie 403' }],
+  ['auth/routes/profile.ts: err.reason', { sites: 2, at403: [], why: 'Gravatar-Import: 400/404/413/415/502 oder 500, nie 403' }],
   ['routes/notes.js: result.reason', { sites: 1, at403: [], why: 'feste 409' }],
   // MCP (#2616): KEINE Antwort, sondern der fuer das LLM sichtbare Text eines
   // ToolError - `<error> [reason: <REASON>]`. Der Grund stammt aus der Antwort
@@ -949,10 +972,10 @@ const REASONS_PASSED_THROUGH = new Map([
   ['services/email.js: smtpFailureReason(err)', { sites: 1, at403: [], why: 'sendTest: in der 200-Antwort von POST /email/test' }],
   ['routes/family.js: problem.reason', { sites: 1, at403: [], why: 'memberOrderProblem: feste 400; die 403 sendet requireAdmin vor der Route' }],
   // parseDataUrl (#1909): der Fall einer gewaehlten Datei (Typ, Inhalt, leer).
-  ['routes/documents.js: parsed.reason', { sites: 1, at403: [], why: 'parseDataUrl: feste 400' }],
+  ['routes/documents/items.ts: parsed.reason', { sites: 1, at403: [], why: 'parseDataUrl: feste 400' }],
   // problemBody (#1909): der Grund einer Abo-Pruefung, nur bei genau einem Befund.
   ['routes/subscriptions.js: items[0].reason', { sites: 1, at403: [], why: 'problemBody: feste 400' }],
-  ['routes/tasks.js: result.reason', { sites: 1, at403: [], why: 'feste 409' }],
+  ['routes/tasks/status.ts: result.reason', { sites: 1, at403: [], why: 'feste 409' }],
   // Inventar (#1909): linkEntry/unlinkEntry/completeTrackedDate geben ihren
   // Grund an 404/409/400 zurueck, der gewaehlte Ort reist an einer festen 400.
   ['routes/inventory/items.js: result.reason', { sites: 3, at403: [], why: 'entry-links.js/service-log.js: 404, 409 oder 400' }],
@@ -998,9 +1021,11 @@ const REASONS_PASSED_THROUGH = new Map([
   // `auth_failed` meint die 401/403 des ANBIETERS, nicht eine Antwort hier.
   ['routes/recipe-providers.js: failure?.reason ?? null', { sites: 2, at403: [], why: 'Verbindungstest: gespeichert und in der 200-Antwort' }],
   ['services/recipe-provider-sync.js: failure?.reason ?? null', { sites: 1, at403: [], why: 'Ergebnis eines Abgleichs: gespeichert und in der 200-Antwort' }],
+  ['services/caldav-outcome.js: failure.reason', { sites: 2, at403: [], why: 'Ergebnis eines Abgleichs (#3530): gespeichert und in der 200-Antwort' }],
   ['services/recipe-providers/failure.js: failure?.reason ?? null', { sites: 1, at403: [], why: 'probeFailure: Feld im Ergebnis des Verbindungstests' }],
   ['services/recipe-providers/failure.js: probe.reason', { sites: 1, at403: [], why: 'classifyProbe: reicht den Fall des Adapters weiter' }],
   ['services/document-deletion-lock.js: err.reason', { sites: 1, at403: [], why: 'feste 409' }],
+  ['middleware/paperless-errors.js: reason (Kurzform)', { sites: 1, at403: [['paperless_personal_token_required', 'services/paperless-live-settings.js'], ['paperless_dms_forbidden', 'routes/paperless-folders.js']], why: 'Only known local PaperlessHttpError reasons cross this boundary. Missing personal credentials and DMS refusals have UI explanations; all other 403s are generic.' }],
   // Zentraler Fehlerhandler (Phase 1b, Abschnitt E): die feste 503 eines
   // Restores und der Grund einer 4xx mit `expose` (HttpError). Heute wirft
   // keine Stelle eine HttpError mit 403; wer es tut, traegt den Grund hier ein.
@@ -1018,9 +1043,9 @@ const REASONS_PASSED_THROUGH = new Map([
   ['routes/rewards.js: row.note', { sites: 1, at403: [], why: 'Buchungstext im Taschengeldkonto (#1734), keine Antwort' }],
   // Eingabefehler am Taschengeld (#1734): der einzige Grund ist `currency_mismatch`, immer an einer 400.
   ['routes/rewards.js: input.reason', { sites: 1, at403: [], why: 'feste 400' }],
+  ['routes/recipes.js: err.reason', { sites: 1, at403: [], why: 'nie 403' }], // RecipeUrlImportError (#1890): 400, 422, 502, 504
   ['services/reward-money.js: err.reason', { sites: 1, at403: [], why: 'Rueckgabe an die Route, dort feste 400' }],
-  ['services/ics-parser.js: !uid ? \'missing UID\' : \'missing or unparsable DTSTART\'', { sites: 1, at403: [],
-    why: 'onSkip fuers Log, keine Antwort' }],
+  ['services/ics-parser.js: !uid ? \'missing UID\' : \'missing or unparsable DTSTART\'', { sites: 1, at403: [], why: 'onSkip fuers Log, keine Antwort' }],
 ]);
 
 /**
@@ -1149,7 +1174,7 @@ test('jeder reason, den der Server an einer 403 schickt, ist eingeordnet', () =>
   const unclassified = [...atServer].filter(([reason]) => classified(reason) === 0).map(([reason, file]) => `${file}: ${reason}`);
   assert.deepEqual(
     unclassified, [],
-    'ein reason an einer 403 ohne Einordnung: er braucht einen Satz in REFUSAL_MESSAGES (utils/friendly-error.js), '
+    'ein reason an einer 403 ohne Einordnung: er braucht einen Satz in REFUSAL_MESSAGES (utils/friendly-error.ts), '
     + 'eine Seite, die ihn liest, oder einen Eintrag in REASONS_WITHOUT_SENTENCE',
   );
   const twice = [...atServer.keys()].filter((reason) => classified(reason) > 1);
@@ -1375,8 +1400,7 @@ test('ohne Signal bleibt ein Netzfehler, was er war', async () => {
 });
 
 test('der Sammelhandler im Router zeigt fuer einen Abbruch keinen Fehler-Toast', async () => {
-  const { readFileSync } = await import('node:fs');
-  const router = readFileSync(new URL('../public/router.js', import.meta.url), 'utf8');
+  const router = routerSource();
   const handler = router.match(/addEventListener\('unhandledrejection', \(e\) => \{([\s\S]*?)\n\}\);/)?.[1];
   assert.ok(handler, 'Handler nicht gefunden');
   // Als PROGRAMM gefahren, nicht nur gelesen: der Rumpf laeuft mit Attrappen.

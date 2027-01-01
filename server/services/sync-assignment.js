@@ -13,6 +13,8 @@ const FOLLOW_ASSIGNMENT = Object.freeze({ grantAssigneesOnly: true });
 import { sqlIsOwnEventUidOfRow } from '../utils/own-uid.js';
 import { remindAtCompareKey, remindAtUtcSql } from '../utils/reminder-schedule.js';
 import { readDefaultAssignees, readAllDefaultAssignees } from './default-assignees.js';
+import { withTx } from '../db/tx.ts';
+import { withoutNamed } from './birthday-people.ts';
 
 // --------------------------------------------------------
 // Standard-Zuweisung für synchronisierte Termine (#459, #1897).
@@ -81,6 +83,12 @@ export function assignDefaultToEvent(d, eventId, userIds) {
  * Standard-Person. Nur beim Anlegen: was danach an der Ausnahme selbst
  * zugewiesen oder entfernt wird, fasst der Sync nicht mehr an.
  *
+ * Wer an der Serie nur steht, weil ein Geburtstag ihn nennt (#2233), wird nicht
+ * uebernommen: die Nennung gibt kein Recht am Termin, und an der Ausnahme waere
+ * sie von einer Zuweisung nicht mehr zu unterscheiden. Dann springt auch die
+ * Standard-Person nicht von selbst ein, sonst kaeme sie auf diesem Weg zum Recht.
+ * Das Nachtragen (#1154) darf sie zuweisen: das ist eine eigene Entscheidung.
+ *
  * Eine Serie, die aus "Alle zukuenftigen Ereignisse" entsteht, bekommt in iOS
  * eine neue UID und ist hier nicht als verwandt erkennbar - sie laeuft ueber
  * die Standard-Person wie jeder neue Termin.
@@ -107,12 +115,13 @@ function copyMasterAssignment(d, eventId, masterId) {
     SELECT a.user_id FROM event_assignments a JOIN users u ON u.id = a.user_id
     WHERE a.event_id = ? ORDER BY a.user_id
   `).all(masterId).map((r) => r.user_id);
-  const primary = master.primary_exists != null ? master.assigned_to : (users[0] ?? null);
-  if (primary == null) return false;
+  const own = withoutNamed(d, masterId, users);
+  const primary = withoutNamed(d, masterId, master.primary_exists != null ? [master.assigned_to] : [])[0] ?? own[0] ?? null;
+  if (primary == null) return own.length < users.length;
 
   d.prepare('UPDATE calendar_events SET assigned_to = ? WHERE id = ?').run(primary, eventId);
   const insert = d.prepare('INSERT OR IGNORE INTO event_assignments (event_id, user_id) VALUES (?, ?)');
-  for (const userId of new Set([primary, ...users])) insert.run(eventId, userId);
+  for (const userId of new Set([primary, ...own])) insert.run(eventId, userId);
   return true;
 }
 
@@ -276,7 +285,7 @@ const UNASSIGNED_MAPPED_EVENTS = `
 //     gesehen; hier fehlt dieser Beleg, und "genau die Person von A" kann auch
 //     eine Hand sein, die einen Termin in B bewusst dieser Person gegeben hat.
 //     Jede Bearbeitung in Yuvomi - auch die Zuweisung - setzt `user_modified`
-//     an einem externen Termin (routes/calendar/crud.js, PUT), und der Inbound
+//     an einem externen Termin (routes/calendar/crud/events.ts, PUT), und der Inbound
 //     setzt es nie zurueck. Ein so bearbeiteter Termin bleibt stehen; die
 //     sichere Richtung.
 //
@@ -622,7 +631,7 @@ export function backfillCandidatesToken(candidates) {
  * kuenftige kommen wie gewohnt. Ein Termin, dessen Anleger nur vergangene
  * Erinnerungen hat, nimmt den teuren Weg gar nicht erst.
  *
- * @param {import('../authorize/index.ts').Database} d better-sqlite3 Datenbank-Handle
+ * @param {import('../authorize/index.ts').Database & import('../db/tx.ts').TxDatabase} d better-sqlite3 Datenbank-Handle
  * @param {{ eventId: number, userIds: number[], fromUserIds?: number[] }[]} [candidates]
  *   bestätigte Liste; Standard: die aktuelle des Nachtragens. Ein Eintrag mit
  *   `fromUserIds` ist ein einzeln abgehakter umgezogener Termin (#1307): er wird
@@ -670,7 +679,7 @@ export async function applyDefaultAssigneesToExisting(
   let assigned = 0;
   for (let start = 0; start < candidates.length; start += batchSize) {
     const batch = candidates.slice(start, start + batchSize);
-    assigned += d.transaction(() => {
+    assigned += withTx(d, () => {
       let written = 0;
       for (const { eventId, userIds, fromUserIds } of batch) {
         if (fromUserIds != null) {
@@ -697,7 +706,7 @@ export async function applyDefaultAssigneesToExisting(
         written += 1;
       }
       return written;
-    })();
+    });
     if (start + batchSize < candidates.length) await new Promise((resolve) => setImmediate(resolve));
   }
   return assigned;
@@ -739,7 +748,7 @@ export async function applyDefaultAssigneesToExisting(
 // HANDGESETZTEN unterscheiden, wenn beide dieselbe Person nennen. Genau das ist
 // der eigene Termin, den jemand Anna zuweist und in Annas eigenen Kalender
 // pusht: der Push stempelt `calendar_ref_id` darauf (caldav-outbound.js,
-// caldav-sync.js, apple-calendar.js, google-calendar.js), und beim naechsten
+// caldav-sync.js, apple-calendar.js, google-calendar/outbound.js), und beim naechsten
 // Umzug sah der Helfer "Zuweisung == Standard-Person von A" und stellte die
 // Handarbeit auf die Person von B um. Gefragt wird deshalb dasselbe wie beim
 // Nachtragen (#1154), aus DERSELBEN Quelle: NOT_PUSHED_OUTBOUND.

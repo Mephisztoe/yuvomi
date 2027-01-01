@@ -13,7 +13,7 @@
  * "reminderDateForWarranty" sagt am Gegenstand mehr als der generische Name.
  *
  * KEIN ZEITZONEN-SUFFIX am Ergebnis, bewusst: `reminders.remind_at` wird im
- * ganzen Baum als naiv-UTC gelesen (siehe public/utils/reminder-offset.js).
+ * ganzen Baum als naiv-UTC gelesen (siehe public/utils/reminder-offset.ts).
  * Ein 'Z' hier wäre kein Detail, sondern ein zweiter Offset obendrauf.
  */
 
@@ -102,6 +102,22 @@ export function remindAtUtcSql(column) {
     + ` THEN substr(${column}, 1, length(${column}) - 2) || ':' || substr(${column}, -2)`
     + ` ELSE ${column} END`;
   return `strftime('%Y-%m-%dT%H:%M:%f', ${withColon})`;
+}
+
+/**
+ * Eine erledigte oder abgelegte Aufgabe erinnert nicht (#2721): weder im Toast
+ * und in der Glocke (`/pending`), noch in der lokal geplanten Benachrichtigung
+ * (`/upcoming`), noch in der Zustellung, auch nicht, wenn die Aufgabe erst
+ * waehrend eines laufenden Versands abgehakt wird. EINE Bedingung fuer alle
+ * Lesewege, damit sie nie auseinanderlaufen. Eine Zeile ohne Aufgabe faellt
+ * mit heraus - der Verweis ist weich (kein Fremdschluessel auf tasks).
+ *
+ * @param {string} alias  Tabellenalias der reminders-Zeile - nie Nutzereingabe
+ * @returns {string} SQL-Bedingung
+ */
+export function openTaskReminderSql(alias) {
+  return `(${alias}.entity_type != 'task' OR EXISTS (`
+    + `SELECT 1 FROM tasks WHERE id = ${alias}.entity_id AND status != 'done' AND archived_at IS NULL))`;
 }
 
 /**

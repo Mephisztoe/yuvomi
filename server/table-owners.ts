@@ -24,7 +24,7 @@
  *      contact_*, carddav_* -> contacts; cycle_*, health_*, medication* -> health;
  *      family_document*, dms_* -> documents; meal_*, meals, recipe_*, recipes -> meals;
  *      note_*, notes -> notes; task_*, tasks -> tasks; display_* -> display;
- *      notification_*, push_* -> delivery; housekeeping_*, inventory_*, pantry_*, reward_*,
+ *      notification_*, push_*, daily_summary_settings -> delivery; housekeeping_*, inventory_*, pantry_*, reward_*,
  *      schedule_*, shopping_*, waste_* -> the module of that name.
  *   3. A table named after a nav id goes to the module that lists it: birthdays -> calendar.
  *   4. No clear answer from the name: decided on 2026-11-12 by what the table is
@@ -60,17 +60,21 @@ type Owner = (typeof OWNERS)[number];
 export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   access_permissions: 'auth', // the per-member module rights server/authorize/catalog.ts resolves
   api_tokens: 'auth',
+  birthday_people: 'calendar',
   birthdays: 'calendar',
   budget_accounts: 'budget',
   budget_categories: 'budget',
   budget_entries: 'budget',
   budget_entry_attachments: 'budget',
   budget_entry_responsibles: 'budget',
+  budget_import_fingerprints: 'budget',
+  budget_import_mappings: 'budget',
   budget_loan_payments: 'budget',
   budget_loans: 'budget',
   budget_plans: 'budget',
   budget_recurrence_skipped: 'budget',
   budget_series: 'budget',
+  budget_series_ended: 'budget',
   budget_series_responsibles: 'budget',
   budget_subcategories: 'budget',
   budget_subscriptions: 'budget',
@@ -85,6 +89,7 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   calendar_pending_deletions: 'calendar',
   carddav_accounts: 'contacts',
   carddav_addressbook_selection: 'contacts',
+  comments: 'core',
   contact_addresses: 'contacts',
   contact_categories: 'contacts',
   contact_emails: 'contacts',
@@ -96,6 +101,7 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   cycle_periods: 'health',
   cycle_reminder_anchors: 'health',
   cycle_settings: 'health',
+  daily_summary_settings: 'delivery',
   device_pairing_codes: 'auth', // a code that signs a person in on a phone
   display_accounts: 'display',
   display_devices: 'display',
@@ -118,8 +124,10 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   google_calendar_selection: 'calendar',
   health_activities: 'health',
   health_care_grants: 'health',
+  health_changes: 'health',
   health_fasting_settings: 'health',
   health_fasts: 'health',
+  health_feed_state: 'health',
   health_lab_reports: 'health',
   health_lab_results: 'health',
   health_nutrition_entries: 'health',
@@ -145,6 +153,9 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   inventory_items: 'inventory',
   inventory_locations: 'inventory',
   invites: 'auth', // an invitation creates an account
+  live_change_counters: 'core', // read by /dashboard/versions, filtered per module there
+  live_change_touched: 'core', // rows the counters still have to count, see services/live-versions.ts
+  local_calendar_assignees: 'calendar',
   local_calendars: 'calendar',
   meal_ingredients: 'meals',
   meal_recurrence_exceptions: 'meals',
@@ -164,11 +175,16 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   outlook_event_links: 'calendar',
   pantry_items: 'pantry',
   pantry_locations: 'pantry',
+  pantry_product_matches: 'pantry',
   pantry_products: 'pantry',
+  paperless_live_settings: 'documents',
+  paperless_user_tokens: 'documents',
+  paperless_view_folder_access: 'documents',
+  paperless_view_folders: 'documents',
+  passkey_challenges: 'auth',
   password_resets: 'auth',
   push_subscriptions: 'delivery',
   quick_links: 'dashboard', // server/scopes.js gates its route under the dashboard key
-  recipe_ingredient_pantry_matches: 'meals',
   recipe_ingredients: 'meals',
   recipe_provider_accounts: 'meals',
   recipes: 'meals',
@@ -207,11 +223,15 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   shopping_move_notices: 'shopping',
   shopping_purchases: 'shopping',
   shopping_stores: 'shopping',
+  shopping_usual_ingredients: 'shopping',
+  sign_in_changes: 'auth',
   split_expense_guest_users: 'auth', // an account kind, not budget data
   subscription_categories: 'budget',
   subscription_exchange_rates: 'budget',
   subscription_payment_methods: 'budget',
+  subscription_payments: 'budget',
   subscription_settings: 'budget',
+  subscription_unbooked_payments: 'budget',
   sync_config: 'core',
   task_assignments: 'tasks',
   task_categories: 'tasks',
@@ -220,7 +240,11 @@ export const TABLE_OWNERS: Readonly<Record<string, Owner>> = Object.freeze({
   task_documents: 'tasks',
   task_rotation_pool: 'tasks',
   task_tags: 'tasks',
+  task_templates: 'tasks',
   tasks: 'tasks',
+  user_availability: 'core', // a member's own status, not gated by a module permission
+  user_passkey_handles: 'auth',
+  user_passkeys: 'auth',
   user_recovery_codes: 'auth', // second-factor recovery codes, not users
   user_totp: 'auth', // the second factor, not users
   users: 'core',

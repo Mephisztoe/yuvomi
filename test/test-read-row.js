@@ -7,7 +7,7 @@
  *        Tipp tut: mit Schreibrecht steht „Bearbeiten" am Zeilenknopf, bei
  *        `read` fiel der Zusatz weg und nichts ersetzte ihn.
  *
- *        Jetzt ein Baustein (public/utils/read-row.js):
+ *        Jetzt ein Baustein (public/utils/read-row.ts):
  *          - `readRowHtml({ value })` escaped selbst; fertiges Markup muss als
  *            `valueHtml` ausdruecklich benannt werden, beides zusammen wirft.
  *          - Ein Satz (`common.showDetails`) fuer alle drei Seiten: als
@@ -24,9 +24,10 @@
  * Ausführen: npm run test:read-row
  */
 import test from 'node:test';
+import { inLitDocument, markupOf, mountedMarkup, nodesMarkup } from './lit-markup.js';
+import { html } from 'lit-html';
+import { foreign } from '../public/utils/lit-draw.ts';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { eachRule } from './css-rules.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
@@ -36,11 +37,11 @@ installMiniDom();
 globalThis.window.yuvomi = { showToast() {}, ...globalThis.window.yuvomi };
 globalThis.window.innerWidth = 1280;
 
-const { setPermissions, clearPermissions } = await import('../public/permissions.js');
-const { readRowHtml, readRowHintHtml, readRowHintEl, readDetailsLabel } = await import('../public/utils/read-row.js');
-const { __test: birthdays } = await import('../public/pages/birthdays.js');
-const { __test: shopping } = await import('../public/pages/shopping.js');
-const { __test: pantry } = await import('../public/pages/pantry.js');
+const { setPermissions, clearPermissions } = await import('../public/permissions.ts');
+const { readRowHtml, readRowHintHtml, readRowHintEl, readDetailsLabel } = await import('../public/utils/read-row.ts');
+const { __test: birthdays } = await import('../public/pages/birthdays/index.ts');
+const { __test: shopping } = await import('../public/pages/shopping/index.ts');
+const { __test: pantry } = await import('../public/pages/pantry/index.ts');
 
 function withAccess(modules, fn) {
   setPermissions({ admin: false, modules, widgets: {}, capabilities: {} });
@@ -55,7 +56,8 @@ function withAccess(modules, fn) {
 function dialog(fn) {
   const zuvor = globalThis.__openModal;
   let letzte = null;
-  globalThis.__openModal = (opts) => { letzte = opts; };
+  // Ein Dialog, der mit `mount` zeichnet (lit-html), liefert sein Markup als `content` mit.
+  globalThis.__openModal = (opts) => { letzte = typeof opts?.mount === 'function' ? { ...opts, content: mountedMarkup(opts) } : opts; };
   try {
     fn();
   } finally {
@@ -118,7 +120,7 @@ const geburtstag = (over = {}) => ({
 });
 
 test('Geburtstage bei `calendar: read`: der Zeilenknopf sagt, dass er die Details zeigt', () => {
-  const zeile = (modules) => withAccess(modules, () => birthdays.birthdayItemHtml(geburtstag()));
+  const zeile = (modules) => withAccess(modules, () => markupOf(birthdays.birthdayItemHtml(geburtstag())));
   const knopf = (modules) => knopfInhalt(zeile(modules), /<button[^>]*data-open="9"/);
 
   const lesend = knopf({ calendar: 'read' });
@@ -141,7 +143,10 @@ test('Geburtstage: die Leseansicht baut ihre Zeilen ueber den geteilten Baustein
   const voll = ansicht(geburtstag({ notes: '<b>Mag</b> Kuchen' }));
   assert.match(voll, /data-view="read"/);
   assert.match(voll, /&lt;b&gt;Mag&lt;\/b&gt; Kuchen/, 'Nutzerdaten laufen durch esc()');
-  assert.ok(voll.includes(readRowHtml({ icon: 'align-left', label: 'birthdays.notesLabel', value: '<b>Mag</b> Kuchen', multiline: true })),
+  // Der Baustein steht per foreign() in der Vorlage: verglichen wird sein Markup nach demselben Weg.
+  const baustein = markupOf(html`${foreign(readRowHtml({ icon: 'align-left', label: 'birthdays.notesLabel', value: '<b>Mag</b> Kuchen', multiline: true }))}`);
+  assert.ok(baustein.includes('&lt;b&gt;Mag'), 'Gegenprobe: der Baustein traegt die Notiz');
+  assert.ok(voll.includes(baustein),
     'dieselben Zeichen wie der Baustein - keine eigene Kopie');
   // Eine Notiz aus Leerraum ist kein Wert: die Kopie pruefte `!value` und zeichnete die Zeile.
   assert.equal(zeilen(ansicht(geburtstag({ notes: '   ' }))), zeilen(voll) - 1);
@@ -167,14 +172,14 @@ function einkaufZustand() {
 
 test('Einkauf bei `shopping: read`: der Info-Knopf heisst „Details anzeigen" samt Artikel', () => {
   einkaufZustand();
-  const zeile = (modules, over) => withAccess(modules, () => shopping.renderItem(artikel(over)));
+  const zeile = (modules, over) => withAccess(modules, () => markupOf(shopping.renderItem(artikel(over))));
   const name = (html) => html.match(/<button class="row-action" data-action="item-details"[^>]*aria-label="([^"]*)"/)?.[1];
 
   const lesend = zeile({ shopping: 'read' });
   assert.match(lesend, /data-lucide="info"/, 'der Knopf zur Leseansicht steht');
   assert.equal(name(lesend), 'common.showDetails: Milch', 'derselbe Satz wie an den anderen Lesezeilen, mit dem Objekt');
-  assert.equal(name(zeile({ shopping: 'read' }, { name: 'A "B" <c>' })), 'common.showDetails: A &quot;B&quot; &lt;c&gt;',
-    'der Name laeuft durch esc()');
+  assert.equal(name(zeile({ shopping: 'read' }, { name: 'A "B" <c>' })), 'common.showDetails: A &quot;B&quot; <c>',
+    'der Name ist ein gebundener Attributwert: das Anfuehrungszeichen beendet das Attribut nicht (der Serialisierer laesst < im Attribut stehen)');
 
   const schreibend = zeile({ shopping: 'write' });
   assert.match(schreibend, /data-lucide="pencil"/);
@@ -183,16 +188,37 @@ test('Einkauf bei `shopping: read`: der Info-Knopf heisst „Details anzeigen" s
 
 test('Einkauf: die Leseansicht escaped Text selbst, nur der Link ist benanntes Markup', () => {
   einkaufZustand();
-  const ansicht = (over) => withAccess({ shopping: 'read' }, () => shopping.itemReadHtml(artikel(over)));
+  const ansicht = (over) => withAccess({ shopping: 'read' }, () => markupOf(shopping.itemReadMarkup(artikel(over))));
 
   const voll = ansicht({ notes: '<i>bio</i>', url: 'https://example.org/?a=1&b=2' });
   assert.match(voll, /&lt;i&gt;bio&lt;\/i&gt;/, 'Nutzerdaten laufen durch esc()');
   assert.doesNotMatch(voll, /&amp;lt;/, 'und nur EINMAL - der Aufrufer escaped nicht mehr vor');
-  assert.match(voll, /<a class="item-details__link" href="https:\/\/example\.org\/\?a=1&amp;b=2"/, 'der Link bleibt ein Link');
-  assert.ok(voll.includes(readRowHtml({ icon: 'align-left', label: 'shopping.notesLabel', value: '<i>bio</i>', multiline: true })),
+  assert.match(voll, /<a(?=[^>]*\sclass="item-details__link")(?=[^>]*\shref="https:\/\/example\.org\/\?a=1&amp;b=2")[^>]*>/, 'der Link bleibt ein Link');
+  // markupOf() laesst den Leerraum zwischen den Tags weg, der Baustein schreibt ihn.
+  assert.ok(voll.includes(readRowHtml({ icon: 'align-left', label: 'shopping.notesLabel', value: '<i>bio</i>', multiline: true }).replace(/>\s+</g, '><').trim()),
     'dieselben Zeichen wie der Baustein - keine eigene Kopie');
   // Eine Notiz aus Leerraum ist kein Wert: die Kopie pruefte `!valueHtml` und zeichnete die Zeile.
   assert.equal(zeilen(ansicht({ notes: '   ', url: 'https://example.org/?a=1&b=2' })), zeilen(voll) - 1);
+});
+
+test('Einkauf: die Link-Zeile (linkReadRow) ist der Zwilling des Bausteins readRowHtml', () => {
+  einkaufZustand();
+  // Beide durch denselben Serialisierer: der Baustein als Fremd-Markup geparst.
+  const flach = (/** @type {string} */ markup) => markupOf(html`${foreign(markup)}`);
+  // Ohne http(s) ist der Wert Text: dann muss der Zwilling Knoten fuer Knoten der Baustein sein.
+  for (const url of ['ftp://a.example/<b>&c', 'nur Text "x"']) {
+    assert.equal(markupOf(shopping.linkReadRow(url)),
+      flach(readRowHtml({ icon: 'link', label: 'shopping.urlLabel', value: url })), url);
+  }
+  // Mit http(s) traegt der Wert den Link der alten Leseansicht: neuer Tab, ohne
+  // Opener und Referrer, die Adresse als Text. lit schreibt das gebundene href
+  // hinter die festen Attribute, deshalb reihenfolgefrei.
+  const link = markupOf(shopping.linkReadRow('https://example.org/?a=1&b=2'));
+  assert.match(link, /<span class="detail-row__value"><a(?=[^>]*\sclass="item-details__link")(?=[^>]*\shref="https:\/\/example\.org\/\?a=1&amp;b=2")(?=[^>]*\starget="_blank")(?=[^>]*\srel="noopener noreferrer")[^>]*>https:\/\/example\.org\/\?a=1&amp;b=2<\/a><\/span>/,
+    'Link mit target und rel, die Adresse einmal maskiert als Text');
+  // Leer zeichnet keine Zeile, wie der Baustein bei leerem Wert.
+  assert.equal(markupOf(shopping.linkReadRow('')), '');
+  assert.equal(readRowHtml({ icon: 'link', label: 'shopping.urlLabel', value: '' }), '');
 });
 
 // --------------------------------------------------------
@@ -216,7 +242,7 @@ function zeilenKnopf(el) {
 
 test('Vorrat bei `pantry: read`: der Zeilenknopf sagt, dass er die Details zeigt', () => {
   Object.assign(pantry.state, { items: [], locations: [], categories: [], filter: 'all', query: '' });
-  const knopf = (modules) => withAccess(modules, () => zeilenKnopf(pantry.rowEl(vorrat())));
+  const knopf = (modules) => withAccess(modules, () => zeilenKnopf(inLitDocument(() => pantry.rowEl(vorrat()))));
 
   for (const modules of [{ pantry: 'read', shopping: 'write' }, { pantry: 'read', shopping: 'read' }]) {
     const lesend = knopf(modules);
@@ -224,43 +250,44 @@ test('Vorrat bei `pantry: read`: der Zeilenknopf sagt, dass er die Details zeigt
     const letzter = lesend.childNodes.at(-1);
     assert.match(letzter.outerHTML, HINWEIS, 'ohne Zusatz sagt die Zeile nur ihren Inhalt an');
     assert.match(lesend.outerHTML, /Hafermilch/, 'der Inhalt bleibt der Name der Zeile');
-    assert.equal(lesend.attributes.get('aria-label'), undefined, 'kein aria-label: es ueberschriebe den Namen aus dem Inhalt');
+    assert.equal(lesend.getAttribute('aria-label'), null, 'kein aria-label: es ueberschriebe den Namen aus dem Inhalt');
     assert.doesNotMatch(lesend.outerHTML, /common\.edit/);
   }
 
   const schreibend = knopf({ pantry: 'write', shopping: 'write' });
   assert.equal(schreibend.dataset.action, 'edit');
-  assert.match(schreibend.childNodes.at(-1).outerHTML, /<span class="sr-only">common\.edit<\/span>/,
+  assert.match(nodesMarkup([schreibend.childNodes.at(-1)]), /<span class="sr-only">common\.edit<\/span>/,
     'Gegenfall: mit Schreibrecht steht „Bearbeiten"');
   assert.doesNotMatch(schreibend.outerHTML, /common\.showDetails/);
 });
 
 test('Vorrat: die Leseansicht baut ihre Zeilen ueber den geteilten Baustein', () => {
-  const ansicht = (over) => withAccess({ pantry: 'read', shopping: 'read' }, () => pantry.itemReadHtml(vorrat(over)));
+  const ansicht = (over) => withAccess({ pantry: 'read', shopping: 'read' }, () => markupOf(pantry.itemReadMarkup(vorrat(over))));
 
   const voll = ansicht({ notes: '<b>kalt</b> lagern' });
   assert.match(voll, /&lt;b&gt;kalt&lt;\/b&gt; lagern/, 'Nutzerdaten laufen durch esc()');
-  assert.ok(voll.includes(readRowHtml({ icon: 'align-left', label: 'pantry.notesLabel', value: '<b>kalt</b> lagern', multiline: true })),
+  assert.ok(voll.includes(markupOf(html`${foreign(readRowHtml({ icon: 'align-left', label: 'pantry.notesLabel', value: '<b>kalt</b> lagern', multiline: true }))}`)),
     'dieselben Zeichen wie der Baustein - keine eigene Kopie');
   // Eine Notiz aus Leerraum ist kein Wert: die Kopie pruefte `!value` und zeichnete die Zeile.
   assert.equal(zeilen(ansicht({ notes: '   ' })), zeilen(voll) - 1);
 });
 
+test('Vorrat: eine Charge ohne Lagerort sagt das in der Leseansicht, statt die Zeile wegzulassen', () => {
+  const ansicht = (/** @type {Record<string, unknown>} */ over = {}) => withAccess({ pantry: 'read', shopping: 'read' }, () => markupOf(pantry.itemReadMarkup(vorrat(over))));
+  const ohne = ansicht({ location_id: null, location_name: null });
+  assert.ok(ohne.includes(markupOf(html`${foreign(readRowHtml({ icon: 'map-pin', label: 'pantry.locationLabel', value: 'pantry.unlocated' }))}`)),
+    'die Ortszeile steht mit „ohne Lagerort", wie im Editor und in der Zeile');
+  assert.equal(zeilen(ohne), zeilen(ansicht()), 'genauso viele Zeilen wie mit Ort');
+});
+
 /* Schmales Telefon: bis R24 liess pantry.css das MHD in Zeilen mit Warenkorb
  * UND Stepper weg (168px Textspalte) - die Lesezeile ohne Stepper behielt es.
  * Seit R24 (Critique G3-Vorrat-P2-1) faellt es nirgends weg: mit Status rueckt
- * "MHD · Ort" in eine eigene Zeile. Gemessen an beiden Seiten: keine Regel
- * blendet das MHD aus, und Lese- wie Schreibzeile tragen es. */
+ * "MHD · Ort" in eine eigene Zeile. Hier: Lese- wie Schreibzeile tragen das
+ * MHD; dass keine Regel es ausblendet, misst test:pantry-page an der Kaskade. */
 test('Vorrat, schmale Zeile: das MHD bleibt in Lese- und Schreibzeile', () => {
-  const css = readFileSync(new URL('../public/styles/pantry.css', import.meta.url), 'utf8');
-  const versteckt = [];
-  for (const rule of eachRule(css)) {
-    if (/\.pantry-row__expiry/.test(rule.selector) && /display:\s*none/.test(rule.body)) versteckt.push(rule.selector.trim());
-  }
-  assert.deepEqual(versteckt, [], 'keine Regel blendet das MHD aus');
-
   const knapp = vorrat({ quantity: 1, min_quantity: 5 });
-  const zeile = (modules) => withAccess(modules, () => pantry.rowEl(knapp).outerHTML);
+  const zeile = (modules) => withAccess(modules, () => inLitDocument(() => pantry.rowEl(knapp)).outerHTML);
   const lesend = zeile({ pantry: 'read', shopping: 'write' });
   assert.match(lesend, /pantry-row__cart"/, 'die Lesezeile traegt den Warenkorb');
   assert.match(lesend, /pantry-row__expiry/, 'und das MHD');

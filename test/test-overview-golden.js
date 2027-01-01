@@ -28,7 +28,8 @@
  *            UPDATE_GOLDEN=1 npm run test:overview-golden
  *          Without the switch the suite never writes.
  *
- * DETERMINISM - what is held and how:
+ * DETERMINISM - what is held and how (the start lives in test/golden-server.js,
+ * shared with test:page-golden):
  *   - Clock: `mock.timers` fakes `Date` (the same seam test:session-sliding
  *     and test:budget-month-zone use) at FROZEN_NOW, before the server is
  *     imported. Nothing in production changes; `setTimeout` stays real.
@@ -40,8 +41,8 @@
  *   - SQLite's own clock: column defaults and the `trg_*_updated_at`
  *     triggers stamp `strftime(..., 'now')`, which no JavaScript fake
  *     reaches. After seeding, `settleSqliteClock()` rewrites every text
- *     value within two days of SQLite's real "now" to FROZEN_NOW minus two
- *     days plus `rowid` seconds, in the value's own format (insert order is
+ *     value stamped since the process started to FROZEN_NOW minus two days
+ *     plus `rowid` seconds, in the value's own format (insert order is
  *     kept, no two rows of a table tie on `ORDER BY updated_at`). The update
  *     triggers are dropped for that one statement batch and recreated from
  *     their stored SQL. A value in an unknown format fails the suite instead
@@ -64,190 +65,27 @@
  *
  * Run: npm run test:overview-golden
  */
-import { test, mock } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 
-// None of these loads the server or reads the clock at import time:
-// server/index.js is imported inside startTestServer(), after the fake below.
-import { startTestServer } from './server-ready.js';
-import { seedMatrix, ROLES } from './visibility-matrix-seed.js';
-import { seedOverviewExtras, GOLDEN_TOKEN, INFIX_TOKEN } from './overview-golden-seed.js';
-
-/** The one instant this suite lives in: a Wednesday, 10:30 in Berlin. */
-const FROZEN_NOW = Date.parse('2026-03-11T09:30:00.000Z');
-mock.timers.enable({ apis: ['Date'], now: FROZEN_NOW });
+import { ROLES } from './visibility-matrix-seed.js';
+import { GOLDEN_TOKEN, INFIX_TOKEN } from './overview-golden-seed.js';
+// Server, seed, clock and the SQLite settle pass live in test/golden-server.js,
+// shared with test:page-golden (the markup the pages draw from these answers).
+import { settleSqliteClock, startGoldenServer } from './golden-server.js';
 
 const FIXTURE_DIR = new URL('./fixtures/overview-golden/', import.meta.url);
 const UPDATE = process.env.UPDATE_GOLDEN === '1';
-const HOUSEHOLD_ZONE = 'Europe/Berlin';
 
-const { baseUrl: BASE } = await startTestServer({
-  name: 'overview-golden',
-  env: {
-    SESSION_SECRET: 'test-overview-golden-secret-32chars!',
-    DB_PATH: ':memory:',
-    // Same pins as test:visibility-matrix: the seeded ICS subscriptions and
-    // the Outlook target can never reach the network.
-    ICS_SUBSCRIPTION_ALLOW_PRIVATE_NETWORK: 'false',
-    MS_CLIENT_ID: '',
-    MS_CLIENT_SECRET: '',
-    MS_REDIRECT_URI: '',
-  },
-});
-process.env.MCP_INTERNAL_BASE_URL = BASE;
-
-const db = (await import('../server/db.js')).get();
-const { todayKey, shiftDateKey } = await import('../server/utils/timezone.js');
-const { PERMISSION_MODULES } = await import('../server/authorize/index.ts');
-const { MODULE_KEYS } = await import('../server/scopes.js');
-const { DISPLAY_COOKIE } = await import('../server/services/display-accounts.js');
-
-db.prepare(`
-  INSERT INTO sync_config (key, value) VALUES ('household_timezone', ?)
-  ON CONFLICT(key) DO UPDATE SET value = excluded.value
-`).run(HOUSEHOLD_ZONE);
-
-// --------------------------------------------------------------------------
-// HTTP
-// --------------------------------------------------------------------------
-
-/** @type {string[]} */
-const seen429 = [];
-
-/**
- * @param {string} xff
- * @param {string} method
- * @param {string} path
- * @param {{ headers?: Record<string, string>, body?: unknown }} [options]
- * @returns {Promise<{ status: number, body: any, headers: Headers }>}
- */
-async function http(xff, method, path, { headers = {}, body } = {}) {
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers: { 'X-Forwarded-For': xff, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 429) seen429.push(`${method} ${path} (${xff})`);
-  const text = await res.text();
-  /** @type {any} */
-  let parsed;
-  try { parsed = JSON.parse(text); } catch { parsed = text; }
-  return { status: res.status, body: parsed, headers: res.headers };
-}
-
-// --------------------------------------------------------------------------
-// Seed
-// --------------------------------------------------------------------------
-
-const today = todayKey(db);
-assert.equal(today, '2026-03-11', 'the frozen clock and the household zone give the expected day');
-const nowIso = new Date(FROZEN_NOW).toISOString();
-const dates = {
-  today,
-  inTwoDays: shiftDateKey(today, 2),
-  inTenDays: shiftDateKey(today, 10),
-  month: today.slice(0, 7),
-  dueInstant: new Date(FROZEN_NOW - 24 * 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
-};
-const seed = await seedMatrix({
-  db, http, dates,
-  permissionModules: PERMISSION_MODULES.map((m) => m.key),
-  scopeModules: MODULE_KEYS,
-  displayCookie: DISPLAY_COOKIE,
-});
-let extraIp = 0;
-const { optionsQuery } = await seedOverviewExtras({
-  db,
-  call: (method, path, options) => http(`10.31.250.${++extraIp}`, method, path, options),
-  adminHeaders: { Cookie: seed.sessions.admin.cookie, 'X-CSRF-Token': seed.sessions.admin.csrf },
-  ids: seed.ids,
-  rows: seed.rows,
-  shift: shiftDateKey,
-  dates: {
-    today,
-    yesterday: shiftDateKey(today, -1),
-    monthStart: `${today.slice(0, 7)}-01`,
-    inThreeDays: shiftDateKey(today, 3),
-    nowIso,
-    oneHourAgoIso: new Date(FROZEN_NOW - 60 * 60 * 1000).toISOString(),
-  },
-});
-
-/** Fixed member colours instead of the random draw of `POST /auth/users`. */
-const PALETTE = ['#2563EB', '#DB2777', '#059669', '#D97706', '#7C3AED', '#0891B2', '#DC2626', '#4B5563', '#65A30D', '#9333EA', '#EA580C'];
-for (const { id } of db.prepare('SELECT id FROM users ORDER BY id').all()) {
-  db.prepare('UPDATE users SET avatar_color = ? WHERE id = ?').run(PALETTE[id % PALETTE.length], id);
-}
-
-/**
- * Formats a SQLite clock stamp can have, and the strftime pattern that writes
- * the settled value in the same shape.
- * @type {Array<[string, string]>}
- */
-const STAMP_FORMATS = [
-  ['[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z', '%Y-%m-%dT%H:%M:%fZ'],
-  ['[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z', '%Y-%m-%dT%H:%M:%SZ'],
-  ['[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]', '%Y-%m-%d %H:%M:%S'],
-  ['[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]', '%Y-%m-%d'],
-];
-
-/**
- * Rewrites every value SQLite stamped with its real clock (see the header).
- * @returns {number} the number of settled cells
- */
-function settleSqliteClock() {
-  const base = new Date(FROZEN_NOW - 2 * 24 * 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-  const nearNow = (/** @type {string} */ col) => `typeof("${col}") = 'text'
-    AND julianday("${col}") BETWEEN julianday('now', '-2 days') AND julianday('now', '+2 days')`;
-  const triggers = db.prepare(`
-    SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%''now''%' ORDER BY name
-  `).all();
-  /** @type {string[]} */
-  const virtual = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%'").all()
-    .map((/** @type {any} */ r) => r.name);
-  const tables = db.prepare(`
-    SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name
-  `).all().map((/** @type {any} */ r) => r.name)
-    .filter((/** @type {string} */ name) => !virtual.some((v) => name === v || name.startsWith(`${v}_`)));
-  let settled = 0;
-  /** @type {string[]} */
-  const unknown = [];
-  db.transaction(() => {
-    for (const t of triggers) db.prepare(`DROP TRIGGER "${t.name}"`).run();
-    for (const table of tables) {
-      for (const { name: col } of db.prepare(`PRAGMA table_info("${table}")`).all()) {
-        const cases = STAMP_FORMATS
-          .map(([glob, fmt]) => `WHEN "${col}" GLOB '${glob}' THEN strftime('${fmt}', @base, '+' || rowid || ' seconds')`)
-          .join(' ');
-        settled += db.prepare(`UPDATE "${table}" SET "${col}" = CASE ${cases} ELSE "${col}" END WHERE ${nearNow(col)}`)
-          .run({ base }).changes;
-        const left = db.prepare(`SELECT COUNT(*) AS n FROM "${table}" WHERE ${nearNow(col)}`).get().n;
-        if (left) unknown.push(`${table}.${col}: ${left} value(s) in an unknown stamp format`);
-      }
-    }
-    for (const t of triggers) db.prepare(t.sql).run();
-  })();
-  assert.deepEqual(unknown, [], 'every SQLite clock stamp is settled');
-  return settled;
-}
-const settledCells = settleSqliteClock();
+// The golden server runs on ':memory:' as well; set here, test:db-isolation
+// reads it in the suite that loads server/db.js.
+process.env.DB_PATH = process.env.DB_PATH || ':memory:';
+const { db, http, authHeaders, optionsQuery, settledCells, seen429 } = await startGoldenServer({ name: 'overview-golden' });
 
 // --------------------------------------------------------------------------
 // Roles, forms, queries
 // --------------------------------------------------------------------------
-
-/**
- * Auth headers of a role (tokens act for the member).
- * @param {string} role
- * @returns {Record<string, string>}
- */
-function authHeaders(role) {
-  if (role.startsWith('token_')) return { Authorization: `Bearer ${seed.tokens[role]}` };
-  if (role === 'display') return { Cookie: `${DISPLAY_COOKIE}=${seed.displayToken}` };
-  const session = seed.sessions[role];
-  return { Cookie: session.cookie, 'X-CSRF-Token': session.csrf };
-}
 
 /** The two audiences of the overview. */
 const FORMS = Object.freeze({ session: '/dashboard', household: '/dashboard?audience=household' });
@@ -331,6 +169,22 @@ test('setup: no 429, no block error, every SQLite clock stamp settled', (t) => {
   assert.deepEqual(blockErrors, [], 'no dashboard block fell back to its empty form through an error');
   assert.ok(settledCells > 0, 'the settle pass found the stamps it exists for');
   t.diagnostic(`settled cells: ${settledCells}, ${answers.size} answers read in ${measureMs} ms`);
+});
+
+test('the settle pass moves only what SQLite stamped: a fixed day of the seed stays when the real calendar reaches it', () => {
+  const copy = new db.constructor(':memory:');
+  try {
+    copy.exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, fixed TEXT, fixed_at TEXT,
+      day TEXT DEFAULT (strftime('%Y-%m-%d', 'now')), at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')))`);
+    const add = copy.prepare("INSERT INTO t (fixed, fixed_at) VALUES (date('now', ?), strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?))");
+    for (const days of ['-1 day', '+0 days', '+1 day', '+2 days']) add.run(days, days === '+0 days' ? '+1 hour' : days);
+    const read = () => copy.prepare('SELECT fixed, fixed_at FROM t ORDER BY id').all();
+    const before = read();
+    assert.equal(settleSqliteClock(copy), 8, 'the two stamps of each row');
+    assert.deepEqual(read(), before);
+    const settled = '2026-03-09'; // FROZEN_NOW minus two days
+    for (const row of copy.prepare('SELECT day, at FROM t').all()) assert.deepEqual([row.day, row.at.slice(0, 10)], [settled, settled]);
+  } finally { copy.close(); }
 });
 
 test('the fixture directory holds exactly one file per role and form', () => {

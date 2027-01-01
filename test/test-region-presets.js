@@ -9,8 +9,8 @@ import {
   detectRegion,
   resolveRegion,
   numberLocaleFor,
-} from '../public/settings/region-presets.js';
-import { CURRENCY_CODES } from '../public/utils/currency-codes.js';
+} from '../public/utils/region-presets.ts';
+import { CURRENCY_CODES } from '../public/shared/currency-codes.ts';
 import { REGION_TAG, formatUnit, getNumberFormat } from '../public/i18n.js';
 import { withoutCommentsKeepingLines } from './source-text.js';
 import { withLocales } from './i18n-env.js';
@@ -18,6 +18,8 @@ import { formatDateKey, isRegionTag, regionLocale, resolveHouseholdLocale } from
 // The backend lists live in the settings registry since phase 2, C3: imported,
 // not cut from the route's text.
 import { VALID_DATE_FORMATS, VALID_TIME_FORMATS, isValidRegionValue } from '../server/settings/values.ts';
+import { pageSource } from './page-files.js';
+import { appSourceAsJs, appSources } from './app-sources.js';
 
 // Die Formprüfung aus getFormatLocale() wird IMPORTIERT, nicht gespiegelt. Bis
 // 20.09.2026 stand hier eine Kopie des Musters, und eine Kopie belegt nur, dass
@@ -34,20 +36,6 @@ test('every region preset maps to backend-valid currency, date and time values',
     assert.ok(currencies.includes(preset.currency), `${code}: invalid currency ${preset.currency}`);
     assert.ok(dateFormats.includes(preset.date_format), `${code}: invalid date_format ${preset.date_format}`);
     assert.ok(timeFormats.includes(preset.time_format), `${code}: invalid time_format ${preset.time_format}`);
-  }
-});
-
-test('every preset date_format is selectable in the appearance UI', async () => {
-  const src = await readFile(
-    new URL('../public/settings/pages/personal-appearance.js', import.meta.url),
-    'utf8',
-  );
-  const block = src.match(/const DATE_FORMATS = \[([\s\S]*?)\n\];/);
-  assert.ok(block, 'personal-appearance must declare DATE_FORMATS');
-  const uiFormats = [...block[1].matchAll(/\['([^']+)'/g)].map((m) => m[1]);
-
-  for (const [code, preset] of Object.entries(REGION_PRESETS)) {
-    assert.ok(uiFormats.includes(preset.date_format), `${code}: ${preset.date_format} missing from UI DATE_FORMATS`);
   }
 });
 
@@ -194,7 +182,7 @@ test('numberLocaleFor derives the tag even without a stored region, and empties 
 // also dazwischen erlaubt. Ein Guard, den man enger macht, wird still blind,
 // und das ist hier innerhalb einer Viertelstunde zweimal passiert.
 test('es gibt nur ZWEI Formprüfungen für einen Regions-Tag', async () => {
-  const dateien = ['public/i18n.js', 'server/routes/preferences.js', 'server/settings/registry.ts', 'server/settings/values.ts', 'server/utils/i18n.js'];
+  const dateien = ['public/i18n.ts', 'server/routes/preferences.js', 'server/settings/registry.ts', 'server/settings/values.ts', 'server/utils/i18n.js'];
   const gefunden = [];
   for (const file of dateien) {
     const src = await readFile(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -244,22 +232,24 @@ test('beide Formprüfungen nehmen zwei- UND dreibuchstabige Sprachcodes', () => 
 // Jede Stelle, an der Intl.NumberFormat stehen darf, mit Funktion und Grund.
 // Eine neue braucht einen Eintrag hier, und eine verwaiste Erlaubnis fällt auf.
 const NUMBER_FORMAT_PLACES = [
-  { file: 'public/i18n.js', fn: 'getNumberFormat',
+  { file: 'public/i18n.ts', fn: 'getNumberFormat',
     why: 'Zahlen und Beträge in der Format-Locale der Region (#521)' },
-  { file: 'public/i18n.js', fn: 'formatUnit',
+  { file: 'public/i18n.ts', fn: 'formatUnit',
     why: 'Wert mit Einheit: Wort aus der UI-Sprache, Zahl aus der Region (#1365)' },
-  { file: 'public/utils/money.js', fn: 'numberSeparators',
+  { file: 'public/utils/money.ts', fn: 'numberSeparators',
     why: 'misst Dezimal- und Gruppentrenner JEDER Region für die Eingabe, zeigt nichts an' },
-  { file: 'public/utils/digits.js', fn: 'buildDigitMap',
+  { file: 'public/shared/digits.ts', fn: 'buildDigitMap',
     why: 'liest die Ziffern jedes Ziffernsystems über das neutrale en, zeigt nichts an' },
-  { file: 'public/settings/currency.js', fn: 'currencyShortLabel',
+  { file: 'public/components/currency-select.ts', fn: 'currencyShortLabel',
     why: 'liest nur das Währungssymbol für die Auswahl ("GBP £", #2166), formatiert keine Zahl' },
+  { file: 'public/utils/bank-csv.ts', fn: 'namesCurrency',
+    why: 'vergleicht das Währungssymbol eines Betrags in der Bankdatei (#1000), zeigt nichts an' },
 ];
 
 // `style: 'unit'` macht aus einer Zahl ein Wort, und das Wort gehört der
 // UI-Sprache. Nur der Helfer darf es: er setzt die Zahl der Region ein.
 const UNIT_STYLE_PLACES = [
-  { file: 'public/i18n.js', fn: 'formatUnit', why: 'der Helfer selbst (#1365)' },
+  { file: 'public/i18n.ts', fn: 'formatUnit', why: 'der Helfer selbst (#1365)' },
 ];
 
 // Die Option in jeder Schreibweise, auch als Objekt in einer Variablen oder als
@@ -305,21 +295,9 @@ function placesReport(files, places, pattern) {
   return { offenders, missing, unused: unused.map((p) => `${p.file}: ${p.fn}`) };
 }
 
+/** Ohne Typen: ein Parameter `options: Intl.NumberFormatOptions` baut keinen Formatter. */
 async function publicScripts() {
-  const root = new URL('../public/', import.meta.url);
-  const files = [];
-  async function walk(url) {
-    for (const ent of await readdir(url, { withFileTypes: true })) {
-      if (ent.name === 'lucide.min.js') continue;
-      const child = new URL(ent.name + (ent.isDirectory() ? '/' : ''), url);
-      if (ent.isDirectory()) await walk(child);
-      else if (ent.name.endsWith('.js')) {
-        files.push({ rel: `public/${child.href.slice(root.href.length)}`, src: await readFile(child, 'utf8') });
-      }
-    }
-  }
-  await walk(root);
-  return files;
+  return appSources().map((file) => ({ rel: `public/${file}`, src: appSourceAsJs(file) }));
 }
 
 test('der Leser sieht Code hinter einer URL und Optionen in Variablen, keine Kommentare', () => {
@@ -485,7 +463,7 @@ test('der formatUnit-Stub des Browser-Loaders rechnet wie das Original', async (
 });
 
 test('i18n.js exports getFormatLocale + gecachten getNumberFormat als Zahl-Formatier-Quelle', async () => {
-  const src = await readFile(new URL('../public/i18n.js', import.meta.url), 'utf8');
+  const src = await readFile(new URL('../public/i18n.ts', import.meta.url), 'utf8');
   assert.match(src, /export function getFormatLocale\(/, 'getFormatLocale muss existieren');
   assert.match(src, /export function getNumberFormat\(/, 'gecachter getNumberFormat muss existieren');
   assert.match(src, /NUMBER_LOCALE_KEY\s*=\s*'yuvomi-number-locale'/, 'localStorage-Schlüssel gepinnt');
@@ -610,6 +588,7 @@ test('a region yields its most specific supported locale', () => {
   assert.equal(regionLocale('pt-BR'), 'pt-BR');
   assert.equal(regionLocale('pt-PT'), 'pt');
   assert.equal(regionLocale('nb-NO'), 'nb');
+  assert.equal(regionLocale('ca-ES'), 'ca');
   assert.equal(regionLocale('zh-Hant-TW'), 'zh-Hant');
   assert.equal(regionLocale('zh-Hant-HK'), 'zh-Hant');
   assert.equal(regionLocale('zh-Hant-MO'), 'zh-Hant');
@@ -759,14 +738,14 @@ test('formatMonthYear liest keine Zone und rollt nicht ueber die Monatsgrenze (#
 });
 
 test('Kalender und Budget nehmen fuer Monat und Jahr die EINE Funktion (#1607)', async () => {
-  const calendar = withoutCommentsKeepingLines(await readFile(new URL('../public/pages/calendar.js', import.meta.url), 'utf8'));
-  const budget = withoutCommentsKeepingLines(await readFile(new URL('../public/pages/budget.js', import.meta.url), 'utf8'));
-  for (const [name, source] of [['calendar.js', calendar], ['budget.js', budget]]) {
+  const calendar = withoutCommentsKeepingLines(pageSource('calendar'));
+  const budget = withoutCommentsKeepingLines(pageSource('budget'));
+  for (const [name, source] of [['calendar.js', calendar], ['budget/index.ts', budget]]) {
     assert.ok(/import \{[^}]*\bformatMonthYear\b[^}]*\} from '\/i18n\.js'/.test(source), `${name} importiert formatMonthYear nicht`);
     assert.ok(/formatMonthYear\(/.test(source.replace(/import \{[^}]*\}/g, '')), `${name} ruft formatMonthYear nicht`);
   }
   assert.ok(!/\$\{mon\} \$\{year\}/.test(calendar), 'calendar.js klebt Monat und Jahr noch selbst zusammen');
-  assert.ok(!/\$\{getMonthName\([^)]*\)\} \$\{y\}/.test(budget), 'budget.js klebt Monat und Jahr noch selbst zusammen');
+  assert.ok(!/\$\{getMonthName\([^)]*\)\} \$\{y\}/.test(budget), 'budget/index.ts klebt Monat und Jahr noch selbst zusammen');
   // Niemand darf das Ergebnis wieder am Leerzeichen zerlegen: "2026년 10월"
   // beginnt mit dem Jahr.
   assert.ok(!/formatMonthLabel\([^)]*\)\.split\(/.test(budget), 'budget.js zerlegt das Monatslabel am Leerzeichen');

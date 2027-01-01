@@ -27,6 +27,7 @@ import {
 import { qrToDataUrl } from '../utils/qrcode.js';
 import { createLogger } from '../logger.js';
 import { activeAccountSql } from './account-state.js';
+import { withTx } from '../db/tx.ts';
 
 const log = createLogger('2fa');
 
@@ -78,6 +79,22 @@ export function setRequiredForHousehold(db, required) {
   } else {
     db.prepare('DELETE FROM sync_config WHERE key = ?').run(CONFIG_KEY_REQUIRED);
   }
+}
+
+/**
+ * Entstand dieser Passkey, als der zweite Faktor schon eingerichtet war (#3568)?
+ * Dann verlangte das Anlegen einen Code. Ein aelterer Passkey belegt den zweiten
+ * Faktor nicht: wer 2FA einschaltet, darf sich darauf verlassen, dass ein vorher
+ * angelegter Schluessel allein nicht reicht. Beide Zeiten sind sekundengenau,
+ * Gleichstand zaehlt deshalb als aelter.
+ * @param {object} db
+ * @param {number} userId
+ * @param {string} createdAt
+ * @returns {boolean}
+ */
+export function wasEnabledBefore(db, userId, createdAt) {
+  const confirmed = Date.parse(row(db, userId)?.confirmed_at ?? '');
+  return Date.parse(createdAt) > confirmed;
 }
 
 /**
@@ -164,7 +181,7 @@ export function confirmSetup(db, userId, code, { nowMs = Date.now() } = {}) {
   const codes = generateRecoveryCodes();
   const insert = db.prepare('INSERT INTO user_recovery_codes (user_id, code_hash) VALUES (?, ?)');
 
-  db.transaction(() => {
+  withTx(/** @type {import('../db/tx.ts').TxDatabase} */ (db), () => {
     db.prepare(`
       UPDATE user_totp
          SET confirmed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), last_step = ?
@@ -172,7 +189,7 @@ export function confirmSetup(db, userId, code, { nowMs = Date.now() } = {}) {
     `).run(result.step, userId);
     db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
     for (const plain of codes) insert.run(userId, hashRecoveryCode(plain));
-  })();
+  });
 
   log.info('Two-factor authentication enabled', { userId });
   return { recovery_codes: codes };
@@ -237,10 +254,10 @@ function countRecovery(db, userId) {
  * @param {number} userId
  */
 export function disable(db, userId) {
-  db.transaction(() => {
+  withTx(/** @type {import('../db/tx.ts').TxDatabase} */ (db), () => {
     db.prepare('DELETE FROM user_totp WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
-  })();
+  });
   log.info('Two-factor authentication disabled', { userId });
 }
 
@@ -260,10 +277,10 @@ export function regenerateRecoveryCodes(db, userId) {
   }
   const codes = generateRecoveryCodes(RECOVERY_CODE_COUNT);
   const insert = db.prepare('INSERT INTO user_recovery_codes (user_id, code_hash) VALUES (?, ?)');
-  db.transaction(() => {
+  withTx(/** @type {import('../db/tx.ts').TxDatabase} */ (db), () => {
     db.prepare('DELETE FROM user_recovery_codes WHERE user_id = ?').run(userId);
     for (const plain of codes) insert.run(userId, hashRecoveryCode(plain));
-  })();
+  });
   log.info('Two-factor recovery codes regenerated', { userId });
   return { recovery_codes: codes };
 }

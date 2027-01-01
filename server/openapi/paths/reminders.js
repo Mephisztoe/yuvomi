@@ -1,6 +1,7 @@
 import { op, jsonBody, idParam, withCaseReasons, withValidationRefusal } from '../helpers.js';
 import { ORIGIN_MODULE } from '../../services/reminder-origins.js';
 import { DATETIME_PATTERN } from '../../utils/datetime-pattern.js';
+import { TEXT } from '../lenient-query.js';
 
 /**
  * The entity a reminder belongs to, named in the query of the four entity
@@ -83,7 +84,8 @@ export function remindersPaths() {
           in: 'query',
           required: false,
           description: '`household` asks for the version for a shared surface; it carries no reminders. Anything else means the personal version.',
-          schema: { type: 'string' },
+          schema: { type: 'string', enum: ['household'] },
+          'x-accepts': TEXT,
         }],
         responses: {
           200: {
@@ -128,7 +130,8 @@ export function remindersPaths() {
           in: 'query',
           required: false,
           description: '`household` asks for the version for a shared surface; it carries no reminders, as in `GET /reminders/pending`. Anything else means the personal version.',
-          schema: { type: 'string' },
+          schema: { type: 'string', enum: ['household'] },
+          'x-accepts': TEXT,
         }],
         responses: {
           200: {
@@ -146,7 +149,7 @@ export function remindersPaths() {
     '/api/v1/reminders': {
       get: withValidationRefusal(op({ summary: 'List reminders', tag: 'Reminders', params: entityParams() })),
       post: withValidationRefusal(op({ summary: 'Create reminder', tag: 'Reminders', stateChanging: true, requestBody: jsonBody('#/components/schemas/ReminderCreateInput'), description: '`pantry_item` is rejected with 400: the notification run rebuilds pantry reminders every pass, so a hand-set date would be gone within a minute. Reading and dismissing work as for any other reminder. Other derived types (subscription, inventory) stay settable - there the module only writes when its object changes.' + TARGET_VISIBLE + REMIND_AT_INPUT + EVENT_FANOUT })),
-      put: withValidationRefusal(op({ summary: 'Replace reminder set for an entity', tag: 'Reminders', params: entityParams(), stateChanging: true, requestBody: jsonBody('#/components/schemas/ReminderSetInput'), description: 'Replaces all reminders of an entity with the given `remind_ats` list (deduplicated, max 5). `pantry_item` is rejected with 400: the notification run rebuilds pantry reminders every pass, so a hand-set date would be gone within a minute. Reading and dismissing work as for any other reminder. Other derived types (subscription, inventory) stay settable - there the module only writes when its object changes. Entries are deduplicated after conversion, so the same instant in two notations is one reminder.' + TARGET_VISIBLE + REMIND_AT_INPUT + EVENT_FANOUT })),
+      put: withValidationRefusal(op({ summary: 'Replace reminder set for an entity', tag: 'Reminders', params: entityParams(), stateChanging: true, requestBody: jsonBody('#/components/schemas/ReminderSetInput'), description: 'Replaces all reminders of an entity with the given `remind_ats` list (deduplicated, max 5). `pantry_item` is rejected with 400: the notification run rebuilds pantry reminders every pass, so a hand-set date would be gone within a minute. Reading and dismissing work as for any other reminder. Other derived types (subscription, inventory) stay settable - there the module only writes when its object changes. Entries are deduplicated after conversion, so the same instant in two notations is one reminder. The optional `already_sent` list names instants from `remind_ats` that had already gone off: the rows written for them are marked as delivered, so a restored past reminder does not notify a second time (used by Undo after the due date of a task was cleared).' + TARGET_VISIBLE + REMIND_AT_INPUT + EVENT_FANOUT })),
       delete: withValidationRefusal(op({ summary: 'Delete reminders by filter', tag: 'Reminders', params: entityParams(), stateChanging: true, description: '`pantry_item` is rejected with 400 - the notification run recreates the row every pass. Dismiss it instead.' + EVENT_FANOUT })),
     },
     '/api/v1/reminders/{id}/dismiss': {

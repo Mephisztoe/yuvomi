@@ -28,6 +28,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
 import Database from 'better-sqlite3-multiple-ciphers';
+import { litDocument, markupOf, nodesMarkup } from './lit-markup.js';
 
 process.env.DB_PATH = ':memory:';
 process.env.SESSION_SECRET = 'inventory-notes-errors-test-secret';
@@ -37,6 +38,7 @@ globalThis.customElements = globalThis.customElements ?? { define() {}, get() {}
 globalThis.localStorage = globalThis.localStorage ?? { getItem: () => null, setItem() {}, removeItem() {}, clear() {} };
 const { installMiniDom } = await import('./mini-dom.js');
 installMiniDom();
+/** @type {[string, string][]} */
 const toasts = [];
 globalThis.window.yuvomi = { ...globalThis.window.yuvomi, showToast: (text, kind) => { toasts.push([text, kind]); } };
 globalThis.window.matchMedia = globalThis.window.matchMedia
@@ -52,12 +54,12 @@ const { default: contactsRouter } = await import('../server/routes/contacts.js')
 const { default: birthdaysRouter } = await import('../server/routes/birthdays.js');
 const { defaultEmptyBody } = await import('../server/middleware/empty-body.js');
 const { createErrorHandler } = await import('../server/middleware/error-handler.js');
-const { setPermissions } = await import('../public/permissions.js');
-const { __test: inventory } = await import('../public/pages/inventory.js');
-const { __test: notes } = await import('../public/pages/notes.js');
-const { __test: contacts } = await import('../public/pages/contacts.js');
-const { __test: birthdays } = await import('../public/pages/birthdays.js');
-const { CASE_MESSAGES, GONE_REASONS } = await import('../public/utils/friendly-error.js');
+const { setPermissions } = await import('../public/permissions.ts');
+const { __test: inventory } = await import('../public/pages/inventory/index.ts');
+const { __test: notes } = await import('../public/pages/notes/index.ts');
+const { __test: contacts } = await import('../public/pages/contacts/index.ts');
+const { __test: birthdays } = await import('../public/pages/birthdays/index.ts');
+const { CASE_MESSAGES, GONE_REASONS } = await import('../public/utils/friendly-error.ts');
 
 // ---------------------------------------------------------------------------
 // Server
@@ -300,6 +302,9 @@ const SERVER_REASONS = [
   'contacts_email_entry_invalid', 'contacts_email_invalid', 'contacts_emails_too_many', 'contacts_email_label_too_long',
   'contacts_address_entry_invalid', 'contacts_addresses_too_many', 'contacts_address_label_too_long',
   'contacts_address_part_too_long',
+  // Das Kontaktfoto (#2128); die echte Antwort misst test:contacts-routes.
+  'contacts_photo_too_large', 'contacts_photo_not_an_image', 'contacts_photo_type_mismatch',
+  'contacts_photo_unreadable',
 ];
 
 test('jeder Grund dieser Module hat einen Satz, und jeder "gibt es nicht mehr" ist als solcher bekannt', () => {
@@ -369,9 +374,11 @@ function feld(wert = '') {
   const el = {
     value: wert, checked: false, disabled: false, hidden: false, textContent: '', html: null, focused: 0, clicked: 0,
     dataset: {}, style: {}, handlers: {}, isConnected: true,
+    // Die Ortsauswahl zeichnet lit-html (draw): in dieses Dokument, als Fragment.
+    ownerDocument: litDocument,
     focus() { this.focused += 1; },
     click() { this.clicked += 1; this.handlers.click?.({ target: this, preventDefault() {} }); },
-    replaceChildren() { this.html = ''; },
+    replaceChildren(/** @type {any[]} */ ...nodes) { this.html = nodesMarkup(nodes); },
     insertAdjacentHTML(_where, html) { this.html = (this.html ?? '') + html; },
     addEventListener(type, fn) { this.handlers[type] = fn; },
     setAttribute() {}, removeAttribute() {}, appendChild() {}, remove() {}, closest: () => null,
@@ -518,8 +525,8 @@ test('Inventar: eine Frist erledigen - Gegenstand oder Frist weg schliesst die K
 async function mitNotizen(fn) {
   const s = notes.state;
   const zuvor = { notes: s.notes };
-  s.notes = [{ id: 5, content: 'Milch', pinned: 0 }, { id: 6, content: 'Brot', pinned: 0 }];
-  notes.setContainerForTest(shownPage());
+  s.notes = /** @type {any[]} */ ([{ id: 5, content: 'Milch', pinned: 0 }, { id: 6, content: 'Brot', pinned: 0 }]);
+  notes.setContainerForTest(/** @type {any} */ (shownPage()));
   try {
     return await fn();
   } finally {
@@ -567,8 +574,8 @@ test('Notizen: loeschen mit Ruecknahme - "schon geloescht" ist ein Erfolg ohne T
 async function mitKontakten(fn) {
   const s = contacts.state;
   const zuvor = { contacts: s.contacts, selected: s.selected };
-  s.contacts = [{ id: 5, name: 'Ada' }, { id: 6, name: 'Bea' }];
-  contacts.setContainerForTest(shownPage());
+  s.contacts = /** @type {any} */ ([{ id: 5, name: 'Ada' }, { id: 6, name: 'Bea' }]);
+  contacts.setContainerForTest(/** @type {any} */ (shownPage()));
   try {
     return await fn();
   } finally {
@@ -597,26 +604,46 @@ test('Kontakte: loeschen mit Ruecknahme - "schon geloescht" ist ein Erfolg; alle
   }
 });
 
-test('Kontakte: mehrere loeschen - ein schon geloeschter zaehlt als geloescht, die anderen gehen durch', async () => {
-  await mitKontakten(async () => {
-    contacts.state.selected = new Set([5, 6]);
-    let opts = null;
-    const deleted = [];
-    await mit({
-      delete: async (path) => {
-        if (path === '/contacts/5') throw fehler(404, 'contacts_contact_not_found');
-        deleted.push(path);
-        return null;
-      },
-    }, async () => {
-      globalThis.__undoStub = (o) => { opts = o; };
-      try { await contacts.deleteSelected(); } finally { delete globalThis.__undoStub; }
-      try { await opts.commit({ keepalive: false }); } catch (e) { opts.restore(e); }
+test('Kontakte: mehrere loeschen - eine Sammel-Anfrage; was der Server behaelt (Haushaltsmitglied), kommt zurueck, ein schon geloeschter ist kein Fehler', async () => {
+  for (const [kept, remaining] of [[[], []], [[6], [6]]]) {
+    await mitKontakten(async () => {
+      contacts.state.selected = new Set([5, 6]);
+      let opts = null;
+      const requests = [];
+      await mit({
+        delete: async (/** @type {string} */ path, /** @type {any} */ options) => {
+          requests.push([path, JSON.parse(options.body).ids]);
+          return { data: { deleted: 2 - kept.length, kept } };
+        },
+      }, async () => {
+        globalThis.__undoStub = (o) => { opts = o; };
+        try { await contacts.deleteSelected(); } finally { delete globalThis.__undoStub; }
+        try { await opts.commit({ keepalive: false }); } catch (e) { opts.restore(e); }
+      });
+      assert.deepEqual(toasts, [], `kept ${JSON.stringify(kept)}`);
+      assert.deepEqual(requests, [['/contacts', [5, 6]]], 'genau eine Anfrage fuer beide');
+      assert.deepEqual(contacts.state.contacts.map((c) => c.id), remaining);
     });
-    assert.deepEqual(toasts, []);
-    assert.deepEqual(deleted, ['/contacts/6']);
-    assert.deepEqual(contacts.state.contacts.map((c) => c.id), []);
-  });
+  }
+});
+
+test('Kontakte: vCard-Import - die Happen bleiben unter dem kleinsten Body-Limit, auch mit langen Notizen (#2906)', async () => {
+  // MAX_UPLOAD_MB=1 gibt express.json 2 MiB. 200 Kontakte mit 5000 CJK-Zeichen
+  // Notiz waeren als ein Happen rund 3 MB und bekaemen alle 413.
+  const list = Array.from({ length: 200 }, (_, i) => ({ name: `Probe ${i}`, notes: '\u6f22'.repeat(5000) }));
+  /** @type {[string, number, number][]} */
+  const bodies = [];
+  await mitKontakten(() => mit({
+    post: (/** @type {string} */ path, /** @type {any} */ body) => {
+      bodies.push([path, body.contacts.length, new TextEncoder().encode(JSON.stringify(body)).length]);
+      return { data: { created: body.contacts.map((/** @type {any} */ c, /** @type {number} */ i) => ({ id: 1000 + bodies.length * 1000 + i, name: c.name })), failed: [] } };
+    },
+  }, () => contacts.importParsedContacts(list)));
+  assert.ok(bodies.length > 1, `mehr als ein Happen (${JSON.stringify(bodies)})`);
+  assert.ok(bodies.every(([path, , bytes]) => path === '/contacts/import' && bytes <= contacts.CONTACT_IMPORT_BYTES), JSON.stringify(bodies));
+  assert.ok(contacts.CONTACT_IMPORT_BYTES <= 2 * 1024 * 1024, 'Grenze unter dem kleinsten Body-Limit');
+  assert.equal(bodies.reduce((n, [, count]) => n + count, 0), 200, 'jeder Kontakt reist genau einmal');
+  assert.equal(toasts.some(([, art]) => art === 'danger' || art === 'warning'), false, JSON.stringify(toasts));
 });
 
 // --- Geburtstage -----------------------------------------------------------
@@ -657,7 +684,7 @@ test('Geburtstage: die Kontakte zum Import laden nicht - der Satz der Stelle ode
   for (const [err, expected] of [
     [fehler(500), 'common.errorServer'],
     [fehler(400), 'common.errorGeneric'],
-    [fehler(403, 'cross_module_access'), 'common.errorNoPermission'],
+    [fehler(403, 'cross_module_access'), 'common.errorCrossModuleAccess'],
   ]) {
     await mitGeburtstagen(() => mit({ get: () => { throw err; } }, () => birthdays.openImportModal()));
     assert.deepEqual(toasts, [[expected, 'danger']], `${err.status}`);
@@ -731,6 +758,29 @@ test('Kontakte: speichern - ein verschwundener Kontakt schliesst das Formular un
   }
 });
 
+// #2773: das Datum eines verknuepften Geburtstags pflegt das Modul Geburtstage.
+// Speichern schickt dann kein `birthday`; ein leeres Feld haette sonst das
+// gespeicherte Datum (null) geschrieben, ein vorbelegtes ein zweites angelegt.
+test('#2773: Kontakte speichern - mit verknuepftem Geburtstag ohne eigenes Datum geht kein birthday mit', async () => {
+  await mitKontakten(async () => {
+    /** @type {any} Kontakt 5 aus mitKontakten, verknuepft und ohne eigenes Datum */
+    const verknuepft = { id: 5, name: 'Ada', birthday: null, birthday_id: 4, birthday_link_date: '1985-11-02', birthday_link_year_unknown: 0 };
+    /** @type {any} */
+    const panel = formular({ '#cm-first-name': 'Ada', '#cm-last-name': 'Lovelace' });
+    /** @type {Record<string, unknown>[]} */
+    const bodies = [];
+    /** @param {string} _path @param {Record<string, unknown>} body */
+    const put = async (_path, body) => { bodies.push(body); return { data: verknuepft }; };
+    await mit({ put }, async () => {
+      contacts.buildContactForm({ mode: 'edit', contact: verknuepft }).wire(panel);
+      await panel.querySelector('#cm-save').handlers.click();
+    });
+    assert.equal(bodies.length, 1, 'genau ein PUT');
+    assert.ok(!('birthday' in bodies[0]), 'kein birthday im Body');
+    assert.ok(!('birthday_year_unknown' in bodies[0]), 'keine Jahresmarke im Body');
+  });
+});
+
 // #1909: das Formular schickt jede Nummer und E-Mail-Adresse als Eintrag
 // (phones, emails). Eine Adresse ohne @ oder eine zu lange Nummer
 // sagte bis dahin den allgemeinen Satz. Die Absage kommt hier vom ECHTEN
@@ -771,8 +821,8 @@ test('Kontakte: speichern - ein abgewiesener Eintrag der Mehrfachfelder sagt sei
 // Telefonzeile) und schickt sie, wie das Formular sie schickt, an den ECHTEN
 // Server: genau so lang geht durch, ein Zeichen mehr nennt dieselbe Zahl.
 test('Kontakte: die Telefonzeile des Formulars laesst genau so viele Zeichen zu, wie der Server fuer Einzelfeld und Liste annimmt', async () => {
-  const content = contacts.buildContactForm({ mode: 'create' }).content;
-  const tel = content.match(/<input type="tel"[^>]*>/)?.[0];
+  const content = markupOf(contacts.buildContactForm({ mode: 'create' }).content);
+  const tel = content.match(/<input\b[^>]*\btype="tel"[^>]*>/)?.[0];
   assert.ok(tel, 'die Telefonzeile steht im Formular');
   const max = Number(tel.match(/\smaxlength="(\d+)"/)?.[1]);
   assert.ok(Number.isInteger(max) && max > 0, `maxlength der Telefonzeile: ${tel}`);
@@ -883,7 +933,7 @@ test('Inventar (#2810): der Orts-Verwalter schickt Reihenfolgen als Zahlen, der 
 // Kommt die Antwort erst, nachdem der Nutzer den Dialog geschlossen und einen
 // anderen geoeffnet hat, darf das force-Schliessen nur den eigenen treffen. Ob
 // der Slot noch denselben Dialog haelt, entscheidet closeModal({ context }) in
-// components/modal.js (am echten Modul gemessen in test-modal-dead-time.js);
+// components/modal/ (am echten Modul gemessen in test-modal-dead-time.js);
 // hier zaehlt die Verdrahtung: jeder Erfolgsweg reicht den Kontext von VOR der
 // Anfrage hinein. Gefahren wird je Weg der echte Handler; die schreibende
 // Anfrage wechselt den Kontext.
@@ -935,7 +985,7 @@ test('#1997: Erfolg nach Dialogwechsel - Inventar, Kontakte und Geburtstage schl
     const schreibe = (verb) => (path) => {
       geschrieben.push(`${verb} ${path}`);
       kontext = 'ein-anderer-dialog';
-      return { data: { id: 7, name: 'Cleo', imported: 1 } };
+      return { data: { id: 7, name: 'Cleo', imported: 1, created: [{ id: 7, name: 'Cleo' }], failed: [] } };
     };
     globalThis.__modalContextId = () => kontext;
     try {

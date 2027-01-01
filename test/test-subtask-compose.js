@@ -14,13 +14,16 @@
  * ZWEI SEITEN, BEIDE GEMESSEN. Der Trap muss den Absende-Knopf des Formulars
  * nehmen, in dem das Feld steht, und die Eingabezeile muss einen solchen Knopf
  * fuehren - eine Seite allein laesst den Fehler stehen. Der Trap laeuft hier
- * als ECHTE Funktion aus modal.js (`__test.trapFocus`) gegen Attrappen, die
+ * als ECHTE Funktion aus modal.js (`modal-internals.js`) gegen Attrappen, die
  * Eingabezeile kommt aus dem echten `openTaskDetail`.
  *
  * Ausfuehren: npm run test:subtask-compose
  */
+import { takesFakes } from './takes-fakes.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { parseHtml, select } from './fake-dom.js';
+import { markupOf } from './lit-markup.js';
 
 globalThis.HTMLElement = globalThis.HTMLElement ?? class {};
 globalThis.customElements = globalThis.customElements ?? { define() {}, get() {} };
@@ -38,8 +41,8 @@ globalThis.document.documentElement.classList = {
   toggle() {}, add() {}, remove() {}, contains() { return false; },
 };
 
-const { __test: modalTest } = await import('../public/components/modal.js');
-const { openTaskDetail } = await import('../public/components/task-detail.js');
+const { modalInternals } = takesFakes(await import('./modal-internals.js'));
+const { openTaskDetail } = await import('./task-detail-internals.js');
 
 // --------------------------------------------------------
 // Der Trap: Enter gehoert dem Formular des Feldes
@@ -95,7 +98,7 @@ function enterIn(panel, field) {
 }
 
 test('Enter in einem Feld mit eigenem Formular klickt DESSEN Absende-Knopf, nicht den ersten des Panels', () => {
-  assert.equal(typeof modalTest.trapFocus, 'function', 'modal.js gibt den Trap nicht mehr fuer Tests heraus');
+  assert.equal(typeof modalInternals.trapFocus, 'function', 'modal/focus-trap.ts hat den Trap nicht mehr');
   // Dokumentreihenfolge des Aufgabenblatts, hier bewusst UMGEKEHRT gestellt:
   // "Kommentieren" steht vorn, damit die Reihenfolge den Fehler nicht verdeckt.
   const kommentarForm = formular();
@@ -103,7 +106,7 @@ test('Enter in einem Feld mit eigenem Formular klickt DESSEN Absende-Knopf, nich
   const kommentieren = knopf('Kommentieren', { form: kommentarForm, imFormular: true });
   const hinzufuegen = knopf('Hinzufuegen', { form: zeile, imFormular: true });
   const panel = panelMit(kommentieren, hinzufuegen);
-  modalTest.trapFocus(panel, 'none');
+  modalInternals.trapFocus(panel, 'none');
 
   enterIn(panel, feld(zeile));
 
@@ -118,7 +121,7 @@ test('ein Formular OHNE eigenen Absende-Knopf faellt weiter auf den des Panels (
   // aus dem Formular, speicherte Enter dort nichts mehr.
   const speichern = knopf('Speichern');
   const panel = panelMit(speichern);
-  modalTest.trapFocus(panel, 'none');
+  modalInternals.trapFocus(panel, 'none');
 
   assert.equal(enterIn(panel, feld(formular())), true);
   assert.equal(speichern.clicks, 1, 'Feld in einem Formular ohne eigenen Knopf');
@@ -135,7 +138,7 @@ test('ein gesperrter Absende-Knopf des eigenen Formulars loest nichts aus - auch
   const hinzufuegen = knopf('Hinzufuegen', { form: zeile, imFormular: true });
   hinzufuegen.disabled = true;
   const panel = panelMit(kommentieren, hinzufuegen);
-  modalTest.trapFocus(panel, 'none');
+  modalInternals.trapFocus(panel, 'none');
 
   enterIn(panel, feld(zeile));
   assert.equal(kommentieren.clicks, 0);
@@ -155,7 +158,7 @@ test('im Bearbeiten-Formular trifft Enter Speichern, nicht einen Knopf der verst
   const kommentieren = knopf('Kommentieren', { form: formular(), imFormular: true, versteckt: true });
   const speichern = knopf('Speichern', { form: bearbeiten });
   const panel = panelMit(hinzufuegen, kommentieren, speichern);
-  modalTest.trapFocus(panel, 'none');
+  modalInternals.trapFocus(panel, 'none');
 
   assert.equal(enterIn(panel, feld(bearbeiten)), true, 'Enter wurde nicht als Absenden behandelt');
   assert.equal(hinzufuegen.clicks, 0, 'Enter im Titelfeld hat den versteckten "Hinzufuegen"-Knopf der Leseansicht ausgeloest');
@@ -171,14 +174,14 @@ test('der Rueckfall nimmt weder versteckte Knoepfe noch die eines FREMDEN Formul
   const versteckt = knopf('Alt', { versteckt: true });
   const speichern = knopf('Speichern');
   const panel = panelMit(versteckt, fremd, speichern);
-  modalTest.trapFocus(panel, 'none');
+  modalInternals.trapFocus(panel, 'none');
 
   assert.equal(enterIn(panel, feld(formular())), true);
   assert.deepEqual([versteckt.clicks, fremd.clicks, speichern.clicks], [0, 0, 1]);
 
   // Und wenn NUR Verstecktes da ist, passiert nichts - Enter bleibt beim Browser.
   const leer = panelMit(knopf('Alt', { versteckt: true }));
-  modalTest.trapFocus(leer, 'none');
+  modalInternals.trapFocus(leer, 'none');
   assert.equal(enterIn(leer, feld(formular())), false, 'ein versteckter Knopf darf Enter nicht verschlucken');
 });
 
@@ -201,33 +204,33 @@ function eingabezeile() {
   assert.ok(gesehen, 'die Leseansicht wurde gar nicht geoeffnet');
   const section = gesehen.sections.find((s) => s?.label === 'tasks.subtasksLabel');
   assert.ok(section?.node, 'die Leseansicht fuehrt keinen Teilaufgaben-Abschnitt');
-  const form = section.node.childNodes.find((n) => n.tagName === 'form');
+  const form = section.node.children.find((n) => n.localName === 'form');
   assert.ok(form, 'die Eingabezeile ist kein <form> mehr');
   return form;
 }
 
 test('die Eingabezeile fuehrt neben dem Feld einen beschrifteten Absende-Knopf', () => {
   const form = eingabezeile();
-  const input = form.childNodes.find((n) => n.tagName === 'input');
+  const input = form.children.find((n) => n.localName === 'input');
   assert.ok(input, 'das Feld fehlt');
 
-  const submit = form.childNodes.find((n) => n.tagName === 'button' && n.type === 'submit');
+  const submit = form.children.find((n) => n.localName === 'button' && n.type === 'submit');
   assert.ok(submit,
     'die Eingabezeile hat keinen button[type="submit"] - ohne ihn gibt es auf dem Telefon keinen sichtbaren Weg, '
     + 'die Teilaufgabe anzulegen, und der Focus-Trap des Blatts findet nur fremde Knoepfe');
   assert.equal(submit.textContent, 'common.add', 'der Knopf traegt seinen Namen als sichtbaren Text aus t()');
-  assert.ok(form.childNodes.indexOf(input) < form.childNodes.indexOf(submit), 'der Knopf steht hinter dem Feld');
+  assert.ok(form.children.indexOf(input) < form.children.indexOf(submit), 'der Knopf steht hinter dem Feld');
 });
 
 // --------------------------------------------------------
 // R24 (Critique G2-Aufgaben-P2-2 / P3-2): Werte, Kommentar, Teilaufgaben
 // --------------------------------------------------------
 
-const { readFile } = await import('node:fs/promises');
-const { eachRule } = await import('./css-rules.js');
-const tasksCss = await readFile(new URL('../public/styles/tasks.css', import.meta.url), 'utf8');
-const detailCss = await readFile(new URL('../public/styles/detail-view.css', import.meta.url), 'utf8');
-const regel = (css, selector) => [...eachRule(css)].find((r) => r.selector.trim() === selector && !r.at.length);
+const { sheet, elementOf, token, DESKTOP } = await import('./css-cascade.js');
+/** Was am Element in der Desktop-Umgebung gilt. */
+const gilt = (/** @type {string} */ blatt, /** @type {any} */ el, /** @type {string} */ prop, opts = {}) => sheet(blatt).value(el, prop, { env: DESKTOP, ...opts });
+/** Ein Knoten der Leseansicht als Markup mit seinen echten Klassen, fuer die Kaskade. */
+const klassen = (/** @type {any} */ n) => String(n?.className ?? '');
 
 /** Die Abschnitte der echten Leseansicht. */
 function leseansicht(task) {
@@ -256,58 +259,82 @@ test('R24: die Prioritaet ist in der Leseansicht ein Wert wie Status und Kategor
   assert.ok(prio?.node, 'die Zeile Prioritaet fehlt');
   assert.equal(prio.node.className, 'detail-priority', 'das 13px-Etikett `.priority-badge` stand zwischen Werten in Body 17');
   assert.ok(knoten(prio.node, (n) => /priority-dot--high/.test(n.className ?? '')), 'die Rangmarke bleibt');
-  const r = regel(tasksCss, '.detail-priority');
-  assert.ok(r, '.detail-priority hat keine Regel');
-  assert.doesNotMatch(r.body, /font-size|color:/, 'Groesse und Farbe erbt der Wert (`.detail-row__value`)');
+  // Groesse und Farbe erbt der Wert (`.detail-row__value`): am Etikett selbst gewinnt keine Deklaration.
+  const el = elementOf(`<div class="detail-row__value"><span class="${klassen(prio.node)}"></span></div>`, '.detail-priority');
+  assert.equal(gilt('tasks.css', el, 'display'), 'inline-flex', 'die Regel des Werts trifft');
+  for (const prop of ['font-size', 'color', 'font', 'background-color']) {
+    assert.equal(gilt('tasks.css', el, prop), null, `${prop} kommt vom Wert, nicht vom Etikett`);
+  }
 });
 
 test('R24: der Kommentar ist EINE Zeile mit dem Senden-Pfeil im Feld, ohne Ziehgriff', () => {
   const sec = leseansicht({}).find((s) => s?.label === 'tasks.commentsLabel');
-  const form = knoten(sec.node, (n) => n.tagName === 'form');
+  const form = knoten(sec.node, (n) => n.localName === 'form');
   assert.ok(form, 'das Kommentarformular fehlt');
   const box = knoten(form, (n) => n.className === 'task-comments__field');
-  const feld = knoten(box, (n) => n.tagName === 'textarea');
-  const senden = knoten(box, (n) => n.tagName === 'button');
-  assert.equal(feld?.rows, 1, 'einzeilig, waechst beim Tippen');
+  const feld = knoten(box, (n) => n.localName === 'textarea');
+  const senden = knoten(box, (n) => n.localName === 'button');
+  assert.equal(feld?.getAttribute('rows'), '1', 'einzeilig, waechst beim Tippen');
   assert.ok(senden, 'der Senden-Knopf steht IM Feldtraeger, nicht in einer eigenen Zeile darunter');
   assert.equal(senden.type, 'submit');
   assert.equal(senden.getAttribute('aria-label'), 'tasks.commentSubmit', 'der Pfeil traegt seinen Namen');
-  assert.deepEqual(form.childNodes.filter((n) => n.tagName === 'button'), [], 'kein zweiter Knopf neben dem Feld');
-  const input = regel(tasksCss, 'textarea.task-comment__input');
-  assert.match(input?.body ?? '', /resize:\s*none/, 'kein nativer Ziehgriff (er schlug `textarea.input` in layout.css)');
-  assert.match(input.body, /field-sizing:\s*content/);
-  const pfeil = regel(tasksCss, '.task-comments__send');
-  assert.match(pfeil?.body ?? '', /position:\s*absolute/);
-  assert.match(pfeil.body, /inset-inline-end:\s*0/);
+  assert.deepEqual(form.children.filter((n) => n.localName === 'button'), [], 'kein zweiter Knopf neben dem Feld');
+  // Das Feld, wie die Leseansicht es zeichnet (Tag und Klassen aus dem echten Knoten).
+  const baum = `<form><div class="${klassen(box)}"><textarea class="${klassen(feld)}"></textarea><button class="${klassen(senden)}"></button></div></form>`;
+  const textfeld = elementOf(baum, 'textarea');
+  assert.equal(gilt('tasks.css', textfeld, 'resize'), 'none', 'kein nativer Ziehgriff (er schlug `textarea.input` in layout.css)');
+  assert.equal(gilt('tasks.css', textfeld, 'field-sizing'), 'content');
+  const pfeil = elementOf(baum, 'button');
+  assert.equal(gilt('tasks.css', pfeil, 'position'), 'absolute');
+  assert.match(gilt('tasks.css', pfeil, 'inset-inline-end') ?? '', /^0(px)?$/);
 });
 
 test('R24: der Stand der Teilaufgaben steht als Knopf in der Metazeile, die Liste rueckt unter den Titel', async () => {
-  const { __test: tasks } = await import('../public/pages/tasks.js');
-  const html = tasks.renderTaskCard({
+  const { __test: tasks } = await import('../public/pages/tasks/index.ts');
+  const html = markupOf(tasks.renderTaskCard({
     id: 7, title: 'Tisch decken', status: 'open', visibility: 'all', created_by: 2,
     subtask_total: 2, subtask_done: 1, assigned_users: [],
     subtasks: [{ id: 8, title: 'Teller', status: 'done' }, { id: 9, title: 'Besteck', status: 'open' }],
-  });
-  const meta = /<div class="task-card__meta">([\s\S]*?)\n          <\/div>/.exec(html)?.[1] ?? '';
+  }));
+  // Die Metazeile aus dem gezeichneten Baum (markupOf laesst den Leerraum
+  // zwischen Tags weg, ein Muster auf ihre Einrueckung traefe nichts mehr).
+  const meta = select(parseHtml(html), '.task-card__meta')[0]?.innerHTML ?? '';
   assert.match(meta, /<button type="button" class="subtask-toggle" data-action="toggle-subtasks"[^>]*aria-expanded="false"/,
     'der Aufklapper steht IN der Metazeile');
   assert.match(meta, /<span>1\/2<\/span>/, 'mit dem Stand als Text');
   assert.doesNotMatch(html, /subtask-progress/, 'kein 26px-Balken mehr unter der Zeile');
-  const flaeche = regel(tasksCss, '.subtask-toggle::before');
-  assert.match(flaeche?.body ?? '', /inset-block:\s*calc\(50% - var\(--target-base\) \/ 2\)/, 'Trefferflaeche 44 hoch');
-  const metaRegel = regel(tasksCss, '.task-card__meta');
-  assert.match(metaRegel.body, /overflow-x:\s*clip/);
-  assert.doesNotMatch(metaRegel.body, /overflow:\s*hidden/, '`hidden` schnitt die Trefferflaeche auf die Textzeile');
-  const liste = regel(tasksCss, '.subtask-list');
-  assert.match(liste.body, /padding-inline:\s*var\(--task-title-inset\)/, 'die Ringe fluchten mit dem Titel');
+  const karte = parseHtml(html);
+  const toggle = elementOf(karte, '.task-card__meta .subtask-toggle');
+  assert.equal(gilt('tasks.css', toggle, 'inset-block', { pseudo: 'before' }),
+    `calc(50% - ${token('--target-base')} / 2)`, 'Trefferflaeche 44 hoch, mittig um die Textzeile');
+  const metaEl = elementOf(karte, '.task-card__meta');
+  assert.equal(gilt('tasks.css', metaEl, 'overflow-x'), 'clip');
+  for (const prop of ['overflow', 'overflow-y']) {
+    assert.notEqual(gilt('tasks.css', metaEl, prop), 'hidden', '`hidden` schnitt die Trefferflaeche auf die Textzeile');
+  }
+  const liste = elementOf(karte, '.subtask-list');
+  const einzug = gilt('tasks.css', liste, '--task-title-inset');
+  assert.ok(einzug, 'die Liste kennt den Titeleinzug');
+  assert.equal(gilt('tasks.css', liste, 'padding-inline-start'), einzug, 'die Ringe fluchten mit dem Titel');
 });
 
-test('R24: "Teilaufgabe hinzufuegen" ist eine ruhige Zeile, keine gestrichelte Kapsel - in der Liste wie im Detail', () => {
-  for (const [css, sel] of [[tasksCss, '.subtask-item__add'], [detailCss, '.detail-subtask--add']]) {
-    const r = regel(css, sel);
-    assert.ok(r, `${sel} hat keine Regel`);
-    assert.doesNotMatch(r.body, /dashed/, `${sel}: die einzige gestrichelte Kapsel der App`);
-    assert.doesNotMatch(r.body, /radius-full/, `${sel}: keine Kapsel`);
+test('R24: "Teilaufgabe hinzufuegen" ist eine ruhige Zeile, keine gestrichelte Kapsel - in der Liste wie im Detail', async () => {
+  const { __test: tasks } = await import('../public/pages/tasks/index.ts');
+  const inListe = elementOf(markupOf(tasks.renderTaskCard({
+    id: 7, title: 'Tisch decken', status: 'open', visibility: 'all', created_by: 2,
+    subtask_total: 1, subtask_done: 0, assigned_users: [], subtasks: [{ id: 8, title: 'Teller', status: 'open' }],
+  })), '.subtask-item__add');
+  const sec = leseansicht({ subtasks: [{ id: 8, title: 'Teller', status: 'open' }] }).find((/** @type {any} */ x) => knoten(x?.node, (/** @type {any} */ n) => /detail-subtask--add/.test(klassen(n))));
+  const imDetail = elementOf(`<button class="${klassen(knoten(sec?.node, (/** @type {any} */ n) => /detail-subtask--add/.test(klassen(n))))}"></button>`, '.detail-subtask--add');
+  const rund = token('--radius-full');
+  for (const [blatt, el, name] of /** @type {const} */ ([['tasks.css', inListe, 'Liste'], ['detail-view.css', imDetail, 'Detail']])) {
+    assert.ok(gilt(blatt, el, 'color'), `${name}: die Regel der Zeile trifft`);
+    for (const seite of ['top', 'right', 'bottom', 'left']) {
+      assert.notEqual(gilt(blatt, el, `border-${seite}-style`), 'dashed', `${name}: die einzige gestrichelte Kapsel der App`);
+    }
+    for (const ecke of ['border-radius', 'border-top-left-radius']) {
+      assert.notEqual(gilt(blatt, el, ecke), rund, `${name}: keine Kapsel`);
+    }
   }
 });
 
@@ -318,7 +345,8 @@ test('R24: "Teilaufgabe hinzufuegen" ist eine ruhige Zeile, keine gestrichelte K
  * allen 27 Sprachen 92-225px. Der Guard zaehlt Zeichen als Naeherung - die
  * Breite haengt an der Schrift, die Zahl an der Fassung. */
 test('R24 S13: der Kommentar-Hinweis passt am Telefon in jeder Sprache in die Zeile', async () => {
-  const { readFileSync, readdirSync } = await import('node:fs');
+  const { readdirSync } = await import('node:fs');
+  const { readFileSync } = await import('./read-source.js');
   const dir = new URL('../public/locales/', import.meta.url);
   const zuLang = [];
   for (const file of readdirSync(dir).filter((f) => f.endsWith('.json'))) {
@@ -329,44 +357,5 @@ test('R24 S13: der Kommentar-Hinweis passt am Telefon in jeder Sprache in die Ze
   assert.deepEqual(zuLang, [], 'laenger als 30 Zeichen laeuft am Telefon in die Ellipse');
 });
 
-/* Codex an #2364: Cmd/Strg+Enter ruft `requestSubmit()` - der gesperrte
- * Senden-Pfeil haelt das nicht auf. Ein zweiter Druck (oder die
- * Tastenwiederholung), waehrend der erste Kommentar noch speichert, schickte
- * denselben Kommentar noch einmal, samt Erwaehnungs-Mitteilungen. */
-test('R24: ein zweites Cmd+Enter, waehrend der Kommentar speichert, schickt ihn nicht noch einmal', async () => {
-  const { MiniElement } = await import('./mini-dom.js');
-  const vorher = MiniElement.prototype.addEventListener;
-  MiniElement.prototype.addEventListener = function (typ, handler) {
-    this.listener = typ;
-    ((this.handlers ??= {})[typ] ??= []).push(handler);
-  };
-  const posts = [];
-  let fertig;
-  const zuvor = globalThis.__apiStub;
-  globalThis.__apiStub = {
-    get: async () => ({ data: [] }),
-    post: (path, body) => { posts.push([path, body]); return new Promise((r) => { fertig = r; }); },
-  };
-  try {
-    const sec = leseansicht({}).find((s) => s?.label === 'tasks.commentsLabel');
-    const form = knoten(sec.node, (n) => n.tagName === 'form');
-    const feld = knoten(form, (n) => n.tagName === 'textarea');
-    form.requestSubmit = () => form.handlers.submit.forEach((h) => h({ preventDefault() {} }));
-    feld.value = 'Bin dabei @Alex';
-    const cmdEnter = () => feld.handlers.keydown.forEach((h) => h({ key: 'Enter', metaKey: true, isComposing: false, keyCode: 13, preventDefault() {} }));
-    cmdEnter();
-    cmdEnter();
-    cmdEnter();
-    await new Promise((r) => setImmediate(r));
-    assert.equal(posts.length, 1, 'jeder Druck schickte denselben Kommentar noch einmal');
-    fertig({ data: {} });
-    for (let i = 0; i < 4; i += 1) await new Promise((r) => setImmediate(r));
-    feld.value = 'Zweiter';
-    cmdEnter();
-    await new Promise((r) => setImmediate(r));
-    assert.equal(posts.length, 2, 'nach dem Speichern geht der naechste Kommentar wieder');
-  } finally {
-    MiniElement.prototype.addEventListener = vorher;
-    globalThis.__apiStub = zuvor;
-  }
-});
+// Ein zweites Cmd/Strg+Enter, waehrend der Kommentar speichert, schickt ihn nicht noch einmal
+// (Codex an #2364): test:task-detail-browser.

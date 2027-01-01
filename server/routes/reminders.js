@@ -7,9 +7,10 @@
 import { createLogger } from '../logger.js';
 import express from 'express';
 import * as db from '../db.js';
+import { withTx } from '../db/tx.ts';
 import * as v from '../api/formats.ts';
 import { validateRequest } from '../api/validate-request.ts';
-import { syncAllBirthdayReminders } from '../services/birthdays.js';
+import { syncAllBirthdayReminders, withYearlyDayCounts } from '../services/birthdays.js';
 import { fanOutEventReminders, eventAuthorId } from '../services/event-reminder-fanout.js';
 import {
   deniedModules,
@@ -20,7 +21,7 @@ import {
 import { tokenAllows } from '../scopes.js';
 import { ORIGIN_MODULE, withoutSwitchedOffModules } from '../services/reminder-origins.js';
 import { withoutGoneEvents } from '../services/reminder-deleted-occurrence.js';
-import { remindAtCompareKey, remindAtUtcSql } from '../utils/reminder-schedule.js';
+import { openTaskReminderSql, remindAtCompareKey, remindAtUtcSql } from '../utils/reminder-schedule.js';
 import { moveNoticeFields } from '../services/shopping-move-notices.js';
 import { sqlInList } from '../utils/sql-in-list.ts';
 
@@ -29,7 +30,7 @@ const router = express.Router();
 
 // Exportiert fuer den Guard in test/test-disabled-module-reminders.js: jeder
 // Wert muss in ORIGIN_MODULE stehen, sonst faellt er still aus `/pending`.
-export const VALID_ENTITY_TYPES = ['task', 'event', 'subscription', 'inventory_item', 'inventory_tracked_date', 'pantry_item', 'cycle_period', 'cycle_log_nudge', 'schedule_entry', 'schedule_extra_entry', 'waste_pickup', 'document_expiry', 'health_prevention_due', 'fasting_goal', 'fasting_next_start', 'shopping_move_returned'];
+export const VALID_ENTITY_TYPES = ['task', 'event', 'subscription', 'inventory_item', 'inventory_tracked_date', 'pantry_item', 'cycle_period', 'cycle_log_nudge', 'schedule_entry', 'schedule_extra_entry', 'waste_pickup', 'document_expiry', 'health_prevention_due', 'fasting_goal', 'fasting_next_start', 'shopping_move_returned', 'meal'];
 
 /**
  * Nach jedem Schreibvorgang an den Erinnerungen eines Termins: die Zugewiesenen
@@ -203,17 +204,14 @@ const MAX_REMINDERS_PER_ENTITY = 5;
 // `remind_at` als Zeitpunkt, nie als Text der Spalte (#1364).
 const REMIND_AT_KEY = remindAtUtcSql('r.remind_at');
 
-// Eine lokal geplante Benachrichtigung feuert, auch wenn niemand mehr nachfragt.
-// Wer eine Aufgabe erledigt oder ablegt, soll vom Telefon nichts mehr dazu hoeren.
-// Uebersprungen, nicht geloescht: Wiederoeffnen bringt die Erinnerung zurueck.
+// Eine erledigte oder abgelegte Aufgabe erinnert nicht mehr: nicht im Toast und in
+// der Glocke (`/pending`), nicht in der lokal geplanten Benachrichtigung, die auch
+// feuert, wenn niemand mehr nachfragt (`/upcoming`), und nicht in der Zustellung.
+// Uebersprungen, nicht geloescht: wird die Aufgabe VOR der Faelligkeit wieder
+// geoeffnet, kommt die Erinnerung zurueck. Eine, die faellig wurde, waehrend die
+// Aufgabe zu war, gilt als verpasst (services/notifications.js raeumt sie ab).
 const OPEN_TASK_REMINDER_SQL = `
-      AND (
-        r.entity_type != 'task'
-        OR EXISTS (
-          SELECT 1 FROM tasks
-          WHERE id = r.entity_id AND status != 'done' AND archived_at IS NULL
-        )
-      )`;
+      AND ${openTaskReminderSql('r')}`;
 
 /**
  * Die Erinnerungen des Aufrufers in einem Zeitraum: EINE Abfrage fuer `/pending`
@@ -231,13 +229,11 @@ const OPEN_TASK_REMINDER_SQL = `
  * @param {Set<string>|null} [query.types]  Herkuenfte einengen, nie erweitern
  * @param {string} [query.columns]  Weitere Spalten, mit fuehrendem Komma
  * @param {string} [query.orderBy]  Sortierung als SQL - nie Nutzereingabe
- * @param {boolean} [query.openTasksOnly]  Erledigte und abgelegte Aufgaben auslassen
  * @param {number} [query.limit]
  * @returns {object[]}
  */
 function callerReminders(req, {
   window, types = null, columns = '', orderBy = 'r.remind_at ASC', limit = Infinity,
-  openTasksOnly = false,
 }) {
   if (asksHouseholdAudience(req.query)) return [];
   const userId = req.authUserId || req.session.userId;
@@ -283,6 +279,7 @@ function callerReminders(req, {
           LEFT JOIN health_prevention_types t ON t.id = pr.type_id
           WHERE pr.id = r.entity_id
         )
+        WHEN 'meal' THEN (SELECT title FROM meals WHERE id = r.entity_id)
       END AS entity_title,
       -- Unterscheidet die eigene Perioden-Erinnerung von einer an eine
       -- Partnerperson weitergereichten (gleicher entity_type 'cycle_period',
@@ -335,7 +332,11 @@ function callerReminders(req, {
         r.entity_type != 'event'
         OR EXISTS (SELECT 1 FROM calendar_events WHERE id = r.entity_id)
       )
-      ${openTasksOnly ? OPEN_TASK_REMINDER_SQL : ''}
+      AND (
+        r.entity_type != 'meal'
+        OR EXISTS (SELECT 1 FROM meals WHERE id = r.entity_id)
+      )
+      ${OPEN_TASK_REMINDER_SQL}
     ORDER BY ${orderBy}
   `).all(userId, ...window.params, originList.param);
 
@@ -351,6 +352,7 @@ function callerReminders(req, {
     db.get(),
     withoutSwitchedOffModules(db.get(), found),
   ).slice(0, limit);
+  withYearlyDayCounts(db.get(), rows);
 
   // Nur für die tatsächlichen Partner-Zeilen geholt (rar) - siehe Kommentar
   // an cycle_anchor_kind oben. Bleibt bei jeder anderen Zeile `undefined`
@@ -373,6 +375,10 @@ function callerReminders(req, {
         row.move_notice = notice;
         if (notice.back_list_id) row.target_url = `/shopping?list=${notice.back_list_id}`;
       }
+    }
+    if (row.entity_type === 'meal') {
+      const meal = db.get().prepare('SELECT date FROM meals WHERE id = ?').get(row.entity_id);
+      row.target_url = `/meals?open=${row.entity_id}&date=${meal.date}`;
     }
     if (row.entity_type === 'health_prevention_due' && row.assigned_from != null) {
       row.prevention_subject_name = db.get().prepare(`
@@ -482,7 +488,6 @@ router.get('/upcoming', validateRequest(), (req, res) => {
       columns: `, substr(${REMIND_AT_KEY}, 1, 19) || 'Z' AS fires_at`,
       orderBy: `${REMIND_AT_KEY} ASC, r.id ASC`,
       limit: UPCOMING_MAX_ROWS,
-      openTasksOnly: true,
     }),
   });
 });
@@ -556,16 +561,18 @@ router.get('/', validateRequest(), (req, res) => {
 // --------------------------------------------------------
 router.post('/', validateRequest(), (req, res) => {
   const userId = req.authUserId || req.session.userId;
-  const { entity_type, entity_id, remind_at } = req.body;
+  const { entity_type, entity_id, remind_at, note } = req.body;
   // `remind_at` ist naiv-UTC. Ein `Z` oder Offset wird dorthin umgerechnet
   // und der GEPRUEFTE Wert gespeichert (#1364): roh gespeichert verglich der
   // Scheduler `18:00:00+02:00` als Text gegen die UTC-Zeit und meldete sich
   // zwei Stunden zu spaet.
   const vRemindAt = v.datetime(remind_at, 'remind_at', true, { to: 'utc' });
+  const vNote     = v.str(note, 'note', { max: v.MAX_TITLE, required: false });
 
   const errors = v.collectErrors([
     v.id(entity_id,          'entity_id'),
     vRemindAt,
+    vNote,
   ]);
 
   // `entity_type` ist laut Schema Pflicht und einer der Typen aus
@@ -595,9 +602,9 @@ router.post('/', validateRequest(), (req, res) => {
   `).run(entity_type, entityId, userId);
 
   const result = db.get().prepare(`
-    INSERT INTO reminders (entity_type, entity_id, remind_at, created_by)
-    VALUES (?, ?, ?, ?)
-  `).run(entity_type, entityId, vRemindAt.value, userId);
+    INSERT INTO reminders (entity_type, entity_id, remind_at, created_by, note)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(entity_type, entityId, vRemindAt.value, userId, entity_type === 'meal' ? vNote.value : null);
 
   syncEventFanout(entity_type, entityId, userId);
 
@@ -608,7 +615,10 @@ router.post('/', validateRequest(), (req, res) => {
 // --------------------------------------------------------
 // PUT /api/v1/reminders?entity_type=event&entity_id=5
 // Ersetzt die komplette Erinnerungs-Menge einer Entität (#436).
-// Body: { remind_ats: string[] } (dedupliziert, max. MAX_REMINDERS_PER_ENTITY)
+// Body: { remind_ats: string[], already_sent?: string[] } (dedupliziert, max.
+// MAX_REMINDERS_PER_ENTITY). `already_sent` nennt Zeitpunkte aus `remind_ats`,
+// die schon gemeldet waren: die NEU geschriebene Zeile bekommt dafuer
+// `pushed_at` und meldet sich nicht noch einmal (#2705, „Rueckgaengig").
 // Response: { data: Reminder[] }
 // --------------------------------------------------------
 router.put('/', validateRequest(), (req, res) => {
@@ -650,13 +660,27 @@ router.put('/', validateRequest(), (req, res) => {
     return res.status(400).json({ error: `At most ${MAX_REMINDERS_PER_ENTITY} reminders per entity.`, code: 400 });
   }
 
+  // NEU GESCHRIEBEN HEISST NICHT NEU GEMELDET (#2705). Wer eine Erinnerung
+  // zurueckholt, die schon gegangen war (die Loeschung durch den Trigger beim
+  // Entfernen der Faelligkeit nimmt sie samt `pushed_at` mit), sagt es hier;
+  // sonst meldete der naechste Lauf eine vergangene Zeit ein zweites Mal. Es
+  // wirkt nur auf die eigenen Zeilen dieser Menge und nur in Richtung Ruhe.
+  // Eine Liste von Zeitpunkten, laut Schema optional.
+  const sentChecked = (req.body.already_sent ?? [])
+    .map((/** @type {unknown} */ value, /** @type {number} */ i) => v.datetime(value, `already_sent[${i}]`, true, { to: 'utc' }));
+  const sentErrors = v.collectErrors(sentChecked);
+  if (sentErrors.length) {
+    return res.status(400).json({ error: sentErrors.join(' '), code: 400 });
+  }
+  const sentSet = new Set(sentChecked.map((/** @type {{value?: unknown}} */ result) => result.value));
+
   // Ersetzen heisst nicht Neuanlegen: eine eigene Zeile, deren Zeitpunkt in
   // der neuen Menge wieder vorkommt, bleibt samt ID, `dismissed` und
   // `pushed_at` stehen. Vorher wurde alles geloescht und neu geschrieben,
   // und eine gelesene, vergangene Erinnerung meldete sich nach jedem
   // Speichern derselben Menge erneut. Geerbte Zeilen (`assigned_from`)
   // weichen wie bisher der eigenen Menge.
-  const replace = db.get().transaction((values) => {
+  const replace = (values) => withTx(db.get(), () => {
     const existing = db.get().prepare(`
       SELECT id, remind_at, assigned_from FROM reminders
       WHERE entity_type = ? AND entity_id = ? AND created_by = ?
@@ -673,11 +697,14 @@ router.put('/', validateRequest(), (req, res) => {
     }
 
     const insert = db.get().prepare(`
-      INSERT INTO reminders (entity_type, entity_id, remind_at, created_by)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO reminders (entity_type, entity_id, remind_at, created_by, pushed_at)
+      VALUES (?, ?, ?, ?, ?)
     `);
+    const sentAt = new Date().toISOString();
     for (const remindAt of values) {
-      if (!kept.has(remindAt)) insert.run(entityType, entityId, remindAt, userId);
+      if (!kept.has(remindAt)) {
+        insert.run(entityType, entityId, remindAt, userId, sentSet.has(remindAt) ? sentAt : null);
+      }
     }
   });
   replace(unique);

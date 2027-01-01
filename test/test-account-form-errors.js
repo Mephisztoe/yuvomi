@@ -8,7 +8,8 @@
  *           (`required`/`minlength` ohne `novalidate`).
  *        3. Das SMTP-Blatt speicherte Port 99999 und den Absender "keine-mail"
  *           und zeigte den englischen Text von nodemailer.
- *        Gemessen werden die reinen Regeln (als Programm) und ihre Verdrahtung.
+ *        Gemessen werden die reinen Regeln (als Programm); die Blaetter selbst fahren
+ *        test:settings-account-browser und test:settings-admin-sheets-browser.
  * Ausfuehren: npm run test:account-form-errors
  */
 import test from 'node:test';
@@ -21,12 +22,12 @@ globalThis.localStorage = globalThis.localStorage ?? { getItem: () => null, setI
 const { installMiniDom } = await import('./mini-dom.js');
 installMiniDom();
 
-const { __test: account } = await import('../public/settings/pages/personal-account.js');
-const { __test: smtp } = await import('../public/settings/pages/admin-email.js');
-const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-const accountSrc = read('../public/settings/pages/personal-account.js');
-const smtpSrc = read('../public/settings/pages/admin-email.js');
-const de = JSON.parse(read('../public/locales/de.json'));
+const account = {
+  ...await import('../public/settings/pages/personal-account/password.ts'),
+  ...await import('../public/settings/pages/personal-account/profile.ts'),
+};
+const { __test: smtp } = await import('../public/settings/pages/admin-email.ts');
+const de = JSON.parse(readFileSync(new URL('../public/locales/de.json', import.meta.url), 'utf8'));
 const keyIn = (key) => key.split('.').reduce((node, part) => node?.[part], de);
 
 test('Passwort: alle Probleme zugleich, je am richtigen Feld', () => {
@@ -45,29 +46,13 @@ test('Passwort: nur wrong_password gehoert ans Feld, nichts anderes wird dort be
   assert.equal(account.passwordRefusalKey({ status: 400, data: { reason: 'wrong_password' } }), 'settings.currentPasswordWrong');
   assert.equal(account.passwordRefusalKey({ status: 400, data: {} }), null);
   assert.equal(account.passwordRefusalKey({ status: 429 }), null);
-  const handler = accountSrc.slice(accountSrc.indexOf("passwordForm?.addEventListener('submit'"));
-  const body = handler.slice(0, handler.indexOf('\n  });') + 6);
-  assert.doesNotMatch(body, /error\.message/, 'der Text des Servers stand englisch in der Karte');
-  assert.match(body, /reportFieldError\(currentInput, t\(atField\)\)/);
-  assert.match(body, /showError\(passwordError, errorSentence\(error\)\)/);
 });
 
-test('Konto-Blatt: keine Browser-Blasen - novalidate, Zeilen tragen den Feldfehler', () => {
-  for (const id of ['profile-form', 'password-form', 'two-factor-enable-form', 'two-factor-confirm-form']) {
-    assert.match(accountSrc, new RegExp(`<form id="${id}" class="[^"]*" novalidate>`), `${id} ohne novalidate zeigte native Blasen`);
-  }
-  for (const id of ['profile-display-name', 'profile-email', 'profile-birth-date', 'current-password', 'new-password', 'confirm-password']) {
-    // Ein Pflichtfeld traegt dazwischen den Stern (`labelExtra: REQUIRED_MARK`).
-    assert.match(accountSrc, new RegExp(`labelFor: '${id}',(?: labelExtra: REQUIRED_MARK,)? field: true`), `${id}: die Zeile traegt den Feldfehler`);
-  }
-  assert.match(accountSrc, /emailValue && !isEmailAddress\(emailValue\) && \[emailInput, t\('common\.emailInvalid'\)\]/);
+test('Konto: eine Adresse hat genau ein @ mit etwas davor und dahinter', () => {
   assert.ok(account.isEmailAddress('linda@example.org'));
   assert.ok(account.isEmailAddress('yuvomi@nas'));
   assert.equal(account.isEmailAddress('keine-mail'), false);
   assert.equal(account.isEmailAddress('a@b@c'), false);
-  assert.match(accountSrc, /if \(error\?\.data\?\.reason === 'email_in_use'\) reportFieldError\(emailInput, t\('common\.emailInUse'\)\)/);
-  const codeChecks = accountSrc.match(/reportFieldError\(input, t\('settings\.twoFactorCodeMissing'\)\)/g) ?? [];
-  assert.equal(codeChecks.length, 2, 'beide Code-Formulare melden den fehlenden Code am Feld');
 });
 
 test('SMTP: Port 1-65535 und ein Absender mit Adresse, gesperrte Felder bleiben ungeprueft', () => {
@@ -85,18 +70,48 @@ test('SMTP: Port 1-65535 und ein Absender mit Adresse, gesperrte Felder bleiben 
 });
 
 test('SMTP: der Test nennt den Fall in der Sprache der Seite, nie den Text von nodemailer', () => {
-  for (const reason of ['not_configured', 'auth', 'connection', 'tls', 'rejected']) {
+  for (const reason of ['not_configured', 'auth', 'connection', 'tls', 'rejected', 'greeting', 'stalled']) {
     const key = smtp.testFailureKey(reason);
     assert.notEqual(key, 'email.testFailedUnknown', reason);
     assert.equal(typeof keyIn(key), 'string', `${key} fehlt in de.json`);
   }
   assert.equal(smtp.testFailureKey('__proto__'), 'email.testFailedUnknown');
   assert.equal(smtp.testFailureKey(undefined), 'email.testFailedUnknown');
-  assert.doesNotMatch(smtpSrc, /res\?\.error|error\?\.message/, 'der Text des Servers kam bis auf die Seite');
-  assert.match(smtpSrc, /error\?\.data\?\.reason === 'email_no_recipient'\) showNoRecipient\(\)/,
-    'ohne eigene Adresse verweist der Test auf Konto -> E-Mail');
-  assert.match(smtpSrc, /link\.href = ACCOUNT_PATH;/);
-  assert.match(smtpSrc, /const ACCOUNT_PATH = '\/settings\/personal\/account';/);
-  // Vor dem Speichern UND vor dem Test geprueft.
-  assert.equal((smtpSrc.match(/if \(!validate\(\)\) return;/g) ?? []).length, 2);
+});
+
+// #3311: die Verlaufskarte zeichnet sich auch dann neu, wenn gerade neue
+// Wiederherstellungscodes dastehen. Ein Screenreader soll dabei nur die
+// Statuszeile ansagen (leer, nicht ladbar), nie die bis zu 50 Zeilen.
+test('#3311: die Zeilen des Verlaufs stehen in keiner Live-Region, die Statuszeile schon', async () => {
+  const { FakeDocument } = await import('./fake-dom.js');
+  const { signInChangesCard, renderSignInChanges } = await import('../public/settings/sign-in-changes.ts');
+  const { draw } = await import('../public/utils/lit-draw.ts');
+  const doc = new FakeDocument();
+  draw(/** @type {any} */ (doc.body), signInChangesCard());
+  const history = /** @type {any} */ (doc.querySelector('#sign-in-changes'));
+  const live = '[aria-live], [role="status"], [role="alert"], [role="log"]';
+  // Die Region muss vor ihrem Text da sein, sonst sagt ihn niemand an.
+  const status = doc.querySelector(live);
+  assert.ok(status, 'die Karte bringt eine Statuszeile mit');
+  const announced = () => [...doc.querySelectorAll(live)].map((region) => region.textContent.trim()).join('');
+  const show = async (/** @type {() => Promise<unknown>} */ get) => {
+    /** @type {any} */ (globalThis).__apiStub = { get };
+    await renderSignInChanges(history);
+  };
+  const row = { kind: 'password_changed', actor: 'self', device: 'Windows', changed_at: '2026-12-01T10:00:00Z' };
+  try {
+    await show(async () => ({ data: [] }));
+    assert.equal(announced(), 'signInChanges.empty');
+
+    await show(async () => ({ data: [row, row] }));
+    assert.match(history.textContent, /signInChanges\.password_changed/, 'die Zeilen stehen in der Karte');
+    assert.equal(announced(), '', 'mit Zeilen sagt die Karte nichts an');
+
+    await show(async () => { throw new Error('offline'); });
+    assert.equal(announced(), 'signInChanges.unavailable');
+    assert.doesNotMatch(history.textContent, /password_changed/, 'keine veralteten Zeilen neben der Absage');
+    assert.equal(doc.querySelector(live), status, 'die Region bleibt dieselbe');
+  } finally {
+    delete /** @type {any} */ (globalThis).__apiStub;
+  }
 });
